@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2
+
+**New**
+
+- `--console`, for `play.cmd` and `cv4_modhost.exe`: a console window with the
+  messages of the 32-bit half as they come. They still go to the log file too.
+
+**Fixed**
+
+- No console window beside the game. Messages are in `cv4_modhost.log` and
+  `cv4_engine.log`, as before.
+- `play.cmd` also starts where other tools named `find` come first on the path.
+
 ## 0.1.1
 
 **New**

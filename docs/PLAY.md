@@ -8,6 +8,7 @@
     play.cmd bts                                   Beyond the Sword without a mod
     play.cmd "Rhye's and Fall of Civilization"     a folder of Beyond the Sword\Mods
     play.cmd Caveman2Cosmos
+    play.cmd Caveman2Cosmos --console              with a window that shows the program's messages
 
 If the game is somewhere else, name the folder that contains `Beyond the Sword`:
 

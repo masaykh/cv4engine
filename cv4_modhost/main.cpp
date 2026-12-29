@@ -4,6 +4,7 @@
  *
  *   cv4_modhost.exe [rules.dll] [--base <game folder>] [--root <mod folder>]
  *                   [--load <save>] [--autostart <action>] [--log <file>|stdout]
+ *                   [--console]    a window that shows the log as it is written
  */
 #define WIN32_LEAN_AND_MEAN
 #include "Cv4DllProc.h"
@@ -1641,6 +1642,21 @@ static void open_menu_screen(HMODULE h, void* globals, const char* line, Cv4Live
     run_python(py);
 }
 
+/* --console: copies what is added to the log to the console window. The log file
+ * stays the one place that is written to, so nothing else has to know. */
+static DWORD WINAPI log_to_console(LPVOID file)
+{
+    const HANDLE in  = (HANDLE)file;
+    const HANDLE out = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    static char b[16384];
+    for (;;) {
+        DWORD n = 0, w = 0;
+        fflush(stderr);
+        while (ReadFile(in, b, sizeof b, &n, NULL) && n) WriteFile(out, b, n, &w, NULL);
+        Sleep(100);
+    }
+}
+
 int main(int argc, char** argv)
 {
     /* Log routing — default: redirect stderr to <exe_dir>/cv4_modhost.log
@@ -1650,12 +1666,29 @@ int main(int argc, char** argv)
      * cv4_engine share this convention but each writes to its own file
      * so logs don't interleave. */
     const char* log_target = NULL;   /* NULL → default <exe_dir>/cv4_modhost.log */
-    bool nif_verbose = false;
+    bool nif_verbose = false, console = false;
     for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--console") == 0) { console = true; continue; }
         if (i + 1 < argc && strcmp(argv[i], "--log") == 0) {
             log_target = argv[i + 1]; ++i; continue;
         }
         if (strcmp(argv[i], "--nif-verbose") == 0) { nif_verbose = true; continue; }
+    }
+    /* This is a program without a console of its own. "--log stdout" uses the one
+     * it was started from. Otherwise the output goes nowhere, but it must exist:
+     * Python's print raises an error if it does not. */
+    if (console && (console = AllocConsole() != 0)) {
+        SetConsoleTitleA("cv4_modhost");
+        SetConsoleOutputCP(CP_UTF8);
+        freopen("CONOUT$", "w", stdout);
+        if (log_target && strcmp(log_target, "stdout") == 0) freopen("CONOUT$", "w", stderr);
+    } else {
+        const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!out || out == INVALID_HANDLE_VALUE || GetFileType(out) == FILE_TYPE_UNKNOWN) {
+            const bool con = log_target && strcmp(log_target, "stdout") == 0 && AttachConsole(ATTACH_PARENT_PROCESS);
+            freopen(con ? "CONOUT$" : "NUL", "w", stdout);
+            if (con) freopen("CONOUT$", "w", stderr);
+        }
     }
     if (!log_target || strcmp(log_target, "stdout") != 0) {
         char log_path[MAX_PATH];
@@ -1675,6 +1708,13 @@ int main(int argc, char** argv)
         FILE* lf = freopen(log_path, goes_on ? "a" : "w", stderr);
         if (lf) {
             fprintf(stderr, "[modhost] log → %s\n", log_path);
+        }
+        if (lf && console) {
+            const HANDLE f = CreateFileA(log_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                if (goes_on) SetFilePointer(f, 0, NULL, FILE_END);
+                CloseHandle(CreateThread(0, 0, log_to_console, f, 0, 0));
+            }
         }
         /* If freopen failed we silently fall back to the original stderr —
          * not worth a death panic if logging is misconfigured. */

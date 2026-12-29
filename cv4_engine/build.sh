@@ -66,7 +66,7 @@ fi
 echo "=== cv4_engine.exe ==="
 rm -f cv4_engine.exe
 # The linker warns about a harmless duplicate in niflib for each of its files.
-clang++ -o cv4_engine.exe "${OBJ[@]}" \
+clang++ -mwindows -o cv4_engine.exe "${OBJ[@]}" \
     -L "$BGFX_LIB/bgfx" -L "$BGFX_LIB/bimg" -L "$BGFX_LIB/bx" -lbgfx -lbimg_decode -lbimg -lbx \
     -L "$DEPS/niflib-build" -lniflib_static -lSDL3 -L "$FFMPEG/lib" -lavformat -lavcodec -lavutil \
     -lgdi32 -lopengl32 -ldxgi -ld3d11 -luser32 -lkernel32 -lpsapi -lcomdlg32 2>&1 \

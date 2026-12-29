@@ -52,7 +52,7 @@ rm -f cv4_modhost.exe
 ALIAS=()
 for n in stricmp strdup strnicmp; do ALIAS+=(-Wl,-alternatename:_$n=__$n -Wl,-alternatename:__imp__$n=__imp___$n); done
 clang --target=i686-pc-windows-msvc -fuse-ld=lld -nostdlib -o cv4_modhost.exe "${OBJ[@]}" \
-    -Wl,-entry:mainCRTStartup -Wl,-nodefaultlib -Wl,-subsystem:console -Wl,-largeaddressaware -Wl,-safeseh:no \
+    -Wl,-entry:mainCRTStartup -Wl,-nodefaultlib -Wl,-subsystem:windows -Wl,-largeaddressaware -Wl,-safeseh:no \
     -Wl,-dynamicbase -Wl,-nxcompat -Wl,-debug -Wl,-pdbaltpath:cv4_modhost.pdb -Wl,-opt:ref -Wl,-opt:icf "${ALIAS[@]}" \
     "$BUILD/lib32/msvcr71.lib" "$BUILD/lib32/msvcp71.lib" -L "$MSYS_ROOT/mingw32/lib" -lkernel32 -luser32
 ls -la cv4_modhost.exe

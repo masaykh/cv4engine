@@ -6,6 +6,8 @@
 #pragma once
 #include <bgfx/bgfx.h>
 #include <cstddef>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -107,6 +109,17 @@ std::vector<CityPlot> liveHudCityPlots();
 /* Names on the map; owner -1: a landmark. */
 struct MapSign { int x, y, owner; std::string text; };
 std::vector<MapSign> liveHudSigns();
+/* How the map is shown: the buttons beside the minimap. */
+struct MapView {
+    enum { Grid = 1, Yields = 2, Resources = 4, Units = 8, Bare = 16 };
+    int mask = 0;
+    std::map<int, std::string> bonus, unit;      /* index -> button */
+    std::string yields;                          /* three characters per plot */
+};
+std::shared_ptr<const MapView> liveHudView();
+bool liveHudReady();                              /* a game's interface has arrived */
+/* A button in a round frame on the map, `size` pixels wide. */
+void liveHudDrawMapIcon(const std::string& picture, float cx, float cy, float size, unsigned frame);
 /* Interface text with its icons, px pixels high: its width, and drawing it
  * around a window position. */
 float liveHudTextWidth(const std::string& text, float px);

@@ -234,11 +234,8 @@ def _hud_click(name, wt, d1, d2):
         wti = -1
         try: wti = int(wt)
         except: pass
-        ic = _HudInput(name, code, int(d1), int(d2))
-        ic._bt = wti
-        if 'ScreenResolution' in sys.modules:   # Caveman2Cosmos splits "Name12" as the original does
-            import cv4_screens
-            ic = cv4_screens.Input(0, name, code, wti, int(d1), int(d2), int(d1))
+        import cv4_screens                      # splits "Name12" as the original does
+        ic = cv4_screens.Input(0, name, code, wti, int(d1), int(d2), int(d1))
         rc = 0
         if name in _CONTROL_SCREENS: _open_control_screen(name)
         else:

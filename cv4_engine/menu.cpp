@@ -404,6 +404,44 @@ Named leaders(int civ)
     return n;
 }
 
+std::set<int> leadersOf(const SetupRow& civ)
+{
+    std::set<int> of;
+    const std::string l = civ.extra.size() > 2 ? civ.extra[2] : "";
+    for (size_t p = 0; p < l.size();) { of.insert(atoi(l.c_str() + p)); p = l.find(',', p); if (p == std::string::npos) break; ++p; }
+    return of;
+}
+/* Every leader of the civilizations a person or the AI may have, by name. */
+Named allLeaders(bool person)
+{
+    std::set<int> of;
+    for (const SetupRow& r : setup().rows("CIV")) if (r.num(person ? 0 : 1)) of.merge(leadersOf(r));
+    std::vector<std::pair<std::string, int>> all;
+    for (int i : of) if (const SetupRow* r = setup().row("LEADER", i)) all.push_back({r->desc, i});
+    std::sort(all.begin(), all.end());
+    Named n; n.names.push_back("Random"); n.index.push_back(-1);
+    for (const auto& a : all) { n.names.push_back(a.first); n.index.push_back(a.second); }
+    return n;
+}
+bool anyLeader()
+{
+    for (const SetupRow& r : setup().rows("OPTION")) if (r.type == "GAMEOPTION_LEAD_ANY_CIV") return game.opt[r.index];
+    return false;
+}
+bool leads(int leader, int civ) { const SetupRow* r = setup().row("CIV", civ); return r && leadersOf(*r).count(leader); }
+/* A leader brings their civilization along, a civilization keeps only a leader of its own. */
+void chooseLeader(Slot& p, int leader)
+{
+    p.leader = leader;
+    if (leader < 0 || (p.civ >= 0 && anyLeader()) || leads(leader, p.civ)) return;
+    for (const SetupRow& r : setup().rows("CIV")) if (r.num(p.who == 0 ? 0 : 1) && leadersOf(r).count(leader)) { p.civ = r.index; return; }
+}
+void chooseCiv(Slot& p, int civ)
+{
+    p.civ = civ;
+    if (civ < 0 || (!anyLeader() && !leads(p.leader, civ))) p.leader = -1;
+}
+
 /* A pull-down for a section; `off`: this map script has no use for it. */
 void sectionCombo(const std::string& bind, const std::string& key, float x, float y, float w)
 {
@@ -436,10 +474,12 @@ void drawCustom(bool hotseat)
     const float top = 42, split = floorf(H * 0.42f);
     const float s = ui.scrollBegin("players", 10, top, W - 20, split - top, game.slots.size() * 42.0f);
     const float iw = ui.cx1 - ui.cx0 - 4;
-    const float cw[5] = {iw * 0.225f, iw * 0.135f, iw * 0.30f, iw * 0.18f, iw * 0.14f};
+    const float cw[5] = {iw * 0.225f, iw * 0.135f, iw * 0.18f, iw * 0.30f, iw * 0.14f};
     std::vector<std::string> teams; for (size_t i = 0; i < game.slots.size(); ++i) teams.push_back("Team " + std::to_string(i + 1));
     std::vector<std::string> hcaps; std::vector<int> hidx; for (const SetupRow& r : setup().rows("HANDICAP")) { hcaps.push_back(r.desc); hidx.push_back(r.index); }
-    const Named forPerson = civs(true), forAi = civs(false);
+    /* "Unrestricted Leaders" may have been taken back. */
+    if (!anyLeader()) for (Slot& p : game.slots) if (p.leader >= 0 && p.civ >= 0 && !leads(p.leader, p.civ)) p.leader = -1;
+    const Named forPerson = civs(true), forAi = civs(false), leadPerson = allLeaders(true), leadAi = allLeaders(false);
     static const std::vector<std::string> kinds = {"Human", "AI", "Closed"}, kinds1 = {"AI", "Closed"};
     for (size_t i = 0; i < game.slots.size(); ++i) {
         const float ry = top + 42 * i - s;
@@ -455,11 +495,18 @@ void drawCustom(bool hotseat)
         cx += cw[0];
         { const int g = ui.combo(id + "team", cx, cy, cw[1] - 8, teams, p.team, in, true); if (g >= 0) p.team = g; }
         cx += cw[1];
-        const Named& c = p.who == 0 ? forPerson : forAi;
-        { const int g = ui.combo(id + "civ", cx, cy, cw[2] - 8, c.names, c.at(p.civ), in, true); if (g >= 0) { p.civ = c.index[(size_t)g]; p.leader = -1; } }
+        /* With a leader chosen: that leader's civilizations; "Random" brings all back. */
+        Named own;
+        if (p.leader >= 0 && !anyLeader()) {
+            const Named& all = p.who == 0 ? forPerson : forAi;
+            for (size_t n = 0; n < all.index.size(); ++n)
+                if (all.index[n] < 0 || leads(p.leader, all.index[n])) { own.names.push_back(all.names[n]); own.index.push_back(all.index[n]); }
+        }
+        const Named& c = !own.index.empty() ? own : p.who == 0 ? forPerson : forAi;
+        const Named& l = p.who == 0 ? leadPerson : leadAi;
+        { const int g = ui.combo(id + "leader", cx, cy, cw[2] - 8, l.names, l.at(p.leader), in && l.names.size() > 1, true); if (g >= 0) chooseLeader(p, l.index[(size_t)g]); }
         cx += cw[2];
-        const Named l = leaders(p.civ);
-        { const int g = ui.combo(id + "leader", cx, cy, cw[3] - 8, l.names, l.at(p.leader), in && l.names.size() > 1, true); if (g >= 0) p.leader = l.index[(size_t)g]; }
+        { const int g = ui.combo(id + "civ", cx, cy, cw[3] - 8, c.names, c.at(p.civ), in, true); if (g >= 0) chooseCiv(p, c.index[(size_t)g]); }
         cx += cw[3];
         int hs = 0; for (size_t n = 0; n < hidx.size(); ++n) if (hidx[n] == p.hcap) hs = (int)n;
         if (p.who == 0) { const int g = ui.combo(id + "hcap", cx, cy, iw - (cx - 12) - 10, hcaps, hs, true, true);

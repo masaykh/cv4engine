@@ -1642,6 +1642,13 @@ static void open_menu_screen(HMODULE h, void* globals, const char* line, Cv4Live
     run_python(py);
 }
 
+/* The C library keeps the last messages in memory; a program that hangs or is
+ * ended from outside would never write them. */
+static DWORD WINAPI log_flush(LPVOID)
+{
+    for (;;) { Sleep(500); fflush(stderr); }
+}
+
 /* --console: copies what is added to the log to the console window. The log file
  * stays the one place that is written to, so nothing else has to know. */
 static DWORD WINAPI log_to_console(LPVOID file)
@@ -1709,6 +1716,7 @@ int main(int argc, char** argv)
         if (lf) {
             fprintf(stderr, "[modhost] log → %s\n", log_path);
         }
+        if (lf) CloseHandle(CreateThread(0, 0, log_flush, 0, 0, 0));
         if (lf && console) {
             const HANDLE f = CreateFileA(log_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
             if (f != INVALID_HANDLE_VALUE) {
@@ -1945,6 +1953,25 @@ int main(int argc, char** argv)
         PyRunSimpleStringFn pyRun = (PyRunSimpleStringFn)cv4::proc(
             hPyEarly, "PyRun_SimpleString");
         if (pyRun) {
+            /* What scripts print. Python takes NUL for a console and then asks for
+             * its code page; there is none, and printing unicode text would raise
+             * "unknown encoding: cp0". This output takes any text. */
+            pyRun("import sys\n"
+                  "class _Cv4Out:\n"
+                  "    softspace = 0\n"
+                  "    encoding = None\n"
+                  "    def __init__(self, f): self.f = f\n"
+                  "    def write(self, t):\n"
+                  "        if isinstance(t, unicode): t = t.encode('utf-8')\n"
+                  "        try: self.f.write(t)\n"
+                  "        except (IOError, ValueError): pass\n"
+                  "    def writelines(self, l):\n"
+                  "        for t in l: self.write(t)\n"
+                  "    def flush(self):\n"
+                  "        try: self.f.flush()\n"
+                  "        except (IOError, ValueError): pass\n"
+                  "    def isatty(self): return False\n"
+                  "sys.stdout = _Cv4Out(sys.stdout)\n");
             pyRun("import sys, imp\n"
                   "m = imp.new_module('CvPythonExtensions')\n"
                   "m.__file__ = '<built-in>'\n"

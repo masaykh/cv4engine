@@ -551,7 +551,7 @@ class Iface(object):
         if self.isCityScreenUp(): return False
         try: return GC[0].getActivePlayer().getCurrentResearch() == -1
         except: return False
-    def isScoresVisible(self): return True
+    def isScoresVisible(self): return VIEW['ScoresVisible']
 
     def __getattr__(self, name):
         if name[:2] == '__': raise AttributeError(name)
@@ -980,6 +980,8 @@ def publish():
     except: oops('screen'); w = ""
     try: g = sign_lines()
     except: oops('signs'); g = ""
+    try: g += view_lines()
+    except: oops('map view')
     s = _state['base'] + g + w + p + m + _state['help']
     if U.done(): s += "QUIT\n"
     if _asked[0]: s += "MOUSE\n"
@@ -1166,6 +1168,8 @@ def refresh():
     except: oops('updateScreen')
     try: HUD[0].redraw()
     except: oops('redraw')
+    for b in VIEW.keys():
+        if b in W: W[b].state = VIEW[b]
     try: s = snapshot()
     except: oops('snapshot'); return
     _state['ms'] += (time.clock() - t0) * 1000; _state['n'] += 1
@@ -1181,8 +1185,84 @@ def refresh():
     except: oops('worldbuilder')
     publish()
 
+# ---- how the map is shown ----------------------------------------------------
+# The buttons beside the minimap. The original's program does these itself: the
+# rules only name the action. button -> is it on
+VIEW = {'Grid': False, 'Yields': False, 'ResourceIcons': False, 'UnitIcons': False,
+        'BareMap': False, 'ScoresVisible': True}
+_CONTROLS = {'Grid': 'CONTROL_GRID', 'Yields': 'CONTROL_YIELDS', 'ResourceIcons': 'CONTROL_RESOURCE_ALL',
+             'UnitIcons': 'CONTROL_UNIT_ICONS', 'BareMap': 'CONTROL_BARE_MAP', 'ScoresVisible': 'CONTROL_SCORES',
+             'GlobeToggle': 'CONTROL_GLOBELAYER'}
+_view = {'at': -99.0, 'yields': "", 'units': "", 'bonus': None}
+
+def view_action(wt, d1):
+    """An action that changes how the map is shown. True when it was one."""
+    C = GC[1]
+    if wt != int(C.WidgetTypes.WIDGET_ACTION) or d1 < 0: return False
+    try: ct = int(GC[0].getActionInfo(d1).getControlType())
+    except: return False
+    if ct < 0: return False
+    for b in _CONTROLS.keys():
+        if ct != int(getattr(C.ControlTypes, _CONTROLS[b], -2)): continue
+        if b == 'GlobeToggle':
+            import cv4_saves
+            cv4_saves.say("The globe view is not available yet.", "COLOR_RED")
+            return True
+        VIEW[b] = not VIEW[b]; _view['at'] = -99.0
+        if b == 'ScoresVisible': C.CyInterface().setDirty(C.InterfaceDirtyBits.Score_DIRTY_BIT, True)
+        U.dirty()
+        return True
+    return False
+
+def _yields():
+    """Food, production and commerce of every plot the player knows, as three
+    characters each: "0" and up; blank for an unknown plot."""
+    C = GC[1]; m = C.CyMap(); team = GC[2].getActiveTeam(); Y = C.YieldTypes
+    f = Y.YIELD_FOOD; p = Y.YIELD_PRODUCTION; c = Y.YIELD_COMMERCE
+    out = []; plot = m.plotByIndex
+    for i in xrange(m.numPlots()):
+        q = plot(i)
+        if not q.isRevealed(team, False): out.append("   "); continue
+        y = q.calculateYield
+        out.append("%c%c%c" % (48 + min(60, max(0, y(f, True))), 48 + min(60, max(0, y(p, True))), 48 + min(60, max(0, y(c, True)))))
+    return "YIELDS\t%s\n" % "".join(out)
+
+def _unit_icons():
+    g = GC[0]; seen = {}
+    for i in xrange(g.getMAX_PLAYERS()):
+        p = g.getPlayer(i)
+        if not p.isAlive(): continue
+        u, it = p.firstUnit(False)
+        while u:
+            seen[u.getUnitType()] = 1
+            u, it = p.nextUnit(it, False)
+    return "".join(["ICON\tu\t%d\t%s\n" % (t, texture(g.getUnitInfo(t).getButton(), "")) for t in seen.keys() if t >= 0])
+
+def view_lines():
+    mask = 0; bit = 1
+    for b in ('Grid', 'Yields', 'ResourceIcons', 'UnitIcons', 'BareMap'):
+        if VIEW[b]: mask |= bit
+        bit *= 2
+    if not mask: return ""
+    s = "VIEW\t%d\n" % mask
+    if VIEW['ResourceIcons']:
+        if _view['bonus'] is None:
+            g = GC[0]
+            _view['bonus'] = "".join(["ICON\tb\t%d\t%s\n" % (i, texture(g.getBonusInfo(i).getButton(), "")) for i in xrange(g.getNumBonusInfos())])
+        s += _view['bonus']
+    if VIEW['Yields'] or VIEW['UnitIcons']:
+        # Worked out anew now and then, not with every change of the interface.
+        if abs(time.time() - _view['at']) > 3:
+            _view['yields'] = _view['units'] = ""
+            if VIEW['Yields']: _view['yields'] = _yields()
+            if VIEW['UnitIcons']: _view['units'] = _unit_icons()
+            _view['at'] = time.time()
+        s += _view['yields'] + _view['units']
+    return s
+
 def widget(wt, d1, d2):
     """Do what the DLL does for a click on this widget. True when it acted."""
+    if view_action(int(wt), int(d1)): return True
     return U.execute(int(wt), int(d1), int(d2)) == 1
 
 def _wb_page():
@@ -1215,7 +1295,7 @@ def command(verb, a, b, c, d):
             import cv4_screens
             if cv4_screens.main_key(a): return
             i = U.hotkey(a, b, c)
-            if i >= 0: U.execute(int(C.WidgetTypes.WIDGET_ACTION), i, -1)
+            if i >= 0: widget(int(C.WidgetTypes.WIDGET_ACTION), i, -1)
             elif not U.keys(): _numpad(C, a)
         elif verb == 'city': U.select_city(a, b)
         elif verb == 'cityplot': U.city_plot(a, b, c)

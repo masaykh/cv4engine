@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.3
+
+**Fixed**
+
+- Maps of the mod's own scripts, such as ErebusContinent in *Ashes of Erebus*, came out
+  as plain grassland. New in 0.1.2: scripts could not print text with other than
+  plain letters.
+- The buttons beside the minimap work: grid, yields, resources, unit icons, bare map and
+  scores. The globe view is still missing.
+- The unit statistics button (the trophy) opens its screen.
+- `cv4_modhost.log` is complete also when the program hangs or is ended from outside.
+
+**Changed**
+
+- Custom Game and Hot Seat: the leader comes before the civilization. All leaders can
+  be chosen, and choosing one selects their civilization. For a leader of several
+  civilizations the list offers those; "Random" there brings all back.
+
 ## 0.1.2
 
 **New**

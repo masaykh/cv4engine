@@ -303,6 +303,9 @@ typedef struct
  * After the first line, about the map:
  *   LOOK count x y        turn the camera there when count changes
  *   SIGN x y player text  a name on the map; player -1: a landmark
+ *   VIEW mask             how the map is shown: 1 grid, 2 yields, 4 resources, 8 unit icons, 16 bare
+ *   ICON b|u index texture    the button of a resource or of a unit type
+ *   YIELDS text           per plot three characters, food production commerce: '0' and up, blank unknown
  *   CITY x y id           the city screen is open for this city
  *   WORK x y working food production commerce     plots the city can work
  * One of the mod's full-window screens (advisors), written by cv4_screens.py:

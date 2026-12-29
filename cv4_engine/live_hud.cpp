@@ -83,6 +83,7 @@ struct Hud {
     bool city = false; int cityX = 0, cityY = 0;
     std::vector<CityPlot> plots;
     std::vector<MapSign> signs;
+    MapView view;
     int look = 0, lookX = 0, lookY = 0;
     bool over = false;                           /* the screen is a window over the map */
     bool beside = false;                         /* map and interface stay in use around it */
@@ -1222,6 +1223,9 @@ void liveHudIngest(const char* text, size_t n)
                                 {atoi(f[4].c_str()), atoi(f[5].c_str()), atoi(f[6].c_str())}});
             continue;
         }
+        if (f[0] == "VIEW" && f.size() >= 2) { h->view.mask = atoi(f[1].c_str()); continue; }
+        if (f[0] == "ICON" && f.size() >= 4) { (f[1] == "b" ? h->view.bonus : h->view.unit)[atoi(f[2].c_str())] = f[3]; continue; }
+        if (f[0] == "YIELDS" && f.size() >= 2) { h->view.yields = f[1]; continue; }
         if (f[0] == "SIGN" && f.size() >= 5) {
             h->signs.push_back({atoi(f[1].c_str()), atoi(f[2].c_str()), atoi(f[3].c_str()), f[4]});
             continue;
@@ -1811,6 +1815,17 @@ bool liveHudCity(int& x, int& y)
 }
 std::vector<CityPlot> liveHudCityPlots() { return current()->plots; }
 std::vector<MapSign> liveHudSigns() { return current()->signs; }
+bool liveHudReady() { return current()->widgets.size() > 20; }
+std::shared_ptr<const MapView> liveHudView() { const auto h = current(); return std::shared_ptr<const MapView>(h, &h->view); }
+void liveHudDrawMapIcon(const std::string& picture, float cx, float cy, float size, unsigned frame)
+{
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const float r = size * 0.5f;
+    dl->AddCircleFilled(ImVec2(cx, cy), r + 2, IM_COL32(0, 0, 0, 170));
+    const bgfx::TextureHandle t = interfaceTexture(picture);
+    if (bgfx::isValid(t)) dl->AddImageRounded(texId(t), ImVec2(cx - r, cy - r), ImVec2(cx + r, cy + r), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, r);
+    dl->AddCircle(ImVec2(cx, cy), r, frame, 0, std::max(1.5f, size * 0.06f));
+}
 float liveHudTextWidth(const std::string& text, float px) { return layoutText(text, 14, 0)[0].w * px / 14; }
 void liveHudDrawText(const std::string& text, float cx, float cy, float px)
 {

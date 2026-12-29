@@ -889,7 +889,7 @@ static bool scene_load(const char* path, float cam[3], bool& hasCam)
 }
 
 /* For tests: CV4_ENGINE_INPUT names a file of "wait ms", "left x y",
- * "right x y", "move x y" and "key name" lines, played once a game is on
+ * "right x y", "move x y", "key name" and "hud" (waits for the interface) lines, played once a game is on
  * screen. Negative positions count from the right and bottom edges. The real
  * mouse is ignored meanwhile, so nobody's pointer has to be moved. */
 struct TestInput {
@@ -920,11 +920,13 @@ struct TestInput {
             static const bool fromMenu = getenv("CV4_ENGINE_INPUT_MENU") != nullptr;
             if (!begun && !fromMenu) return;
         }
+        if (lines.front().compare(0, 3, "hud") == 0 && !cv4engine::liveHudReady()) { next = SDL_GetTicks() + 200; return; }
         const std::string l = lines.front(); lines.pop_front();
         char verb[16] = "", arg[32] = ""; float x = 0, y = 0;
         sscanf(l.c_str(), "%15s %31s", verb, arg);
         const std::string v = verb;
         next = SDL_GetTicks() + 120;
+        if (v == "hud") return;                    /* waited for the interface */
         if (v == "wait") { next = SDL_GetTicks() + (uint64_t)atoi(arg); return; }
         fprintf(stderr, "[test] %s", l.c_str());
         SDL_Event e; SDL_zero(e);
@@ -2738,7 +2740,7 @@ int main(int argc, char** argv)
                         const int parts = 8;                     /* follows hills */
                         for (int i = 0; i <= parts; ++i) {
                             const float x = x0 + dx*i/parts, z = z0 + dz*i/parts;
-                            const float y = worldRenderer.height().at(x, z) + yy;
+                            const float y = std::max(0.0f, worldRenderer.height().at(x, z)) + yy;   /* on the water */
                             const uint32_t b = (uint32_t)hv.size();
                             hv.push_back({x-nx,y,z-nz,col,0,1,0}); hv.push_back({x+nx,y,z+nz,col,0,1,0});
                             if (i) hi.insert(hi.end(), {b-2,b-1,b+1, b-2,b+1,b});
@@ -2769,6 +2771,17 @@ int main(int argc, char** argv)
                         if (!sides || hv.size() > 120000) continue;
                         const cv4_player_color& c = g_player_colors[(size_t)o];
                         box(px, py, 0xff000000u | (uint32_t)c.primaryB << 16 | (uint32_t)c.primaryG << 8 | c.primaryR, 0.03f, 0.02f, sides, 0.028f);
+                    }
+                /* The grid: each plot the player knows draws two of its sides. */
+                if (cv4engine::liveHudView()->mask & cv4engine::MapView::Grid)
+                    for (int p = 0; p < (int)plots.size() && hv.size() < 60000; ++p) {
+                        const int px = p % gridW, py = p / gridW;
+                        if (!g_fog.showsPlot(plots[(size_t)p])) continue;
+                        const float in[4] = { worldOffX + (px + 0.5f) * cellSize, 0, worldOffZ + (py + 0.5f) * cellSize, 1 };
+                        float c[4]; bx::vec4MulMtx(c, in, cityVp);
+                        const float pad = 1.6f * std::max(fabsf(proj[0]), fabsf(proj[5]));
+                        if (c[3] > 0 && fabsf(c[0]) < c[3] + pad && fabsf(c[1]) < c[3] + pad)
+                            box(px, py, 0xff202020, 0.0f, 0.015f, 6, 0.008f);
                     }
                 /* Areas the WorldBuilder shows: a line only where they end. */
                 for (const cv4engine::MapMark& m : cv4engine::liveHudMarks()) {
@@ -3037,7 +3050,10 @@ int main(int argc, char** argv)
             /* Models of improvements that keep trees off, and where they stand. */
             std::vector<std::pair<const cv4engine::NifModel*, std::array<float, 16>>> landClearings;
             /* Fields, cottages and farm buildings, laid out plot by plot. */
-            if (bgfx::isValid(nifProg)) {
+            /* The bare map: the land without what stands on it, but the cities. */
+            const auto mapView = cv4engine::liveHudView();
+            const bool bare = (mapView->mask & cv4engine::MapView::Bare) != 0;
+            if (bgfx::isValid(nifProg) && !bare) {
                 plotRenderer.update(plotList, plots, gridW, gridH, worldRenderer.height(),
                     [&](int x, int y) {
                         return g_fog.showsPlot(plots[(size_t)y * gridW + x])
@@ -3152,18 +3168,18 @@ int main(int argc, char** argv)
                         if (p.feature == floodPlain && waterRenderer.ok()) {}
                         else if (featureIsDecal(fai))
                             submitGroundDecal(featureDecalTex(fai), cx, cz, plotY);
-                        else
+                        else if (!bare)
                             submitAt(ensureModel(fai), 0.0f, 1.0f, 1.0f, 0.0f, 0.03f,
                                      cv4engine::NifModel::LightNone, fai);   /* retail trees are unlit */
                     }
-                    if (p.bonusType != -1 && !plotRenderer.showsBonus((int)i))
+                    if (p.bonusType != -1 && !bare && !plotRenderer.showsBonus((int)i))
                         submitAt(ensureLandArt(artDb.bonus(p.bonusType), (int)i, true),
                                  0.0f, cv4engine::kPropScale, cv4engine::kPropScale, 0.0f, 0.03f,
                                  cv4engine::NifModel::LightSun, artDb.bonus(p.bonusType));
                     /* Improvements (farms, cottages, mines, etc.) and routes
                      * (roads, railroads) — render after features so they sit
                      * on top of grass/tile texture. */
-                    if (p.improvementType >= 0 && !plotRenderer.showsImprovement((int)i))
+                    if (p.improvementType >= 0 && !bare && !plotRenderer.showsImprovement((int)i))
                         submitAt(ensureLandArt(artDb.improvement(p.improvementType), (int)i, false),
                                  0.0f, cv4engine::kPropScale, cv4engine::kPropScale, 0.0f, 0.03f,
                                  cv4engine::NifModel::LightSun, artDb.improvement(p.improvementType));
@@ -3263,7 +3279,7 @@ int main(int argc, char** argv)
             }
             /* Names on the map, below the city bars. Like those they do not
              * grow past their size at the normal zoom. */
-            if (cityViewX < 0) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
+            if (cityViewX < 0 && !bare) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
                 if (s.x < 0 || s.y < 0 || s.x >= (int)gridW || s.y >= (int)gridH) continue;
                 if (!g_fog.showsPlot(plots[(size_t)s.y * gridW + s.x])) continue;
                 const float x = worldOffX + (s.x + 0.5f) * cellSize, z = worldOffZ + (s.y + 0.5f) * cellSize;
@@ -3645,6 +3661,7 @@ int main(int argc, char** argv)
                 /* Which unit each plot shows. */
                 std::map<uint32_t, const cv4_unit_snap*> shown;
                 for (const cv4_unit_snap& u : units) {
+                    if (bare) break;
                     if (u.x < 0 || u.y < 0 || u.x >= (int)gridW || u.y >= (int)gridH) continue;
                     const uint32_t pidx = (uint32_t)u.y * gridW + (uint32_t)u.x;
                     if (pidx >= plots.size() || !g_fog.showsUnits(plots[pidx])) continue;
@@ -3772,6 +3789,7 @@ int main(int argc, char** argv)
 
                 /* Units that are walking, fighting or doing something once. */
                 for (const auto& sh : unitActors.shown()) {
+                    if (bare) break;
                     const cv4engine::UnitState& u = *sh.unit;
                     if (!onScreen(sh.x, sh.z)) continue;
                     const int gx = (int)floorf(sh.x - worldOffX), gy = (int)floorf(sh.z - worldOffZ);
@@ -4370,7 +4388,9 @@ int main(int argc, char** argv)
             }
             /* The land a city works: a ring round each worked plot, and what
              * every plot it could work yields. */
-            if (cityViewX >= 0 && !menuScreen) {
+            const auto view = cv4engine::liveHudView();
+            const bool icons = cityViewX < 0 && !menuScreen && (view->mask & (cv4engine::MapView::Yields | cv4engine::MapView::Resources | cv4engine::MapView::Units));
+            if ((cityViewX >= 0 && !menuScreen) || icons) {
                 const float (&vp)[16] = cityVp;
                 const float ox = -0.5f * mapW, oz = -0.5f * mapH;
                 auto screen = [&](float x, float z, ImVec2& out) {
@@ -4391,6 +4411,43 @@ int main(int argc, char** argv)
                         ok = screen(x + 0.44f * cosf(i * cv4engine::kPi / 20), z + 0.44f * sinf(i * cv4engine::kPi / 20), ring[i]);
                     if (ok) dl->AddPolyline(ring, 40, IM_COL32(255, 255, 255, 178), ImDrawFlags_Closed, std::max(1.5f, (b.x - a.x) * 0.025f));
                     cv4engine::liveHudDrawYield(p, c.x, c.y, b.x - a.x);
+                }
+                /* What the buttons beside the minimap add to the map. */
+                if (icons && mapW > 0) {
+                    std::vector<cv4_plot_snap> viewPlots; std::vector<cv4_unit_snap> viewUnits;
+                    { std::lock_guard<std::mutex> lk(g_state_mu); viewPlots = g_plots; viewUnits = g_units; }
+                    std::map<int, const cv4_unit_snap*> top;
+                    for (const cv4_unit_snap& u : viewUnits)
+                        if (u.x >= 0 && u.y >= 0 && (u.flags & CV4_UNIT_CENTER)) top[u.y * mapW + u.x] = &u;
+                    for (int i = 0; i < (int)viewPlots.size(); ++i) {
+                        if (!g_fog.showsPlot(viewPlots[(size_t)i])) continue;
+                        const int gx = i % mapW, gy = i / mapW;
+                        const float x = ox + gx + 0.5f, z = oz + gy + 0.5f;
+                        ImVec2 c, a, b;
+                        if (!screen(x, z, c) || c.x < -80 || c.y < -80 || c.x > W + 80 || c.y > H + 80) continue;
+                        if (!screen(x - 0.5f, z, a) || !screen(x + 0.5f, z, b)) continue;
+                        const float wide = b.x - a.x;
+                        if (wide < 16) continue;
+                        if ((view->mask & cv4engine::MapView::Yields) && view->yields.size() >= ((size_t)i + 1) * 3) {
+                            const char* t = view->yields.data() + (size_t)i * 3;
+                            if (*t != ' ') cv4engine::liveHudDrawYield({ gx, gy, true, { t[0] - '0', t[1] - '0', t[2] - '0' } }, c.x, c.y, wide);
+                        }
+                        const float size = std::min(std::max(wide * 0.30f, 16.0f), 44.0f);
+                        if (view->mask & cv4engine::MapView::Resources) {
+                            const auto it = view->bonus.find(viewPlots[(size_t)i].bonusType);
+                            if (viewPlots[(size_t)i].bonusType >= 0 && it != view->bonus.end())
+                                cv4engine::liveHudDrawMapIcon(it->second, c.x - wide * 0.28f, c.y - wide * 0.16f, size, IM_COL32(214, 190, 140, 255));
+                        }
+                        const auto u = top.find(i);
+                        if ((view->mask & cv4engine::MapView::Units) && u != top.end() && g_fog.showsUnits(viewPlots[(size_t)i])) {
+                            const auto it = view->unit.find(u->second->unitType);
+                            const int o = u->second->owner;
+                            ImU32 ring = IM_COL32(200, 200, 200, 255);
+                            if (o >= 0 && (size_t)o < g_player_colors.size() && g_player_colors[(size_t)o].valid)
+                                ring = IM_COL32(g_player_colors[(size_t)o].primaryR, g_player_colors[(size_t)o].primaryG, g_player_colors[(size_t)o].primaryB, 255);
+                            if (it != view->unit.end()) cv4engine::liveHudDrawMapIcon(it->second, c.x, c.y - wide * 0.62f, size, ring);
+                        }
+                    }
                 }
             }
             cv4engine::liveHudRender(W, H, (float)mouse_x, (float)mouse_y);

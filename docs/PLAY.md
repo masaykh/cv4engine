@@ -1,0 +1,57 @@
+# Playing
+
+## Start
+
+`play.cmd` looks for the game in the Steam libraries of this computer.
+
+    play.cmd                                       Ashes of Erebus if it is installed, else Beyond the Sword
+    play.cmd bts                                   Beyond the Sword without a mod
+    play.cmd "Rhye's and Fall of Civilization"     a folder of Beyond the Sword\Mods
+
+If the game is somewhere else, name the folder that contains `Beyond the Sword`:
+
+    set "CIV4_DIR=D:\Games\Sid Meier's Civilization IV Beyond the Sword"
+    play.cmd
+
+The first start of a large mod takes half a minute or more. Another mod can also be
+chosen in the main menu under *Mods*.
+
+## Why play.cmd and not the exe
+
+The 32-bit half uses some files of the game: `msvcr71.dll`, `msvcp71.dll`,
+`python24.dll`, `boost_python-vc71-mt-1_32.dll` and `zlib1.dll`. They are not ours to pass on, so
+`play.cmd` puts the game's folder on the search path for this one start. Nothing is
+copied and the installed game is not changed.
+
+## Keys
+
+The game's own keys work (Enter ends the turn, F1 and up open the advisors, Esc the
+menu). Besides these:
+
+| | |
+|---|---|
+| wheel | zoom |
+| click on the small map | go there |
+| Ctrl+W | WorldBuilder (single player) |
+| Shift+F5, Shift+F8 | quick save, quick load |
+| Ctrl+S, Ctrl+L | save, load |
+| F12 | screenshot, to `shots` beside the program |
+
+## Saves and settings
+
+Saves have the original format and go to the original's folder,
+`Documents\My Games\Beyond the Sword\Saves`. Automatic and quick saves have names of
+their own, so they do not replace those of the original game. Keep a copy of a save
+that matters to you. `CV4_SAVE_DIR` names another folder.
+
+Settings are in `cv4_options.txt` beside the program.
+
+## Problems
+
+- *Beyond the Sword was not found*: set `CIV4_DIR` as above.
+- The program writes `cv4_modhost.log` beside itself, and `cv4_modhost_crash.dmp` when
+  it crashes. The log is what helps in a report. It contains folder names of your
+  computer: look through it before you post it. Do not post the `.dmp`, which is a
+  copy of the program's memory.
+- A save belongs to the version of the mod it was made with, as in the original.
+- Network games are not possible.

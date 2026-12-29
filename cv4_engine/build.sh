@@ -1,0 +1,76 @@
+#!/bin/bash
+# build.sh - the 64-bit engine, cv4_engine.exe: SDL3 (window, input, sound), bgfx
+# (drawing), Dear ImGui (text and boxes), niflib (models). See docs/BUILD.md.
+# usage: build.sh [file.cpp ...]   compile only these files again, then link
+set -eu
+cd "$(dirname "$0")"
+. ../config.sh
+
+BGFX=$DEPS/bgfx-src
+BGFX_LIB=$DEPS/bgfx-build/cmake
+NIFLIB=$DEPS/niflib-src
+FFMPEG=${CV4_FFMPEG:-$DEPS/ffmpeg}
+need "$BGFX_LIB/bgfx/shaderc.exe"               "run tools/get_deps.sh first"
+need "$DEPS/niflib-build/libniflib_static.a"    "run tools/get_deps.sh first"
+need "$FFMPEG/lib/libavcodec.dll.a"             "run tools/build_ffmpeg.sh first"
+need "$UCRT/include/SDL3/SDL.h"                 "install the MSYS2 packages listed in docs/BUILD.md"
+
+O=$BUILD/engine
+mkdir -p "$O" shaders/build
+IMGUI=$BGFX/bgfx/3rdparty/dear-imgui
+
+FLAGS=(-O2 -g -fno-omit-frame-pointer -ffile-prefix-map="$(cygpath -m "$DEPS")"=. -I ../cv4_ipc)
+CXX=(clang++ -std=c++20 "${FLAGS[@]}" -Wno-deprecated-declarations -Wno-unused-function -Wno-class-conversion
+     -DNIFLIB_STATIC_LINK -DBX_CONFIG_DEBUG=0
+     -I "$BGFX/bgfx/include" -I "$BGFX/bx/include" -I "$BGFX/bx/include/compat/mingw" -I "$BGFX/bimg/include"
+     -I "$BGFX/bgfx/3rdparty" -I "$BGFX/bgfx/examples/common"
+     -I "$NIFLIB/include" -I "$NIFLIB/include/obj" -I "$NIFLIB/include/gen"
+     -I "$FFMPEG/include" -I ../third_party/pugixml -I ../third_party/dr_libs)
+
+shader() {      # one file with the three forms the program may need
+    local s=$1 kind=${1:0:1} form profile
+    for form in "windows s_5_0 dxbc" "linux 130 glsl" "linux spirv spv"; do
+        set -- $form
+        "$BGFX_LIB/bgfx/shaderc.exe" -f shaders/$s.sc -o shaders/build/${s}_$3.h --type $kind \
+            --platform $1 --profile $2 -O 3 --bin2c ${s}_$3 -i "$BGFX/bgfx/src" --varyingdef shaders/varying.def.sc || return 1
+    done
+    cat shaders/build/${s}_{dxbc,glsl,spv}.h > shaders/build/$s.bin.h
+}
+
+SOURCES=(main art_db audio city_layout city_renderer effects fpk_archive hud_renderer live_hud menu movie
+         nif_model nifqhull_stub plot_renderer religion_scene settings setup_data shot_capture
+         texture_loader theme unit_actors water_renderer world_renderer)
+OBJ=("${SOURCES[@]/#/$O/}")
+OBJ=("${OBJ[@]/%/.o}")
+for n in imgui imgui_draw imgui_tables imgui_widgets bgfx_imgui pugixml cv4_ipc_pipe_win; do OBJ+=("$O/$n.o"); done
+
+if [ $# -gt 0 ]; then
+    for f in "$@"; do compile "$O/${f%.cpp}.o" "${CXX[@]}" -c "${f%.cpp}.cpp"; done
+    finish
+else
+    echo "=== shaders ==="
+    for s in {vs,fs}_{world,nif,terrain,water,wave,scene}; do
+        while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || true; done
+        shader $s & pids+=($!)
+    done
+    finish
+    echo "=== engine ==="
+    for f in "${SOURCES[@]}"; do compile "$O/$f.o" "${CXX[@]}" -c $f.cpp; done
+    for f in imgui imgui_draw imgui_tables imgui_widgets; do compile "$O/$f.o" "${CXX[@]}" -c "$IMGUI/$f.cpp"; done
+    compile "$O/bgfx_imgui.o" "${CXX[@]}" -c "$BGFX/bgfx/examples/common/imgui/imgui.cpp"
+    compile "$O/pugixml.o" "${CXX[@]}" -c ../third_party/pugixml/pugixml.cpp
+    compile "$O/cv4_ipc_pipe_win.o" clang "${FLAGS[@]}" -c ../cv4_ipc/cv4_ipc_pipe_win.c
+    finish
+fi
+
+echo "=== cv4_engine.exe ==="
+rm -f cv4_engine.exe
+# The linker warns about a harmless duplicate in niflib for each of its files.
+clang++ -o cv4_engine.exe "${OBJ[@]}" \
+    -L "$BGFX_LIB/bgfx" -L "$BGFX_LIB/bimg" -L "$BGFX_LIB/bx" -lbgfx -lbimg_decode -lbimg -lbx \
+    -L "$DEPS/niflib-build" -lniflib_static -lSDL3 -L "$FFMPEG/lib" -lavformat -lavcodec -lavutil \
+    -lgdi32 -lopengl32 -ldxgi -ld3d11 -luser32 -lkernel32 -lpsapi -lcomdlg32 2>&1 \
+  | { grep -v "duplicate section .* has different size" || true; }
+[ -f cv4_engine.exe ] || { echo "LINK FAILED"; exit 1; }
+cp -u "$FFMPEG"/bin/*.dll "$UCRT"/bin/{SDL3,libstdc++-6,libgcc_s_seh-1,libwinpthread-1}.dll .
+ls -la cv4_engine.exe

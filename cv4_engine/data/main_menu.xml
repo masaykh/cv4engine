@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    The main menu and its screens. How they look comes from the mod's theme
+    (Resource/Civ4.thm), the picture behind them and the music from the mod's
+    Assets/XML/Art/CIV4MainMenus.xml.
+
+    Page        a list of entries. x, y: the middle of its panel, 0..1.
+      Item      page="..." opens another page; action: see menu.cpp. host="1": needs
+                modhost to be ready. note: shown while the mouse is on it.
+                off="1": greyed out.
+      ModItems  the entries the mod brings (menu_items.xml, see cv4_modhost/menu).
+    PlayNow     Play Now, one Step after the other.
+    CustomGame  the table; also used for Hot Seat.
+    Settings    tabs. key: the name in the settings file. off="1": nothing acts on it yet.
+    bind: a section of what modhost enumerates from the mod's XML.
+-->
+<MainMenu>
+    <Page id="main" x="0.5" y="0.67">
+        <Item label="Single Player" page="single"/>
+        <Item label="Multiplayer"   page="multi"/>
+        <Item label="Settings"      action="settings" host="1"/>
+        <Item label="Civilopedia"   action="screen civilopedia" host="1"/>
+        <ModItems/>
+        <Item label="Mods"          action="mods"/>
+        <Item label="Exit"          action="exit"/>
+    </Page>
+    <Page id="single" x="0.5" y="0.67">
+        <Item label="Play Now"      action="playnow"  host="1"/>
+        <Item label="Load Game"     action="load"     host="1"/>
+        <Item label="Custom Game"   action="custom"   host="1"/>
+        <Item label="Play Scenario" action="scenario" host="1"/>
+        <Item label="Back"          page="main"/>
+    </Page>
+    <Page id="multi" x="0.5" y="0.67">
+        <Item label="Hot Seat"           action="hotseat" host="1"/>
+        <Item label="Start Network Game" off="1" note="Playing over a network is not possible yet."/>
+        <Item label="Back"               page="main"/>
+    </Page>
+
+    <PlayNow title="Play Now">
+        <Step title="Choose Your Civilization" kind="civ"/>
+        <Step title="Choose a Map"             bind="MAPSCRIPT" key="script"/>
+        <Step title="Choose the World Size"    bind="WORLDSIZE" key="worldsize"/>
+        <Step title="Choose a Climate"         bind="CLIMATE"   key="climate"/>
+        <Step title="Choose the Sea Level"     bind="SEALEVEL"  key="sealevel"/>
+        <Step title="Choose the Game Speed"    bind="GAMESPEED" key="gamespeed"/>
+        <Step title="Choose Your Difficulty"   bind="HANDICAP"  key="handicap"/>
+    </PlayNow>
+
+    <CustomGame title="CUSTOM GAME" hotseat="HOT SEAT">
+        <Column title="SETTINGS">
+            <Choice label="Map"      bind="MAPSCRIPT" key="script"/>
+            <Choice label="Size"     bind="WORLDSIZE" key="worldsize"/>
+            <Choice label="Climate"  bind="CLIMATE"   key="climate"/>
+            <Choice label="Sealevel" bind="SEALEVEL"  key="sealevel"/>
+            <Choice label="Era"      bind="ERA"       key="era"/>
+            <Choice label="Speed"    bind="GAMESPEED" key="gamespeed"/>
+            <MapOptions/>
+        </Column>
+        <Column title="OPTIONS">
+            <Checks bind="OPTION" key="opt"/>
+            <Amount option="GAMEOPTION_ADVANCED_START" key="points" label="Base points" values="-1=Usual for this game|200=200|400=400|600=600|800=800|1000=1000|1500=1500|2000=2000|3000=3000|5000=5000|10000=10000"/>
+        </Column>
+        <Column title="VICTORIES">
+            <Checks bind="VICTORY" key="vic"/>
+        </Column>
+    </CustomGame>
+
+    <Settings title="Options">
+        <Tab label="Game">
+            <Checks bind="PLAYEROPTION"/>
+        </Tab>
+        <Tab label="Graphics">
+            <Choice label="Screen Resolution"          key="VIDEO_SIZE" values="@modes"/>
+            <Choice label="Anti-Aliasing MultiSamples" key="VIDEO_SAMPLES" values="0=0|2=2|4=4|8=8|16=16" default="0"/>
+            <Choice label="Graphics Level"             off="1" values="High=0" default="0"/>
+            <Choice label="Render Quality Level"       off="1" values="High=0" default="0"/>
+            <Choice label="Globe Quality"              off="1" values="High=0" default="0"/>
+            <Choice label="Movie Quality"              off="1" values="High=0" default="0"/>
+            <Choice label="Opening Menu"               key="MENU" values="@menus"/>
+            <Check label="Single Unit Graphics"        key="GRAPHICOPTION_SINGLE_UNIT_GRAPHICS"/>
+            <Check label="Show Health Bars"            key="GRAPHICOPTION_HEALTH_BARS" default="1"/>
+            <Check label="Detailed City Info"          key="GRAPHICOPTION_CITY_DETAIL" off="1" default="1"/>
+            <Check label="No Combat Zoom"              key="GRAPHICOPTION_NO_COMBAT_ZOOM"/>
+            <Check label="No Enemy Glow"               key="GRAPHICOPTION_NO_ENEMY_GLOW" off="1"/>
+            <Check label="Animations Frozen"           key="GRAPHICOPTION_FROZEN_ANIMATIONS"/>
+            <Check label="Effects Disabled"            key="GRAPHICOPTION_EFFECTS_DISABLED"/>
+            <Check label="Globe View Buildings Disabled" off="1"/>
+            <Check label="Full-screen Mode"            key="VIDEO_FULLSCREEN"/>
+            <Check label="Low Resolution Textures"     off="1"/>
+            <Check label="High Detail Terrain"         off="1" default="1"/>
+            <Check label="No Movies"                   key="GRAPHICOPTION_NO_MOVIES"/>
+            <Check label="Show City Radius"            key="GRAPHICOPTION_CITY_RADIUS" off="1"/>
+        </Tab>
+        <Tab label="Audio">
+            <Slider label="Master Volume" key="VOLUME_MASTER"    default="16"/>
+            <Slider label="Music"         key="VOLUME_MUSIC"     default="19"/>
+            <Slider label="Sound Effects" key="VOLUME_EFFECTS"   default="19"/>
+            <Slider label="Speech"        key="VOLUME_SPEECH"    default="19"/>
+            <Slider label="Ambience"      key="VOLUME_AMBIENCE"  default="19"/>
+            <Slider label="Interface"     key="VOLUME_INTERFACE" default="19"/>
+        </Tab>
+        <Tab label="Other">
+            <Heading label="CLOCK"/>
+            <Check  label="Clock On"      key="CLOCK_ON" default="1"/>
+            <Check  label="24 Hour Clock" key="CLOCK_24" default="1"/>
+            <Check  label="Alarm On"      key="ALARM_ON"/>
+            <Choice label="Alarm Hours"   key="ALARM_HOUR" values="@0-23" default="0"/>
+            <Choice label="Alarm Mins"    key="ALARM_MINUTE" values="@0-59" default="0"/>
+            <Heading label="NETWORK"/>
+            <Choice label="Connection" off="1" values="Broadband=0|Modem=1" default="0"/>
+        </Tab>
+    </Settings>
+</MainMenu>

@@ -7,6 +7,7 @@
  * painted by cv4_end.py just before. */
 #ifndef CV4_REPLAYS_H
 #define CV4_REPLAYS_H
+#include "Cv4DllProc.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -35,7 +36,7 @@ inline std::string folder()
 inline FARPROC fn(const char* name)
 {
     HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
-    FARPROC p = m ? GetProcAddress(m, name) : 0;
+    FARPROC p = m ? cv4::proc(m, name) : 0;
     if (!p) fprintf(stderr, "[replay] %s missing\n", name);
     return p;
 }

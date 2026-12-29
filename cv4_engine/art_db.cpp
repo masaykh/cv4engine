@@ -19,49 +19,39 @@ namespace cv4engine {
 void ArtDb::addSearchRoot(const std::string& path)
 {
     mRoots.push_back(path);
-    /* Index every FPK in this root's Assets/ dir (Civ4 keeps them at the
-     * top level: Assets/Art0.FPK, Assets/Sounds0.FPK, etc.). Recursive
-     * scan would be safer but the convention is tight enough that the
-     * top-level Assets dir is sufficient for now. */
-    std::string assets = path + "/Assets";
-    /* Scan via FindFirstFile on Windows (portable enough; engine is
-     * Windows-only at the moment per the IPC server). */
-#if defined(_WIN32)
-    std::string pattern = assets + "/*.FPK";
-    /* Simplest: use stdio glob via _findfirst would need <io.h>; instead
-     * just try a known list of FPK names Civ4 ships. */
-    const char* known[] = {
-        "Art0.FPK", "Art1.FPK", "Art2.FPK",
-        "Sounds0.FPK", "Sounds1.FPK",
-        "Misc0.FPK", "Misc1.FPK", "Misc2.FPK",
-        "Movies0.FPK", "Movies1.FPK",
-    };
-    for (const char* name : known) {
-        std::string full = assets + "/" + name;
-        FILE* fp = fopen(full.c_str(), "rb");
-        if (!fp) continue;
-        fclose(fp);
-        auto a = std::make_unique<FpkArchive>();
-        if (a->open(full)) mFpks.push_back(std::move(a));
+    archivesOf(path);
+}
+
+/* What a mod's archives hold is kept apart from the base game's and from other
+ * mods': "_fpk_cache/@Caveman2Cosmos/Art/...". */
+static std::string cacheFolderOf(const std::string& root)
+{
+    std::string p = root;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    const size_t m = p.find("/Mods/");
+    return m == std::string::npos ? std::string() : "/@" + p.substr(p.find_last_of('/') + 1);
+}
+
+std::string assetRelative(std::string path)
+{
+    std::replace(path.begin(), path.end(), '\\', '/');
+    std::string low = path;
+    for (char& c : low) if (c >= 'A' && c <= 'Z') c += 32;
+    size_t at = low.find("_fpk_cache/");
+    if (at != std::string::npos) {
+        at += 11;
+        if (at < path.size() && path[at] == '@') at = path.find('/', at) + 1;
+        return path.substr(at);
     }
-#endif
+    at = low.find("/assets/");
+    return at == std::string::npos ? std::string() : path.substr(at + 8);
 }
 
 std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
 {
     if (rel.empty()) return std::string();
-    /* 1. Loose files: mod-overlay search-root chain wins over FPKs. */
-    if (!archivedOnly) for (const std::string& root : mRoots) {
-        std::string candidates[2] = {
-            root + "/" + rel,
-            root + "/Assets/" + rel,
-        };
-        for (const std::string& c : candidates) {
-            FILE* fp = fopen(c.c_str(), "rb");
-            if (fp) { fclose(fp); return c; }
-        }
-    }
-    /* 2. FPK fallback. Civ4 XML paths are 'Art/...' or 'art/...'; FPK keys
+    /* Folder by folder: loose files, then the folder's archives. */
+    /* Archives. Civ4 XML paths are 'Art/...' or 'art/...'; FPK keys
      * normalize to forward-slash. Extract on first miss into a cache dir
      * next to the engine binary, then return the cache path so callers
      * fopen() it as if it were a loose file.
@@ -98,13 +88,19 @@ std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
     };
     winMkdir(cacheRoot);
 #endif
-    for (const auto& a : mFpks) {
+    for (const std::string& root : mRoots) {
+    if (!archivedOnly) for (const char* sub : { "/", "/Assets/" }) {
+        const std::string c = root + sub + rel;
+        if (FILE* fp = fopen(c.c_str(), "rb")) { fclose(fp); return c; }
+    }
+    const std::string cacheDir = cacheRoot + cacheFolderOf(root);
+    for (const FpkArchive* a : archivesOf(root)) {
         const FpkArchive::Entry* e = a->find(rel);
         if (!e) continue;
         /* Cache path mirrors the archive entry's relative path. */
         std::string normRel = rel;
         std::replace(normRel.begin(), normRel.end(), '\\', '/');
-        std::string out = cacheRoot + "/" + normRel;
+        std::string out = cacheDir + "/" + normRel;
         /* Already extracted? */
         FILE* check = fopen(out.c_str(), "rb");
         if (check) { fclose(check); return out; }
@@ -134,6 +130,7 @@ std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
         fclose(wp);
         fprintf(stderr, "[artdb] FPK extracted: %s -> %s\n", rel.c_str(), out.c_str());
         return out;
+    }
     }
     return std::string();
 }
@@ -219,9 +216,9 @@ static std::vector<std::unique_ptr<pugi::xml_document>> openModularXml(
     if (s != std::string::npos) baseName = baseName.substr(s + 1);
     /* Walk every root's Assets/Modules/ tree for `*<baseName>` files. */
     int moduleCount = 0;
-    for (const std::string& root : roots) {
-        std::string modRoot = root + "/Assets/Modules";
-        walkDir(modRoot, [&](const std::string& full) {
+    for (const std::string& root : roots) for (const char* tree : { "/Assets/XML", "/Assets/Modules" }) {
+        const bool beside = !strcmp(tree, "/Assets/XML");      /* zAnimals_CIV4ArtDefines_Unit.xml next to the base file */
+        walkDir(root + tree, [&](const std::string& full) {
             std::string fn = full;
             size_t fs = fn.find_last_of("/\\");
             if (fs != std::string::npos) fn = fn.substr(fs + 1);
@@ -233,6 +230,7 @@ static std::vector<std::unique_ptr<pugi::xml_document>> openModularXml(
             std::string lcBase = baseName;
             for (char& c : lcBase) if (c >= 'A' && c <= 'Z') c += 32;
             if (tail != lcBase) return;
+            if (beside && (fn.size() == baseName.size() || fn[fn.size() - baseName.size() - 1] != '_')) return;
             auto d = std::make_unique<pugi::xml_document>();
             if (d->load_file(full.c_str())) {
                 fprintf(stderr, "[artdb] loaded module %s\n", full.c_str());
@@ -555,6 +553,22 @@ bool ArtDb::load()
     auto impArt   = readSimpleArtMulti(impArtDocs,   "ImprovementArtInfos", "ImprovementArtInfo");
     auto routeArt = readSimpleArtMulti(routeArtDocs, "RouteArtInfos",       "RouteArtInfo");
 
+    /* In the rules' order, if they told it. A module may repeat a type to change it. */
+    auto ordered = [this](std::vector<InfoEntry> infos, const char* kind) {
+        const std::vector<std::string> types = order ? order(kind) : std::vector<std::string>();
+        if (types.empty()) return infos;
+        std::unordered_map<std::string, std::string> tags;
+        for (const InfoEntry& e : infos) { std::string& t = tags[e.type]; if (!e.artDefTag.empty()) t = e.artDefTag; }
+        std::vector<InfoEntry> out;
+        for (const std::string& t : types) { InfoEntry e; e.type = t; e.artDefTag = tags[t]; out.push_back(e); }
+        return out;
+    };
+    featInfos  = ordered(featInfos,  "FEATURETYPE");
+    bonusInfos = ordered(bonusInfos, "BONUSTYPE");
+    terrInfos  = ordered(terrInfos,  "TERRAINTYPE");
+    impInfos   = ordered(impInfos,   "IMPROVEMENTTYPE");
+    routeInfos = ordered(routeInfos, "ROUTETYPE");
+
     auto merge = [this](const std::vector<InfoEntry>& infos,
                         const std::map<std::string, RawArt>& art,
                         std::vector<ArtInfo>& out) {
@@ -600,6 +614,7 @@ bool ArtDb::load()
         auto piece = readUnitInfoArray(*d);
         unitInfos.insert(unitInfos.end(), piece.begin(), piece.end());
     }
+    unitInfos = ordered(unitInfos, "UNITTYPE");
     auto unitArt = readSimpleArtMulti(unitArtDocs, "UnitArtInfos", "UnitArtInfo");
     merge(unitInfos, unitArt, mUnits);
     for (const InfoEntry& e : unitInfos) if (!e.artDefTag.empty()) mUnitFirst[e.type] = e.artDefTag;
@@ -757,21 +772,18 @@ void ArtDb::buildTextureIndex()
      * index by lowercased basename. Search-root order matters: the first is
      * preferred (mod → BTS → Warlords → vanilla — same as resolve()). */
     mTextureIndex.clear();
+    /* Entries of archives are kept by their name there, behind "fpk:"; resolve()
+     * extracts them when asked. */
     for (const std::string& root : mRoots) {
-        std::string artDir = root + "/Assets/Art";
-        walkDir(artDir, [this](const std::string& full) {
+        walkDir(root + "/Assets/Art", [this](const std::string& full) {
             if (isTextureExt(full))
                 mTextureIndex[lowercase(baseNameOf(full))].push_back(full);
         });
+        for (const FpkArchive* a : archivesOf(root))
+            for (const auto& kv : a->entries())
+                if (isTextureExt(kv.first))
+                    mTextureIndex[lowercase(baseNameOf(kv.first))].push_back("fpk:" + kv.first);
     }
-    /* FPK entries — recorded as the *relative* archive key. artDb.resolve()
-     * extracts on demand when called with that relative path, returning a
-     * cache-file path. We store the relative key here and translate at
-     * lookup time. */
-    for (const auto& a : mFpks)
-        for (const auto& kv : a->entries())
-            if (isTextureExt(kv.first))
-                mTextureIndex[lowercase(baseNameOf(kv.first))].push_back("fpk:" + kv.first);
     int rescued = 0;
     for (auto& kv : mTextureIndex) {
         const std::string first = kv.second.front();
@@ -998,13 +1010,8 @@ std::string ArtDb::unitClip(const std::string& kfm, int category, int variant)
     if (it == mKfm.end()) {
         /* Clips are named relative to the KFM, which may sit in an archive: go
          * through resolve() with a path relative to Assets. */
-        std::string rel = kfm;
-        for (char& c : rel) if (c == '\\') c = '/';
-        std::string low = rel;
-        for (char& c : low) if (c >= 'A' && c <= 'Z') c += 32;
-        size_t cut = low.find("_fpk_cache/");
-        cut = cut != std::string::npos ? cut + 11 : low.find("/assets/") != std::string::npos ? low.find("/assets/") + 8 : 0;
-        rel = rel.substr(cut);
+        std::string rel = assetRelative(kfm);
+        if (rel.empty()) rel = kfm;
         const std::string dir = rel.substr(0, rel.find_last_of('/') + 1);
         std::map<int, std::string> codes = readKfm(kfm);
         for (auto& kv : codes) {

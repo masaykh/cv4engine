@@ -30,6 +30,7 @@
 #ifndef CV4_MODHOST_PY_H
 #define CV4_MODHOST_PY_H
 
+#include <set>
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -489,12 +490,22 @@ inline PyObject* callFunctionObj(PyObject* fn, PyObject* args, const char* ctx)
 /* module.fxn(*args) in one step. `missing` (optional) is set true when the
  * module or attribute simply isn't there, distinguishing "no override" from
  * "override raised". */
+/* Scripts that could not be imported. Said once, and not tried again for each call: the
+ * search through all script folders per river plot took minutes. */
+inline std::set<std::string>& failedImports() { static std::set<std::string> s; return s; }
+
 inline PyObject* callModuleFunction(const char* module, const char* fxn,
                                     PyObject* args, bool* missing)
 {
     if (missing) *missing = false;
+    if (module && failedImports().count(module)) { if (missing) *missing = true; return 0; }
     PyObject* m = import(module);
-    if (!m) { if (missing) *missing = true; return 0; }
+    if (!m) {
+        if (missing) *missing = true;
+        if (module && failedImports().insert(module).second)
+            fprintf(stderr, "[py] %s could not be imported: %s\n", module, lastError());
+        return 0;
+    }
     PyObject* f = getFunction(m, fxn);
     decref(m);
     if (!f) { if (missing) *missing = true; return 0; }

@@ -1,3 +1,4 @@
+#include "Cv4ProgramDir.h"
 #include "Cv4UtilityFacade.h"
 #include "cv4_gamesetup.h"
 #include <stdio.h>
@@ -60,7 +61,7 @@ const char* Cv4UtilityFacade::getModName(bool /*bFullPath*/) const {
     if (cv4replays::naming()) return cv4saves::modName().c_str();    /* a replay is signed with it */
     /* The mod's folder is already the "program folder" (Cv4ProgramDir.h). Not NULL:
      * the DLL makes a string of it. */
-    return "";
+    return cv4progdir::ownReader() ? cv4progdir::modName().c_str() : "";
 }
 
 const char* Cv4UtilityFacade::getDLLPath() const {
@@ -150,6 +151,7 @@ static const std::map<std::wstring, std::wstring>& _gametext() {
         _scan_gametext_dir(R + "/Warlords/Assets/XML/Text", m);
         _scan_gametext_dir(bts + "/Assets/XML/Text", m);
         _scan_gametext_dir(mod + "/Assets/XML/Text", m);
+        _scan_gametext_dir(mod + "/Assets/XML/GameText", m);       /* Caveman2Cosmos */
         /* The modules keep their texts beside their other files. */
         _scan_gametext_dir(mod + "/Assets/Modules", m, true);
         fprintf(stderr, "[getText] loaded %u GameText keys\n", (unsigned)m.size());
@@ -221,6 +223,17 @@ static bool _gtPlace(const std::wstring& t, size_t i, wchar_t* type, int* arg)
     return true;
 }
 
+/* Where the blank's name ends: "_Name", or right after the number as in
+ * %s1Unit_Name and %s2PromotionName. Not in %d1HP or %d1s. */
+static size_t _gtNameEnd(const std::wstring& t, size_t i)
+{
+    size_t e = i;
+    bool line = false;
+    while (e < t.size() && (iswalnum(t[e]) || t[e] == L'_')) { if (t[e] == L'_') line = true; ++e; }
+    if (e == i) return i;
+    return line || (e > i + 1 && iswupper(t[i]) && iswlower(t[i + 1])) ? e : i;
+}
+
 static std::wstring _gtFormat(const std::wstring& t, __builtin_va_list ap)
 {
     GtArg args[9];
@@ -247,8 +260,7 @@ static std::wstring _gtFormat(const std::wstring& t, __builtin_va_list ap)
                 if (form) --form;
             }
             if (boxed) i = t.find(L']', i) + 1;
-            else if (i < t.size() && t[i] == L'_')
-                while (i < t.size() && (iswalnum(t[i]) || t[i] == L'_')) ++i;
+            else i = _gtNameEnd(t, i);
             if (c == L's') out += _gtArg(args[k].s, form);
             else if (c == L'f') {
                 _snwprintf(b, 63, L"%.2f", args[k].f); b[63] = 0;
@@ -453,6 +465,13 @@ void Cv4UtilityFacade::pumpMessages()
 }
 
 int Cv4UtilityFacade::getSymbolID(int iID) { return m_iface->getSymbolID(iID); }
+void Cv4UtilityFacade::setSymbolID(int iID, int iValue)
+{
+    if (!cv4progdir::ownReader() || iID < 0 || iID > 255) return;
+    std::vector<int>& v = symbolIds();
+    if ((int)v.size() <= iID) v.resize(iID + 1);
+    v[iID] = iValue;
+}
 
 static void* globals_of_dll()
 {

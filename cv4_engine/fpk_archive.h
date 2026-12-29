@@ -39,4 +39,8 @@ private:
     std::unordered_map<std::string, std::size_t> m_index; // normalized name -> m_entries
 };
 
+// Every archive directly in "<root>/Assets", whatever its name; read once and shared.
+// Patches ("...Patch0.FPK") come first, so that the first hit is the one to use.
+const std::vector<const FpkArchive*>& archivesOf(const std::string& root);
+
 } // namespace cv4engine

@@ -82,7 +82,11 @@ def _uni(s):
     try: return unicode(str(s), 'latin-1')
     except: return u""
 
+_noname = [0]
 def _put(w):
+    if not w.name and w.parent: _noname[0] += 1; w.name = "~%d" % _noname[0]
+    if 'ScreenResolution' in sys.modules and w.kind == 'P' and w.name in W:
+        for k in [n for n in ORDER if W[n].parent == w.name]: MainScreen().deleteWidget(k)     # begins empty
     old = W.get(w.name)
     if old is None: ORDER.append(w.name)
     else: w.hit = old.hit
@@ -106,7 +110,29 @@ class MainScreen(object):
     def addPanel(self, name, title, helpt, bV, bH, x, y, w, h, style=0, *r):
         p = self._put(Widget('P', name, "", x, y, w, h)); p.text = _uni(title); p.extra = num(style)
     def addScrollPanel(self, name, title, x, y, w, h, style=0, *r):
-        self._put(Widget('P', name, "", x, y, w, h)).extra = num(style)
+        p = self._put(Widget('P', name, "", x, y, w, h)); p.extra = num(style)
+        if 'ScreenResolution' in sys.modules: p.extra = [num(style), "", True, True]    # drawn by cv4_screens.part()
+    def attachPanelAt(self, parent, name, title, helpt, bV, bS, style, x, y, w, h, wt=-1, d1=-1, d2=-1, *r):
+        p = self._put(Widget('P', name, parent, x, y, w, h).act(wt, d1, d2))
+        p.text = _uni(title); p.extra = [num(style), "", bool(bV), bool(bS)]
+    def addDropDownBoxGFC(self, name, x, y, w, *r):
+        d = self._put(Widget('D', name, "", x, y, w, 24)); d.extra = []; d.d1 = 0
+    def addPullDownString(self, name, text, typ=0, data=0, sel=False, *r):
+        d = self.W.get(name)
+        if d is None or d.kind != 'D': return
+        d.extra.append([_uni(text), num(typ), num(data)])
+        if sel: d.d1 = len(d.extra) - 1
+    def getSelectedPullDownID(self, name):
+        d = self.W.get(name)
+        if d is None or d.kind != 'D': return 0
+        return d.d1
+    def getPullDownData(self, name, i):
+        try: return self.W[name].extra[num(i)][2]
+        except: return 0
+    def addSlider(self, name, x, y, w, h, value, low, high, *r):
+        if 'ScreenResolution' not in sys.modules: return
+        s = self._put(Widget('H', name, "", x, y, w, h))
+        s.d1 = num(value) - num(low); s.d2 = num(high) - num(low); s.extra = num(low)
     def setPanelSize(self, name, x, y, w, h):
         p = self.W.get(name)
         if p: p.x = num(x); p.y = num(y); p.w = num(w); p.h = num(h)
@@ -318,7 +344,10 @@ class MainScreen(object):
     def moveToBack(self, name):
         if name in self.W: self.ORDER.remove(name); self.ORDER.insert(0, name)
     def deleteWidget(self, name):
-        if name in self.W: del self.W[name]; self.ORDER.remove(name)
+        if name not in self.W: return
+        del self.W[name]; self.ORDER.remove(name)
+        if 'ScreenResolution' in sys.modules:           # what stood in it goes too
+            for k in [n for n in self.ORDER if self.W[n].parent == name]: self.deleteWidget(k)
 
     def setHelpTextArea(self, w, font, x, y, *r):
         # Where the mod wants help texts: they grow upward from y.
@@ -601,6 +630,12 @@ SYMBOLS = {'HAPPY': 0, 'UNHAPPY': 1, 'HEALTHY': 2, 'UNHEALTHY': 3, 'BULLET': 4, 
            'ANGRYPOP': 17, 'OPENBORDERS': 18, 'DEFENSIVEPACT': 19, 'MAP': 20, 'OCCUPATION': 21,
            'POWER': 22}
 
+def icons(s):
+    """[ICON_GOLD] and the like, which the original replaces before a script sees the text."""
+    if u'[ICON_' not in s: return s
+    try: return re.sub(u'\\[(ICON_[A-Z0-9_]+)\\]', lambda m: _translate(m) or m.group(0), s)
+    except: return s
+
 def markup(s):
     if u'[' in s:
         s = s.replace(u'[SPACE]', u' ')
@@ -608,7 +643,11 @@ def markup(s):
         if u'\x03' in s:
             if s[0] == u'\x03': s = s[1:]
             s = s.replace(u'\n\x03', u'\n').replace(u'\x03', u'\n')
+    if u'&#' in s: s = _number.sub(_letter, s)
     return s
+
+_number = re.compile(u'&#([0-9]{2,5});?')
+def _letter(m): return unichr(min(int(m.group(1)), 0xffff))
 
 # ---- textures ------------------------------------------------------------------
 
@@ -701,6 +740,8 @@ def snapshot():
         out.append("%s\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s" % (
             kind, w.name, x, y, ww, hh, tex, wt, d1, d2, fl, just, font, extra, text))
     origin = {}
+    import cv4_screens
+    apart = cv4_screens.part()
     def place(name):
         # (x, y) of a visible parent, or None when any ancestor is hidden
         if not name or name == "Background": return (0, 0)
@@ -716,7 +757,7 @@ def snapshot():
         return r
     for n in ORDER:
         w = W[n]
-        if not w.vis: continue
+        if not w.vis or n in apart: continue
         o = place(w.parent)
         if o is None: continue
         x = o[0] + w.x; y = o[1] + w.y
@@ -941,6 +982,8 @@ def publish():
     except: oops('signs'); g = ""
     s = _state['base'] + g + w + p + m + _state['help']
     if U.done(): s += "QUIT\n"
+    if _asked[0]: s += "MOUSE\n"
+    if 'ScreenResolution' in sys.modules: s += "HOVER\n"
     if s != _state['last']:
         _state['last'] = s
         U.hud(s)
@@ -1008,16 +1051,72 @@ def install(C, MI, themes, assets, resources):
         if m is not None and hasattr(m, 'CyAudioGame'):
             try: m.CyAudioGame = CyAudioGame
             except: pass
-    HUD[0] = MI.CvMainInterface()
+    import cv4_compat
+    log("renewed: %d" % cv4_compat.renew(C))
+    _mouse_install(C); _keys_install(); _tell_size()
+    # The one the mod's other scripts talk to.
+    HUD[0] = getattr(sys.modules.get('CvScreensInterface'), 'mainInterface', None)
+    if not hasattr(HUD[0], 'interfaceScreen'): HUD[0] = MI.CvMainInterface()
     _state['built'] = _state['base'] = _state['last'] = None
     import cv4_screens
     del cv4_screens.OPEN[:]; cv4_screens.MODELS.clear()     # left from the main menu
     log("installed %s" % time.ctime())
 
+# ---- the mouse, for scripts that ask (class Win32 of Caveman2Cosmos' DLL) ----
+class _Point:
+    def __init__(self, x, y): self.x = x; self.y = y
+MOUSE = [0, 0, 0, 0.0]      # place in the interface, buttons, wheel turned in all
+_asked = [0, 0]             # somebody wants it; asked for since the last refresh
+def _mouse_place():
+    _asked[0] = _asked[1] = 1
+    return _Point(MOUSE[0], MOUSE[1])
+_wheels = {}
+def _wheel_new():
+    _asked[0] = 1
+    n = len(_wheels) + 1
+    while _wheels.has_key(n): n += 1
+    _wheels[n] = MOUSE[3]
+    return n
+def _wheel_turned(n):
+    d = MOUSE[3] - _wheels.get(n, MOUSE[3])
+    _wheels[n] = MOUSE[3]
+    return d
+def _wheel_end(n):
+    if _wheels.has_key(n): del _wheels[n]
+def _mouse_install(C):
+    W32 = getattr(C, 'Win32', None)
+    if W32 is None: return
+    for k, f in (('getCursorPos', _mouse_place), ('screenToClient', lambda p: p),
+                 ('isLMB', lambda: bool(MOUSE[2] & 1)), ('isRMB', lambda: bool(MOUSE[2] & 2)), ('isMMB', lambda: bool(MOUSE[2] & 4)),
+                 ('registerMouseWheelListener', _wheel_new), ('unregisterMouseWheelListener', _wheel_end),
+                 ('getMouseWheelDiff', _wheel_turned)):
+        setattr(W32, k, staticmethod(f))
+
+def _keys_install():
+    """Caveman2Cosmos asks wx for Alt, Ctrl and Shift; only the engine's window knows."""
+    if 'ScreenResolution' not in sys.modules: return
+    try:
+        import InputData
+        def held():
+            k = U.keys()
+            return [bool(k & 4), bool(k & 2), bool(k & 1)]
+        InputData.instance.getModifierKeys = held
+        InputData.instance.isKeyDown = lambda key: False
+    except: oops('keys')
+
+def _tell_size():
+    """Caveman2Cosmos keeps the window's size in a module of its own."""
+    S = sys.modules.get('ScreenResolution')
+    if S is None or not hasattr(S, 'calibrate') or [S.x, S.y] == RES: return
+    S.x, S.y = RES
+    try: S.calibrate()
+    except: oops('window size')
+
 def resize(w, h):
     w = num(w); h = num(h)
     if w > 300 and h > 200 and [w, h] != RES:
         RES[0] = w; RES[1] = h
+        _tell_size()
         _state['built'] = None
         import cv4_screens
         cv4_screens.forget_layout()
@@ -1047,6 +1146,7 @@ def refresh():
     """Bring the HUD up to date and pass it on."""
     if HUD[0] is None: return
     import cv4_screens
+    _tell_size(); _asked[1] = 0
     if _state['base'] is not None and _state['built'] and cv4_screens.playing(): publish(); return
     try:
         import cv4_options
@@ -1091,14 +1191,32 @@ def _wb_page():
     if not WB.ON[0] or WB.DIPLO[0] is None: return False
     WB.key('KB_ESCAPE'); return True
 
+def _numpad(C, key):
+    """The number pad moves the selected units one plot."""
+    n = key - int(C.InputTypes.KB_NUMPAD1)
+    if not 0 <= n < 9 or n == 4 or not U.selection(): return
+    u = C.CyInterface().getHeadSelectedUnit()
+    if u is None: return
+    p = C.CyMap().plot(u.getX() + n % 3 - 1, u.getY() + n // 3 - 1)
+    if p is not None and not p.isNone(): command('target', p.getX(), p.getY(), 1, 0)
+
 def command(verb, a, b, c, d):
     """An engine-side action: ui <verb> <a> <b> <c> <d>."""
     try:
         C = GC[1]
         if verb == 'size': resize(a, b)
+        elif verb == 'mouse':
+            MOUSE[0] = a; MOUSE[1] = b; MOUSE[2] = c; MOUSE[3] += d / 120.0
+            if _asked[1]: U.dirty()
         elif verb == 'select': U.select(a, b)
         elif verb == 'mode': U.mode(a)
         elif verb == 'keys': U.keys(a)
+        elif verb == 'key':
+            import cv4_screens
+            if cv4_screens.main_key(a): return
+            i = U.hotkey(a, b, c)
+            if i >= 0: U.execute(int(C.WidgetTypes.WIDGET_ACTION), i, -1)
+            elif not U.keys(): _numpad(C, a)
         elif verb == 'city': U.select_city(a, b)
         elif verb == 'cityplot': U.city_plot(a, b, c)
         elif verb == 'over':

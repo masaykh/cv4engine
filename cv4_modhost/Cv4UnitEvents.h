@@ -7,6 +7,7 @@
  * posts the lines between ticks; nothing here waits for the engine.
  *
  * Line formats are in cv4_ipc.h, CV4_CTRL_METHOD_UNIT_EVENTS. */
+#include "Cv4DllProc.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ class Cv4UnitEvents : public Cv4EntityDefault
 {
 public:
     explicit Cv4UnitEvents(cv4_ipc_conn* c)
-        : m_live(0), m_tried(false), m_ok(false), m_busyUntil(0), m_combat(-2) {}
+        : m_live(0), m_tried(false), m_ok(false), m_busyUntil(0), m_stepSecs(1.0f), m_combat(-2) {}
 
     void setInterface(Cv4LiveInterface* i) { m_live = i; }
 
@@ -62,27 +63,22 @@ public:
         return e && m_live && m_ok && m_live->isUnitSelected(m_owner(e), m_id(e));
     }
 
-    /* A walk: one QueueMove per plot, then ExecuteMove. */
+    /* A walk: one QueueMove per plot, then ExecuteMove. The DLL leaves the
+     * second out when a group stops before its goal with moves left (advancing
+     * after a battle, or the way is suddenly closed) and for some moves that
+     * are no mission: finishMoves() after its step sends those off. */
     virtual void QueueMove(CvUnitEntity* e, const CvPlot* p)
     {
         if (e && p && bind()) m_paths[(const void*)e].push_back(p);
     }
-    virtual void SetPosition(CvUnitEntity* e, const CvPlot*) { m_paths.erase((const void*)e); }
+    /* On to a plot nobody sees: as far as it was seen, it still walked. */
+    virtual void SetPosition(CvUnitEntity* e, const CvPlot*) { walk((const void*)e, m_stepSecs); }
+    void finishMoves() { while (!m_paths.empty()) walk(m_paths.begin()->first, m_stepSecs); }
     virtual void ExecuteMove(CvUnitEntity* e, float seconds, bool bCombat)
     {
-        std::map<const void*, std::vector<const CvPlot*> >::iterator it = m_paths.find((const void*)e);
-        if (it == m_paths.end()) return;
-        if (!bCombat) {
-            char b[64];
-            _snprintf(b, sizeof b, "M %d %d %.3f", m_seenOwner(e, -1), m_id(e), seconds);
-            m_lines += b;
-            for (size_t i = 0; i < it->second.size(); ++i) {
-                _snprintf(b, sizeof b, " %d %d", m_plotX(it->second[i]), m_plotY(it->second[i]));
-                m_lines += b;
-            }
-            m_lines += "\n";
-        }
-        m_paths.erase(it);
+        if (bCombat) { m_paths.erase((const void*)e); return; }
+        if (seconds > 0.0f) m_stepSecs = seconds;
+        walk((const void*)e, seconds);
     }
 
     virtual void AddMission(const CvMissionDefinition* d)
@@ -109,7 +105,7 @@ public:
             /* AoE counts damage in 1000ths, plain BTS in 100ths. */
             HMODULE dll = GetModuleHandleA("CvGameCoreDLL.dll");
             typedef int (__thiscall *Max)(const void*);
-            Max max = (Max)GetProcAddress(dll, "?maxHitPoints@CvUnit@@QBEHXZ");
+            Max max = (Max)cv4::proc(dll, "?maxHitPoints@CvUnit@@QBEHXZ");
             const int most = max ? max(a) : 100;
             int h[4];
             for (int i = 0; i < 4; ++i) {
@@ -131,13 +127,28 @@ public:
     }
 
 private:
+    void walk(const void* e, float seconds)
+    {
+        std::map<const void*, std::vector<const CvPlot*> >::iterator it = m_paths.find(e);
+        if (it == m_paths.end()) return;
+        char b[64];
+        _snprintf(b, sizeof b, "M %d %d %.3f", m_seenOwner(e, -1), m_id(e), seconds);
+        m_lines += b;
+        for (size_t i = 0; i < it->second.size(); ++i) {
+            _snprintf(b, sizeof b, " %d %d", m_plotX(it->second[i]), m_plotY(it->second[i]));
+            m_lines += b;
+        }
+        m_lines += "\n";
+        m_paths.erase(it);
+    }
+
     bool bind()
     {
         if (m_tried) return m_ok;
         m_tried = m_ok = true;
         HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
 #define CV4_UE(field, name) \
-        do { *(void**)&field = (void*)GetProcAddress(h, name); \
+        do { *(void**)&field = (void*)cv4::proc(h, name); \
              if (!field) { m_ok = false; fprintf(stderr, "[units] DLL export missing: %s\n", name); } } while (0)
         CV4_UE(m_setEntity,   "?setEntity@CvDLLEntity@@QAEXPAVCvEntity@@@Z");
         CV4_UE(m_id,          "?getID@CvUnit@@QBEHXZ");
@@ -163,7 +174,7 @@ public:
     void learnMissions(void* globals, HMODULE h)
     {
         typedef int (__thiscall *TypeFn)(const void*, const char*, bool);
-        TypeFn type = (TypeFn)GetProcAddress(h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
+        TypeFn type = (TypeFn)cv4::proc(h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
         if (!type || !globals) { fprintf(stderr, "[units] missions unknown: no battles or actions\n"); return; }
         m_combat = type(globals, "MISSION_BEGIN_COMBAT", true);
         /* Clip numbers: BaseID in Civ4AnimationInfos.xml. */
@@ -188,6 +199,7 @@ private:
     Cv4LiveInterface* m_live;
     bool m_tried, m_ok;
     DWORD m_busyUntil;
+    float m_stepSecs;            /* for one plot, as the DLL last had it */
     int m_combat;
     std::map<int, int> m_action;
     std::string m_lines;

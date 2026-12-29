@@ -7,6 +7,7 @@
 #include <memory>
 #include <unordered_map>
 #include <map>
+#include <functional>
 
 /* Civ4 art-define database: reads CIV4*Infos.xml + CIV4ArtDefines_*.xml from
  * the mod-overlay search roots (mod → BTS → vanilla) and answers "for
@@ -16,6 +17,9 @@
  * uses for the DLL. */
 
 namespace cv4engine {
+
+/* "Art/Units/..." of a path resolve() gave, to ask it for a neighbouring file. */
+std::string assetRelative(std::string path);
 
 struct ArtInfo
 {
@@ -75,6 +79,10 @@ public:
      * Each root is the directory CONTAINING an `Assets/` subdir (same
      * convention modhost uses). */
     void addSearchRoot(const std::string& path);
+
+    /* The rules' numbering of a kind, asked once by load(): type names by index. An empty
+     * answer means the order in the XML files. */
+    std::function<std::vector<std::string>(const char* kind)> order;
 
     /* Read all art-define XMLs from the registered roots. Returns false on
      * fatal parse errors; missing files are tolerated (just leave the
@@ -165,12 +173,6 @@ private:
     std::string clipNamed(const std::string& kfm, const char* word);
 
     std::vector<std::string>          mRoots;
-    /* Indexed FPK archives discovered under the search roots. Searched
-     * AFTER loose files (loose-file mod overrides win), so the order is:
-     * root1/loose → root2/loose → ... → root1/fpk → root2/fpk → ...
-     * Cache dir used to materialize FPK entries as real files niflib can
-     * fopen — see `extractedCacheDir()`. */
-    std::vector<std::unique_ptr<FpkArchive>> mFpks;
     /* Index-keyed tables. The CIV4*Infos.xml order defines the integer
      * indices used in cv4_plot_snap. Missing art-info entries leave the
      * slot at default (empty paths). */

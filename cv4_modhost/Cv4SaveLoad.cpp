@@ -5,6 +5,7 @@
 //
 // zlib comes with the game (zlib1.dll) and is looked up at run time.
 
+#include "Cv4DllProc.h"
 #include "Cv4SaveLoad.h"
 #include "FDataStreamBase.h"      // from the SDK; no virtual destructor, the slots count from Rewind
 
@@ -414,11 +415,11 @@ static int zlib_resolve() {
         fprintf(stderr, "Cv4SaveLoad: zlib1.dll not loadable\n");
         return 0;
     }
-    fn_inflateInit_ = (fn_inflateInit_t) GetProcAddress(z, "inflateInit_");
-    fn_inflate      = (fn_inflate_t)     GetProcAddress(z, "inflate");
-    fn_inflateEnd   = (fn_inflateEnd_t)  GetProcAddress(z, "inflateEnd");
-    fn_inflateReset = (fn_inflateReset_t)GetProcAddress(z, "inflateReset");
-    fn_zlibVersion  = (fn_zlibVersion_t) GetProcAddress(z, "zlibVersion");
+    fn_inflateInit_ = (fn_inflateInit_t) cv4::proc(z, "inflateInit_");
+    fn_inflate      = (fn_inflate_t)     cv4::proc(z, "inflate");
+    fn_inflateEnd   = (fn_inflateEnd_t)  cv4::proc(z, "inflateEnd");
+    fn_inflateReset = (fn_inflateReset_t)cv4::proc(z, "inflateReset");
+    fn_zlibVersion  = (fn_zlibVersion_t) cv4::proc(z, "zlibVersion");
     fprintf(stderr, "Cv4SaveLoad: zlib %s (Init=%p inflate=%p End=%p)\n",
             fn_zlibVersion ? fn_zlibVersion() : "?",
             fn_inflateInit_, fn_inflate, fn_inflateEnd);
@@ -606,9 +607,9 @@ public:
     Md5() {
         memset(&m_ctx, 0, sizeof m_ctx);
         HMODULE a = LoadLibraryA("advapi32.dll");
-        m_init   = a ? (InitFn)  GetProcAddress(a, "MD5Init")   : 0;
-        m_update = a ? (UpdateFn)GetProcAddress(a, "MD5Update") : 0;
-        m_final  = a ? (InitFn)  GetProcAddress(a, "MD5Final")  : 0;
+        m_init   = a ? (InitFn)  cv4::proc(a, "MD5Init")   : 0;
+        m_update = a ? (UpdateFn)cv4::proc(a, "MD5Update") : 0;
+        m_final  = a ? (InitFn)  cv4::proc(a, "MD5Final")  : 0;
         if (ok()) m_init(&m_ctx);
     }
     bool ok() const { return m_init && m_update && m_final; }
@@ -757,20 +758,20 @@ int cv4_save_savefile(HMODULE hmod, void* p_globals, const char* path, const cha
     if (!hmod || !p_globals || !path || !zlib_resolve()) return 0;
     if (!fn_deflate) {
         HMODULE z = GetModuleHandleA("zlib1.dll");
-        fn_deflateInit_ = (fn_deflateInit_t)GetProcAddress(z, "deflateInit_");
-        fn_deflateEnd   = (fn_deflateEnd_t) GetProcAddress(z, "deflateEnd");
-        fn_deflate      = (fn_deflate_t)    GetProcAddress(z, "deflate");
+        fn_deflateInit_ = (fn_deflateInit_t)cv4::proc(z, "deflateInit_");
+        fn_deflateEnd   = (fn_deflateEnd_t) cv4::proc(z, "deflateEnd");
+        fn_deflate      = (fn_deflate_t)    cv4::proc(z, "deflate");
         if (!fn_deflateInit_ || !fn_deflateEnd || !fn_deflate) { fn_deflate = 0; return 0; }
     }
-    FARPROC pGetIC   = GetProcAddress(hmod, "?getInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
-    FARPROC pICWrite = GetProcAddress(hmod, "?write@CvInitCore@@UAEXPAVFDataStreamBase@@@Z");
-    FARPROC pGetGame = GetProcAddress(hmod, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
-    FARPROC pGetMap  = GetProcAddress(hmod, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
-    FARPROC pMapWrite = GetProcAddress(hmod, "?write@CvMap@@UAEXPAVFDataStreamBase@@@Z");
-    FARPROC pTeam    = GetProcAddress(hmod, "?getTeamNonInl@CvTeamAI@@SAAAV1@W4TeamTypes@@@Z");
-    FARPROC pPlayer  = GetProcAddress(hmod, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
-    FARPROC pERInst  = GetProcAddress(hmod, "?getInstance@CvEventReporter@@SAAAV1@XZ");
-    FARPROC pERWrite = GetProcAddress(hmod, "?writeStatistics@CvEventReporter@@QAEXPAVFDataStreamBase@@@Z");
+    FARPROC pGetIC   = cv4::proc(hmod, "?getInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
+    FARPROC pICWrite = cv4::proc(hmod, "?write@CvInitCore@@UAEXPAVFDataStreamBase@@@Z");
+    FARPROC pGetGame = cv4::proc(hmod, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
+    FARPROC pGetMap  = cv4::proc(hmod, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
+    FARPROC pMapWrite = cv4::proc(hmod, "?write@CvMap@@UAEXPAVFDataStreamBase@@@Z");
+    FARPROC pTeam    = cv4::proc(hmod, "?getTeamNonInl@CvTeamAI@@SAAAV1@W4TeamTypes@@@Z");
+    FARPROC pPlayer  = cv4::proc(hmod, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
+    FARPROC pERInst  = cv4::proc(hmod, "?getInstance@CvEventReporter@@SAAAV1@XZ");
+    FARPROC pERWrite = cv4::proc(hmod, "?writeStatistics@CvEventReporter@@QAEXPAVFDataStreamBase@@@Z");
     if (!pGetIC || !pICWrite || !pGetGame || !pGetMap || !pMapWrite || !pTeam || !pPlayer || !pERInst || !pERWrite) {
         fprintf(stderr, "Cv4SaveLoad: this DLL lacks an export needed for saving\n");
         return 0;
@@ -839,7 +840,7 @@ int cv4_save_savefile(HMODULE hmod, void* p_globals, const char* path, const cha
         sum.Write(e.unknown); sum.Write(e.version); sum.Write((byte)e.flag);
         for (int i = 0; i < 5; ++i) sum.WriteString(e.lock[i]);
         typedef const CvWString& (__thiscall *PasswordFn)(void*, int);
-        PasswordFn password = (PasswordFn)GetProcAddress(hmod, "?getCivPassword@CvInitCore@@QBEABVCvWString@@W4PlayerTypes@@@Z");
+        PasswordFn password = (PasswordFn)cv4::proc(hmod, "?getCivPassword@CvInitCore@@QBEABVCvWString@@W4PlayerTypes@@@Z");
         void* ic = (g->*cast_mfp<mfp_p_void_t>(pGetIC))();
         for (int i = 0; i < save_shape().players; ++i) {
             if (password) sum.WriteString((const std::wstring&)password(ic, i));
@@ -899,13 +900,13 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     HMODULE hmod = hMod;
 
     // ── CvInitCore::read into the LOADED init core
-    FARPROC pGetLoadedIC = GetProcAddress(hmod, "?getLoadedInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
-    FARPROC pGetIC       = GetProcAddress(hmod, "?getInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
-    FARPROC pICRead      = GetProcAddress(hmod, "?read@CvInitCore@@UAEXPAVFDataStreamBase@@@Z");
-    FARPROC pICResetGame = GetProcAddress(hmod, "?resetGame@CvInitCore@@QAEXPAV1@_N1@Z");
-    FARPROC pICResetPlrs = GetProcAddress(hmod, "?resetPlayers@CvInitCore@@QAEXPAV1@_N1@Z");
-    FARPROC pICSetActive = GetProcAddress(hmod, "?setActivePlayer@CvInitCore@@QAEXW4PlayerTypes@@@Z");
-    FARPROC pICSetType   = GetProcAddress(hmod, "?setType@CvInitCore@@QAEXW4GameType@@@Z");
+    FARPROC pGetLoadedIC = cv4::proc(hmod, "?getLoadedInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
+    FARPROC pGetIC       = cv4::proc(hmod, "?getInitCore@CvGlobals@@QAEAAVCvInitCore@@XZ");
+    FARPROC pICRead      = cv4::proc(hmod, "?read@CvInitCore@@UAEXPAVFDataStreamBase@@@Z");
+    FARPROC pICResetGame = cv4::proc(hmod, "?resetGame@CvInitCore@@QAEXPAV1@_N1@Z");
+    FARPROC pICResetPlrs = cv4::proc(hmod, "?resetPlayers@CvInitCore@@QAEXPAV1@_N1@Z");
+    FARPROC pICSetActive = cv4::proc(hmod, "?setActivePlayer@CvInitCore@@QAEXW4PlayerTypes@@@Z");
+    FARPROC pICSetType   = cv4::proc(hmod, "?setType@CvInitCore@@QAEXW4GameType@@@Z");
     if (!pGetLoadedIC || !pGetIC || !pICRead || !pICResetGame || !pICResetPlrs || !pICSetActive || !pICSetType) {
         fprintf(stderr, "Cv4SaveLoad: missing required InitCore exports\n");
         fclose(f);
@@ -915,6 +916,13 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     StubObj* p_globals_obj = (StubObj*)p_globals;
     void* p_loaded_ic = (p_globals_obj->*cast_mfp<mfp_p_void_t>(pGetLoadedIC))();
     void* p_main_ic   = (p_globals_obj->*cast_mfp<mfp_p_void_t>(pGetIC))();
+
+    /* The original readies this object before reading into it; Caveman2Cosmos
+     * makes its list of game options only then. -1 = no game mode yet. */
+    if (FARPROC pICInit = cv4::proc(hmod, "?init@CvInitCore@@QAEXW4GameMode@@@Z")) {
+        typedef void (__thiscall *InitFn)(void*, int);
+        ((InitFn)pICInit)(p_loaded_ic, -1);
+    }
 
     FDataStreamBase* p_stream_for_ic = &file;
     if (!seh_call_member_1p(p_loaded_ic, (void*)pICRead, p_stream_for_ic,
@@ -957,9 +965,9 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
         const int kAoEMaxPlayers = save_shape().players;
         typedef int  (__thiscall *GetCivFn)(void*, int);
         typedef void (__thiscall *SetCivFn)(void*, int, int);
-        GetCivFn getCiv = (GetCivFn)GetProcAddress(
+        GetCivFn getCiv = (GetCivFn)cv4::proc(
             hmod, "?getCiv@CvInitCore@@QBE?AW4CivilizationTypes@@W4PlayerTypes@@@Z");
-        SetCivFn setCiv = (SetCivFn)GetProcAddress(
+        SetCivFn setCiv = (SetCivFn)cv4::proc(
             hmod, "?setCiv@CvInitCore@@QAEXW4PlayerTypes@@W4CivilizationTypes@@@Z");
         if (!getCiv || !setCiv) {
             fprintf(stderr, "Cv4SaveLoad: ABORT — CvInitCore::getCiv/setCiv not exported\n");
@@ -1015,7 +1023,7 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
         typedef int (StubObj::*getter_t)();
         fprintf(stderr, "Cv4SaveLoad: DLL info counts (before CvGame::read):\n");
         for (size_t i = 0; i < sizeof(counts)/sizeof(counts[0]); ++i) {
-            FARPROC fn = GetProcAddress(hmod, counts[i].mangled);
+            FARPROC fn = cv4::proc(hmod, counts[i].mangled);
             if (!fn) { fprintf(stderr, "  %-22s = (export missing)\n", counts[i].name); continue; }
             union { void* raw; getter_t m; } u; u.raw = (void*)fn;
             int n = (g->*(u.m))();
@@ -1036,8 +1044,8 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     // Hot seat: HOTSEAT_NEW=6, HOTSEAT_SCENARIO=7, HOTSEAT_LOAD=8.
     typedef int (__thiscall *TypeFn)(void*);
     typedef int (__thiscall *StatusFn)(void*, int);
-    TypeFn   icType   = (TypeFn)GetProcAddress(hmod, "?getType@CvInitCore@@QBE?AW4GameType@@XZ");
-    StatusFn icStatus = (StatusFn)GetProcAddress(hmod, "?getSlotStatus@CvInitCore@@QBE?AW4SlotStatus@@W4PlayerTypes@@@Z");
+    TypeFn   icType   = (TypeFn)cv4::proc(hmod, "?getType@CvInitCore@@QBE?AW4GameType@@XZ");
+    StatusFn icStatus = (StatusFn)cv4::proc(hmod, "?getSlotStatus@CvInitCore@@QBE?AW4SlotStatus@@W4PlayerTypes@@@Z");
     std::vector<int> humans;                      // SS_TAKEN = 3
     for (int i = 0; icStatus && i < save_shape().civs; ++i) if (icStatus(p_loaded_ic, i) == 3) humans.push_back(i);
     if (humans.empty()) humans.push_back(0);
@@ -1055,20 +1063,20 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
 
     // CvGame::read, CvMap::read, CvTeam::read × MAX_TEAMS (=18), CvPlayer::read × MAX_PLAYERS (=18),
     // CvEventReporter::readStatistics
-    FARPROC pGetGame   = GetProcAddress(hmod, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
-    FARPROC pGetMap    = GetProcAddress(hmod, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
-    FARPROC pGameRead  = GetProcAddress(hmod, "?read@CvGame@@UAEXPAVFDataStreamBase@@@Z");
-    FARPROC pMapRead   = GetProcAddress(hmod, "?read@CvMap@@UAEXPAVFDataStreamBase@@@Z");
-    FARPROC pGetTeam   = GetProcAddress(hmod, "?getTeamNonInl@CvTeamAI@@SAAAV1@W4TeamTypes@@@Z");
-    FARPROC pGetPlayer = GetProcAddress(hmod, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
+    FARPROC pGetGame   = cv4::proc(hmod, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
+    FARPROC pGetMap    = cv4::proc(hmod, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
+    FARPROC pGameRead  = cv4::proc(hmod, "?read@CvGame@@UAEXPAVFDataStreamBase@@@Z");
+    FARPROC pMapRead   = cv4::proc(hmod, "?read@CvMap@@UAEXPAVFDataStreamBase@@@Z");
+    FARPROC pGetTeam   = cv4::proc(hmod, "?getTeamNonInl@CvTeamAI@@SAAAV1@W4TeamTypes@@@Z");
+    FARPROC pGetPlayer = cv4::proc(hmod, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
     // CvTeam::read and CvPlayer::read are virtual but NOT in the export
     // table. Dispatch via vtable slot (counted from SDK header):
     //   CvTeam: vtable[33] = read    (33 virtuals declared before)
     //   CvPlayer: vtable[64] = read  (64 virtuals declared before)
     const int CV_TEAM_READ_SLOT   = 33;
     const int CV_PLAYER_READ_SLOT = save_shape().playerRead;
-    FARPROC pERInst    = GetProcAddress(hmod, "?getInstance@CvEventReporter@@SAAAV1@XZ");
-    FARPROC pERReadSt  = GetProcAddress(hmod, "?readStatistics@CvEventReporter@@QAEXPAVFDataStreamBase@@@Z");
+    FARPROC pERInst    = cv4::proc(hmod, "?getInstance@CvEventReporter@@SAAAV1@XZ");
+    FARPROC pERReadSt  = cv4::proc(hmod, "?readStatistics@CvEventReporter@@QAEXPAVFDataStreamBase@@@Z");
 
     if (!pGetGame || !pGameRead || !pMapRead || !pGetTeam || !pGetPlayer) {
         fprintf(stderr, "Cv4SaveLoad: missing read exports\n");
@@ -1228,7 +1236,7 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     // Retail BTS engine calls this after savefile load to set up rendering
     // resources. Skipping it leaves CvPlayer in a half-initialized state
     // that crashes CvGame::update.
-    FARPROC pPlayerSetupGfx = GetProcAddress(hmod, "?setupGraphical@CvPlayer@@QAEXXZ");
+    FARPROC pPlayerSetupGfx = cv4::proc(hmod, "?setupGraphical@CvPlayer@@QAEXXZ");
     if (pPlayerSetupGfx) {
         int gfx_done = 0;
         for (int i = 0; i < kMaxPlayers; ++i) {
@@ -1253,12 +1261,12 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     // player switch logic that retail uses to finalize post-load state.
     // Distinct from CvInitCore::setActivePlayer (which we already called).
     // Hot seat: whoever's turn it is goes on.
-    if (humans.size() > 1) if (FARPROC pTurn = GetProcAddress(hmod, "?isTurnActive@CvPlayer@@QBE_NXZ")) {
+    if (humans.size() > 1) if (FARPROC pTurn = cv4::proc(hmod, "?isTurnActive@CvPlayer@@QBE_NXZ")) {
         typedef bool (__thiscall *TurnFn)(void*);
         for (size_t k = 0; k < humans.size(); ++k) if (((TurnFn)pTurn)(fnGetPlayer(humans[k]))) { active = humans[k]; break; }
         (p_main_ic_obj->*cast_mfp<mfp_v_int_t>(pICSetActive))(active);
     }
-    FARPROC pGameSetActive = GetProcAddress(hmod, "?setActivePlayer@CvGame@@QAEXW4PlayerTypes@@_N@Z");
+    FARPROC pGameSetActive = cv4::proc(hmod, "?setActivePlayer@CvGame@@QAEXW4PlayerTypes@@_N@Z");
     if (pGameSetActive) {
         if (seh_call_set_active_player(p_game, (void*)pGameSetActive, active)) {
             fprintf(stderr, "Cv4SaveLoad: CvGame::setActivePlayer(%d) called OK\n", active);
@@ -1273,7 +1281,7 @@ int cv4_load_savefile(HMODULE hMod, void* p_globals, const char* path) {
     // retail BTS offset, not AoE's, and forcing it would also resurrect civs
     // eliminated before the save: their slot status stays SS_COMPUTER.)
     // A load with nobody alive is not a playable game, so report it.
-    FARPROC pIsAlive = GetProcAddress(hmod, "?isAlive@CvPlayer@@QBE_NXZ");
+    FARPROC pIsAlive = cv4::proc(hmod, "?isAlive@CvPlayer@@QBE_NXZ");
     if (pIsAlive) {
         typedef bool (StubObj::*mfp_isAlive_t)();
         int alive = 0;
@@ -1298,7 +1306,7 @@ std::string md5_text(const std::string& s) { Md5 m; m.add(s.data(), s.size()); r
 static FARPROC replay_fn(const char* name)
 {
     HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
-    return m ? GetProcAddress(m, name) : 0;
+    return m ? cv4::proc(m, name) : 0;
 }
 
 bool replay_write(void* info, const char* path)

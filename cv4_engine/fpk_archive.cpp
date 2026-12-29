@@ -10,7 +10,10 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 
@@ -193,6 +196,32 @@ bool FpkArchive::readEntry(const Entry& entry, std::vector<uint8_t>& out) const 
         return fail(m_path, "cannot read entry");
     }
     return true;
+}
+
+const std::vector<const FpkArchive*>& archivesOf(const std::string& root) {
+    static std::mutex mutex;
+    static std::map<std::string, std::vector<const FpkArchive*>> known;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = known.find(root);
+    if (it != known.end())
+        return it->second;
+    std::vector<std::pair<bool, std::string>> files; // no patch, name
+    std::error_code ec;
+    for (std::filesystem::directory_iterator dir(root + "/Assets", ec), end; !ec && dir != end; dir.increment(ec)) {
+        const std::string name = dir->path().filename().string(), low = lookupKey(name);
+        if (low.size() > 4 && low.compare(low.size() - 4, 4, ".fpk") == 0)
+            files.emplace_back(low.find("patch") == std::string::npos, name);
+    }
+    std::sort(files.begin(), files.end());
+    std::vector<const FpkArchive*>& out = known[root];
+    for (const auto& file : files) {
+        auto archive = std::make_unique<FpkArchive>();
+        if (!archive->open(root + "/Assets/" + file.second))
+            continue;
+        std::fprintf(stderr, "[fpk] %s: %zu files\n", archive->path().c_str(), archive->entries().size());
+        out.push_back(archive.release()); // for the whole run
+    }
+    return out;
 }
 
 } // namespace cv4engine

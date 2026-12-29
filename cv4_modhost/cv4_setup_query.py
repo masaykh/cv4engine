@@ -213,10 +213,21 @@ def dump_setup(path):
     _simple_section(out, 'SEALEVEL',  gc.getNumSeaLevelInfos,     gc.getSeaLevelInfo)
     _simple_section(out, 'ERA',       gc.getNumEraInfos,          gc.getEraInfo)
     _simple_section(out, 'GAMESPEED', gc.getNumGameSpeedInfos,    gc.getGameSpeedInfo)
-    _simple_section(out, 'TURNTIMER', gc.getNumTurnTimerInfos,    gc.getTurnTimerInfo)
-    _simple_section(out, 'CALENDAR',  gc.getNumCalendarInfos,     gc.getCalendarInfo)
+    if hasattr(gc, 'getNumTurnTimerInfos'):         # Caveman2Cosmos does not tell scripts
+        _simple_section(out, 'TURNTIMER', gc.getNumTurnTimerInfos, gc.getTurnTimerInfo)
+    if hasattr(gc, 'getNumCalendarInfos'):
+        _simple_section(out, 'CALENDAR',  gc.getNumCalendarInfos,  gc.getCalendarInfo)
     _simple_section(out, 'OPTION',    gc.getNumGameOptionInfos,   gc.getGameOptionInfo, option_extra)
     _simple_section(out, 'VICTORY',   gc.getNumVictoryInfos,      gc.getVictoryInfo)
+
+    # The rules' own numbering of what is drawn: with modules switched off or merged, the
+    # order in the XML files says something else.
+    for kind, name in (('TERRAINTYPE', 'Terrain'), ('FEATURETYPE', 'Feature'), ('BONUSTYPE', 'Bonus'),
+                       ('IMPROVEMENTTYPE', 'Improvement'), ('ROUTETYPE', 'Route'), ('UNITTYPE', 'Unit')):
+        n = _safe(getattr(gc, 'getNum%sInfos' % name), 0) or 0
+        get = getattr(gc, 'get%sInfo' % name)
+        out.append(_row(['K', kind, n]))
+        for i in range(n): out.append(_row(['R', i, _safe(lambda: get(i).getType(), '') or '', '']))
 
     scripts = _enumerate_map_scripts()
     out.append(_row(['K', 'MAPSCRIPT', len(scripts)]))
@@ -242,9 +253,11 @@ def dump_setup(path):
     _list_section(out, 'MENUITEM', menu_items)
     _list_section(out, 'HOSTINFO', _host_info)
 
+    # How many can play, for the host alone (it takes this line out again).
+    n = _safe(lambda: gc.getMAX_PC_PLAYERS(), 0) or _safe(lambda: gc.getMAX_CIV_PLAYERS(), 0) or 0
     f = open(path, 'wb')
     f.write('\n'.join(out))
-    f.write('\n')
+    f.write('\n@civs\t%d\n' % n)
     f.close()
     return len(out)
 

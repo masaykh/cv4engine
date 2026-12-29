@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 static bx::DefaultAllocator g_alloc;
 
@@ -81,6 +82,32 @@ bgfx::TextureHandle load_texture_from_memory(const void* data, uint32_t size,
 
 /* Load an atlas image and crop one cell of a cols×rows grid (col,row 0-based).
  * Used for Civ4 .thm styled icons (advisor bar etc.) and atlas-packed buttons. */
+/* The full-size picture as RGBA8, without its smaller copies: bimg::imageConvert()
+ * writes past its buffer when those get narrower than a block of four pixels. */
+bimg::ImageContainer* picture_rgba8(bx::AllocatorI* alloc, const bimg::ImageContainer& from)
+{
+    bimg::ImageMip mip;
+    if (!bimg::imageGetRawData(from, 0, 0, from.m_data, from.m_size, mip)) return nullptr;
+    const uint32_t w = (from.m_width + 3) & ~3u, h = (from.m_height + 3) & ~3u;     /* whole blocks */
+    bimg::ImageContainer* out = bimg::imageAlloc(alloc, bimg::TextureFormat::RGBA8, (uint16_t)from.m_width, (uint16_t)from.m_height, 0, 1, false, false);
+    if (!out) return nullptr;
+    if (w == from.m_width && h == from.m_height) {
+        bimg::imageDecodeToRgba8(alloc, out->m_data, mip.m_data, w, h, w * 4, mip.m_format);
+        return out;
+    }
+    if (!bimg::isCompressed(mip.m_format)) {
+        bimg::imageDecodeToRgba8(alloc, out->m_data, mip.m_data, from.m_width, from.m_height, from.m_width * 4, mip.m_format);
+        return out;
+    }
+    std::vector<uint8_t> whole((size_t)w * h * 4);
+    bimg::imageDecodeToRgba8(alloc, whole.data(), mip.m_data, w, h, w * 4, mip.m_format);
+    for (uint32_t y = 0; y < from.m_height; ++y)
+        memcpy((uint8_t*)out->m_data + (size_t)y * from.m_width * 4, &whole[(size_t)y * w * 4], (size_t)from.m_width * 4);
+    return out;
+}
+
+bgfx::TextureHandle load_texture_crop_from_memory(const void* data, uint32_t size, int cols, int rows,
+    int col, int row, uint32_t* out_w, uint32_t* out_h, bool additive);
 bgfx::TextureHandle load_texture_crop(const char* path, int cols, int rows,
                                       int col, int row, uint32_t* out_w, uint32_t* out_h, bool additive)
 {
@@ -93,12 +120,20 @@ bgfx::TextureHandle load_texture_crop(const char* path, int cols, int rows,
     if (!data) { fclose(f); return BGFX_INVALID_HANDLE; }
     fread(data, 1, (size_t)sz, f); fclose(f);
 
-    bimg::ImageContainer* ic = bimg::imageParse(&g_alloc, data, (uint32_t)sz);
+    bgfx::TextureHandle h = load_texture_crop_from_memory(data, (uint32_t)sz, cols, rows, col, row, out_w, out_h, additive);
     free(data);
+    return h;
+}
+
+bgfx::TextureHandle load_texture_crop_from_memory(const void* data, uint32_t size, int cols, int rows,
+                                                  int col, int row, uint32_t* out_w, uint32_t* out_h, bool additive)
+{
+    if (cols <= 0 || rows <= 0) return BGFX_INVALID_HANDLE;
+    bimg::ImageContainer* ic = bimg::imageParse(&g_alloc, data, size);
     if (!ic) return BGFX_INVALID_HANDLE;
     bimg::ImageContainer* rgba = ic;
     if (ic->m_format != bimg::TextureFormat::RGBA8) {
-        rgba = bimg::imageConvert(&g_alloc, bimg::TextureFormat::RGBA8, *ic);
+        rgba = picture_rgba8(&g_alloc, *ic);
         bimg::imageFree(ic);
         if (!rgba) return BGFX_INVALID_HANDLE;
     }

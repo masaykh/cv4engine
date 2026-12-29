@@ -6,6 +6,7 @@
  *                   [--load <save>] [--autostart <action>] [--log <file>|stdout]
  */
 #define WIN32_LEAN_AND_MEAN
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,7 @@ static std::string home_file(const char* name)
     dir.resize(dir.find_last_of("/\\") + 1);
     return dir + name;
 }
+static std::string home_dir() { const std::string s = home_file(""); return s.substr(0, s.find_last_not_of("\\/") + 1); }
 static std::string home_file_py(const char* name) { return cv4bridge::pyQuote(home_file(name)); }
 
 extern "C" void cv4_util_set_roots(const char* mod, const char* bts, const char* base);
@@ -240,12 +242,59 @@ static void write_pending_save(HMODULE h, void* globals)
     run_python(ok ? "cv4_saves.after(1)\n" : "cv4_saves.after(0)\n");
 }
 
+/* What the DLL was doing. It keeps no frame pointers: whatever on the stack looks
+ * like a return address, with the names of its symbol file if it has one. */
+static void dll_stack(DWORD esp)
+{
+    const DWORD* sp = (const DWORD*)esp;
+    const BYTE* lo = (const BYTE*)cv4::dll_symbols().dll;
+    MEMORY_BASIC_INFORMATION mb;
+    if (!lo || !VirtualQuery(sp, &mb, sizeof mb)) return;
+    const DWORD* end = (const DWORD*)((BYTE*)mb.BaseAddress + mb.RegionSize);
+    const DWORD size = ((IMAGE_NT_HEADERS32*)(lo + ((IMAGE_DOS_HEADER*)lo)->e_lfanew))->OptionalHeader.SizeOfCode;
+    for (int shown = 0; sp < end && shown < 24; ++sp) {
+        const BYTE* a = (const BYTE*)*sp;
+        if (a < lo + 0x1010 || a >= lo + 0x1000 + size) continue;
+        if (a[-5] != 0xe8 && !(a[-2] == 0xff && (a[-1] & 0x38) == 0x10) && !(a[-3] == 0xff && (a[-2] & 0x38) == 0x10) && !(a[-6] == 0xff && (a[-5] & 0x38) == 0x10)) continue;
+        fprintf(stderr, "[modhost]   stack +0x%lx %s\n", (unsigned long)(a - lo), cv4::name_of(a).c_str());
+        ++shown;
+    }
+}
+
+/* For tests: CV4_STACK_AFTER=seconds writes the stack of the main thread then, twice. */
+static HANDLE g_main_thread = 0;
+static DWORD WINAPI stack_watch(void* seconds)
+{
+    Sleep((DWORD)seconds * 1000);
+    cv4::name_of(cv4::dll_symbols().dll);                 /* reads the names while nothing is held up */
+    for (int i = 0; i < 2; ++i, Sleep(1500)) {
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
+        if (SuspendThread(g_main_thread) == (DWORD)-1) return 0;
+        const BOOL got = GetThreadContext(g_main_thread, &c);
+        static DWORD copy[65536]; DWORD n = 0;
+        MEMORY_BASIC_INFORMATION mb;
+        if (got && VirtualQuery((void*)c.Esp, &mb, sizeof mb)) {
+            n = (DWORD)((BYTE*)mb.BaseAddress + mb.RegionSize - (BYTE*)c.Esp);
+            if (n > sizeof copy) n = sizeof copy;
+            memcpy(copy, (void*)c.Esp, n);
+        }
+        ResumeThread(g_main_thread);                      /* before anything that allocates or prints */
+        if (n < sizeof copy) memset((BYTE*)copy + n, 0, sizeof copy - n);
+        fprintf(stderr, "[modhost] watch: the main thread is at %p %s\n", (void*)c.Eip, cv4::name_of((void*)c.Eip).c_str());
+        dll_stack((DWORD)copy);
+    }
+    return 0;
+}
+
 /* Vectored exception handler — catches anything that local SEH misses
  * (terminate/abort/non-continuable raises). Logs the exception code and
  * lets the default handler take over so the process still dies, but at
  * least we know WHY it died. */
 static LONG WINAPI cv4_modhost_veh(EXCEPTION_POINTERS* info)
 {
+    /* OutputDebugString: Caveman2Cosmos tells a debugger everything it does. */
+    if (info->ExceptionRecord->ExceptionCode == 0x40010006 || info->ExceptionRecord->ExceptionCode == 0x4001000A)
+        return EXCEPTION_CONTINUE_SEARCH;
     fprintf(stderr, "[modhost] *** VEH: exception 0x%08lx at %p ***\n",
             info->ExceptionRecord->ExceptionCode,
             info->ExceptionRecord->ExceptionAddress);
@@ -259,9 +308,10 @@ static LONG WINAPI cv4_modhost_veh(EXCEPTION_POINTERS* info)
             if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    (LPCSTR)at[i], &mod)) GetModuleFileNameA(mod, name, MAX_PATH);
             const char* s = strrchr(name, '\\');
-            fprintf(stderr, "[modhost]   %s %s+0x%lx\n", i ? "from" : "at", s ? s + 1 : name,
-                    (unsigned long)((char*)at[i] - (char*)mod));
+            fprintf(stderr, "[modhost]   %s %s+0x%lx %s\n", i ? "from" : "at", s ? s + 1 : name,
+                    (unsigned long)((char*)at[i] - (char*)mod), mod == cv4::dll_symbols().dll ? cv4::name_of(at[i]).c_str() : "");
         }
+        dll_stack(info->ContextRecord->Esp);
         if (info->ExceptionRecord->NumberParameters >= 2)
             fprintf(stderr, "[modhost]   %s address %p\n", info->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
                     (void*)info->ExceptionRecord->ExceptionInformation[1]);
@@ -279,7 +329,7 @@ static int run_python(const char* script)
     HMODULE hPy = GetModuleHandleA("python24.dll");
     if (!hPy) return -1;
     typedef int (__cdecl *PyRunFn)(const char*);
-    PyRunFn pyRun = (PyRunFn)GetProcAddress(hPy, "PyRun_SimpleString");
+    PyRunFn pyRun = (PyRunFn)cv4::proc(hPy, "PyRun_SimpleString");
     if (!pyRun) return -1;
     return pyRun(script);
 }
@@ -295,7 +345,7 @@ static bool pick_random_civs(HMODULE h, void* globals, void* ic, int activeSlots
     typedef int   (__thiscall *IntFn)(void*);
     typedef bool  (__thiscall *BoolFn)(void*);
     typedef bool  (__thiscall *HasFn)(void*, int);
-    #define CV4_GET(name, type, sym) type name = (type)GetProcAddress(h, sym)
+    #define CV4_GET(name, type, sym) type name = (type)cv4::proc(h, sym)
     CV4_GET(getCiv,    SlotGet, "?getCiv@CvInitCore@@QBE?AW4CivilizationTypes@@W4PlayerTypes@@@Z");
     CV4_GET(getLeader, SlotGet, "?getLeader@CvInitCore@@QBE?AW4LeaderHeadTypes@@W4PlayerTypes@@@Z");
     CV4_GET(getStatus, SlotGet, "?getSlotStatus@CvInitCore@@QBE?AW4SlotStatus@@W4PlayerTypes@@@Z");
@@ -373,17 +423,17 @@ static void assign_player_colors(HMODULE h, void* globals, void* ic, int activeS
     typedef void* (__thiscall *GetInfoFn)(void*, int);
     typedef int  (__thiscall *GetIntFn)(void*);
 
-    ICGetSlotFn icGetCiv   = (ICGetSlotFn)GetProcAddress(
+    ICGetSlotFn icGetCiv   = (ICGetSlotFn)cv4::proc(
         h, "?getCiv@CvInitCore@@QBE?AW4CivilizationTypes@@W4PlayerTypes@@@Z");
-    ICGetSlotFn icGetColor = (ICGetSlotFn)GetProcAddress(
+    ICGetSlotFn icGetColor = (ICGetSlotFn)cv4::proc(
         h, "?getColor@CvInitCore@@QBE?AW4PlayerColorTypes@@W4PlayerTypes@@@Z");
-    ICSetSlotFn icSetColor = (ICSetSlotFn)GetProcAddress(
+    ICSetSlotFn icSetColor = (ICSetSlotFn)cv4::proc(
         h, "?setColor@CvInitCore@@QAEXW4PlayerTypes@@W4PlayerColorTypes@@@Z");
-    GetInfoFn   gcGetCivInfo = (GetInfoFn)GetProcAddress(
+    GetInfoFn   gcGetCivInfo = (GetInfoFn)cv4::proc(
         h, "?getCivilizationInfo@CvGlobals@@QAEAAVCvCivilizationInfo@@W4CivilizationTypes@@@Z");
-    GetIntFn    civDefColor = (GetIntFn)GetProcAddress(
+    GetIntFn    civDefColor = (GetIntFn)cv4::proc(
         h, "?getDefaultPlayerColor@CvCivilizationInfo@@QBEHXZ");
-    GetIntFn    gcNumColors = (GetIntFn)GetProcAddress(
+    GetIntFn    gcNumColors = (GetIntFn)cv4::proc(
         h, "?getNumPlayerColorInfos@CvGlobals@@QAEHXZ");
 
     if (!icGetCiv || !icSetColor || !gcGetCivInfo || !civDefColor || !gcNumColors) {
@@ -469,19 +519,19 @@ static void post_player_colors(cv4_ipc_conn* c, HMODULE h, void* globals)
     typedef void* (__thiscall *GetInfoFn)(void*, int);
     typedef const float* (__thiscall *GetColorFn)(void*);
 
-    GetPlayerFn getPlayer = (GetPlayerFn)GetProcAddress(
+    GetPlayerFn getPlayer = (GetPlayerFn)cv4::proc(
         h, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
-    GetIntFn    getPlayerColor = (GetIntFn)GetProcAddress(
+    GetIntFn    getPlayerColor = (GetIntFn)cv4::proc(
         h, "?getPlayerColor@CvPlayer@@QBE?AW4PlayerColorTypes@@XZ");
-    GetInfoFn   getPCInfo = (GetInfoFn)GetProcAddress(
+    GetInfoFn   getPCInfo = (GetInfoFn)cv4::proc(
         h, "?getPlayerColorInfo@CvGlobals@@QAEAAVCvPlayerColorInfo@@W4PlayerColorTypes@@@Z");
-    GetIntFn    getPrimary = (GetIntFn)GetProcAddress(
+    GetIntFn    getPrimary = (GetIntFn)cv4::proc(
         h, "?getColorTypePrimary@CvPlayerColorInfo@@QBEHXZ");
-    GetIntFn    getSecondary = (GetIntFn)GetProcAddress(
+    GetIntFn    getSecondary = (GetIntFn)cv4::proc(
         h, "?getColorTypeSecondary@CvPlayerColorInfo@@QBEHXZ");
-    GetInfoFn   getColorInfo = (GetInfoFn)GetProcAddress(
+    GetInfoFn   getColorInfo = (GetInfoFn)cv4::proc(
         h, "?getColorInfo@CvGlobals@@QAEAAVCvColorInfo@@W4ColorTypes@@@Z");
-    GetColorFn  getColor = (GetColorFn)GetProcAddress(
+    GetColorFn  getColor = (GetColorFn)cv4::proc(
         h, "?getColor@CvColorInfo@@QBEABVNiColorA@@XZ");
 
     if (!getPlayer || !getPlayerColor || !getPCInfo || !getPrimary ||
@@ -726,6 +776,16 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
     int urc = cv4_ipc_post(c, CV4_IFACE_CONTROL, CV4_CTRL_METHOD_SNAPSHOT_UNITS,
                            &ubuf[0], (uint32_t)usz);
     fprintf(stderr, "[unitsnap] posted %u units, rc=%d\n", (unsigned)units.size(), urc);
+}
+
+/* The EXE says so once it can draw. Until then the DLL tells it nothing of what
+ * happens on the map: CvUnit::setXY() reports no walk, so units would jump. */
+static void graphics_ready(HMODULE h, void* globals)
+{
+    typedef void (__thiscall *SetFn)(void*, bool);
+    SetFn set = (SetFn)cv4::proc(h, "?SetGraphicsInitialized@CvGlobals@@QAEX_N@Z");
+    if (set) set(globals, true);
+    fprintf(stderr, "[start] SetGraphicsInitialized%s\n", set ? "(true)" : " missing: units will not walk");
 }
 
 /* Every discovered city, gathered through Python like the units. The script
@@ -998,8 +1058,8 @@ static void read_slots(HMODULE h, void* globals)
 {
     typedef int (__thiscall *CountFn)(void*);
     typedef int (__thiscall *TypeFn)(void*, const char*, bool);
-    CountFn count = (CountFn)GetProcAddress(h, "?getMaxCivPlayers@CvGlobals@@QBEHXZ");
-    TypeFn  type  = (TypeFn)GetProcAddress(h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
+    CountFn count = (CountFn)cv4::proc(h, "?getMaxCivPlayers@CvGlobals@@QBEHXZ");
+    TypeFn  type  = (TypeFn)cv4::proc(h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
     if (!count || !type) return;
     const bool aoe = type(globals, "CIVILIZATION_ORC", true) >= 0 && type(globals, "CIVILIZATION_DEMON", true) >= 0;
     pathA::kMaxCivSlots = pathA::kOrcSlot = count(globals);
@@ -1017,7 +1077,7 @@ static void read_slots(HMODULE h, void* globals)
 static void fill_standards(HMODULE h, void* globals)
 {
     typedef int (__thiscall *DefineFn)(void*, const char*);
-    DefineFn def = (DefineFn)GetProcAddress(h, "?getDefineINT@CvGlobals@@QBEHPBD@Z");
+    DefineFn def = (DefineFn)cv4::proc(h, "?getDefineINT@CvGlobals@@QBEHPBD@Z");
     if (!def) return;
     cv4setup::GameParams& g = cv4setup::current();
     struct { int* at; const char* name; } all[] = {
@@ -1051,7 +1111,7 @@ static const PlotCalls& plot_calls()
     if (done) return f;
     done = true; f.ok = true;
     HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
-    #define CV4_PLOT(m, name) do { *(void**)&f.m = (void*)GetProcAddress(h, name); \
+    #define CV4_PLOT(m, name) do { *(void**)&f.m = (void*)cv4::proc(h, name); \
         if (!f.m) { f.ok = false; fprintf(stderr, "[snap] missing %s\n", name); } } while (0)
     CV4_PLOT(gridW, "?getGridWidth@CvMap@@QBEHXZ");
     CV4_PLOT(gridH, "?getGridHeight@CvMap@@QBEHXZ");
@@ -1237,11 +1297,13 @@ static void resolve_type_defines(HMODULE h, void* globals, bool forSave)
      * elsewhere; we do it explicitly here, after TerrainInfos are
      * loaded (Pre-menu) but before mapgen reads the defines. */
     typedef int (__thiscall *GetInfoTypeFn2)(void*, const char*, bool);
-    GetInfoTypeFn2 getInfoType = (GetInfoTypeFn2)GetProcAddress(
+    GetInfoTypeFn2 getInfoType = (GetInfoTypeFn2)cv4::proc(
         h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
     typedef void (__thiscall *SetDefineIntFn)(void*, const char*, int);
-    SetDefineIntFn setDefineINT = (SetDefineIntFn)GetProcAddress(
+    SetDefineIntFn setDefineINT = (SetDefineIntFn)cv4::proc(
         h, "?setDefineINT@CvGlobals@@QAEXPBDH@Z");
+    /* Caveman2Cosmos turns its texts into numbers itself, and names other types. */
+    if (cv4::proc(h, "?gGlobals@@3PAVcvInternalGlobals@@A")) return;
     if (getInfoType && setDefineINT) {
         /* Conversion table for all known DefineTextVal entries
          * that the SDK reads via getDefineINT. Each pair maps
@@ -1317,8 +1379,17 @@ static void resolve_type_defines(HMODULE h, void* globals, bool forSave)
                 { "BARBARIAN_CIVILIZATION",  "CIVILIZATION_ORC"      },
                 { "BARBARIAN_LEADER",        "LEADER_ORC"            },
             };
-            for (auto& p : standard)
-                setDefineINT(globals, p.def, getInfoType(globals, p.type, true));
+            typedef int (__thiscall *GetFn)(void*, const char*);
+            GetFn getDefine = (GetFn)cv4::proc(h, "?getDefineINT@CvGlobals@@QBEHPBD@Z");
+            for (auto& p : standard) {
+                int idx = getInfoType(globals, p.type, true);
+                if (idx < 0 && !strcmp(p.def, "BARBARIAN_CIVILIZATION")) idx = getInfoType(globals, "CIVILIZATION_BARBARIAN", true);
+                if (idx < 0 && !strcmp(p.def, "BARBARIAN_LEADER"))       idx = getInfoType(globals, "LEADER_BARBARIAN", true);
+                /* A mod with other names has made its own a number already. */
+                const int own = getDefine ? getDefine(globals, p.def) : -1;
+                if (idx < 0 && own > 0 && own < 10000) continue;
+                setDefineINT(globals, p.def, idx);
+            }
         }
     }
 }
@@ -1383,7 +1454,7 @@ static long write_crash_dump(EXCEPTION_POINTERS* ep, const char* tag)
 
     HMODULE hDbg = LoadLibraryA("dbghelp.dll");
     MiniDumpWriteDumpFn mdwd = hDbg
-        ? (MiniDumpWriteDumpFn)GetProcAddress(hDbg, "MiniDumpWriteDump") : NULL;
+        ? (MiniDumpWriteDumpFn)cv4::proc(hDbg, "MiniDumpWriteDump") : NULL;
     if (!mdwd) {
         fprintf(stderr, "[crashdump] MiniDumpWriteDump unavailable (%s)\n", tag);
         return EXCEPTION_EXECUTE_HANDLER;
@@ -1418,8 +1489,12 @@ static void assign_font_ids(HMODULE h)
 {
     typedef void* (__cdecl    *TextMgrFn)(void);
     typedef void  (__thiscall *AssignFn)(void*, int, int);
-    TextMgrFn tm = (TextMgrFn)GetProcAddress(h, "?GetInstance@CvGameTextMgr@@SAAAV1@XZ");
-    AssignFn assign = (AssignFn)GetProcAddress(h, "?assignFontIds@CvGameTextMgr@@QAEXHH@Z");
+    TextMgrFn tm = (TextMgrFn)cv4::proc(h, "?GetInstance@CvGameTextMgr@@SAAAV1@XZ");
+    AssignFn assign = (AssignFn)cv4::proc(h, "?assignFontIds@CvGameTextMgr@@QAEXHH@Z");
+    /* Caveman2Cosmos: once, while the list of religions still has the fillers its icon
+     * sheet has room for. Its checksum of the mod's files counts these numbers too. */
+    static bool done = false;
+    if (cv4progdir::ownReader()) { if (done) return; done = true; }
     if (tm && assign) assign(tm(), 8483, 25);
     else fprintf(stderr, "[ui] no assignFontIds: text icons missing\n");
 }
@@ -1478,7 +1553,8 @@ static void exec_ui_action(const char* act, cv4_ipc_conn* c, Cv4LiveInterface& i
         if (sscanf(act + 3, "%15[a-z]\t%d\t%d\t%d\t%d",
                    verb, &v[0], &v[1], &v[2], &v[3]) >= 1) {
             char py[160];
-            if (strcmp(verb, "over") != 0 || v[2] > 0) cv4live::edited() = true;
+            const bool mouse = strcmp(verb, "mouse") == 0;     /* only where it is */
+            if (!mouse && (strcmp(verb, "over") != 0 || v[2] > 0)) cv4live::edited() = true;
             if (strcmp(verb, "size") == 0) { uiSize[0] = v[0]; uiSize[1] = v[1]; }
             if (strcmp(verb, "popup") == 0) _snprintf(py, sizeof py,
                 "try: _hud_popup(%d,%d)\nexcept NameError: pass\n", v[0], v[1]);
@@ -1491,11 +1567,65 @@ static void exec_ui_action(const char* act, cv4_ipc_conn* c, Cv4LiveInterface& i
                         verb, GetExceptionCode());
             }
             /* Help only adds a line to the text we have. */
-            if (strcmp(verb, "help") != 0 && strcmp(verb, "plothelp") != 0 && strcmp(verb, "over") != 0)
+            if (!mouse && strcmp(verb, "help") != 0 && strcmp(verb, "plothelp") != 0 && strcmp(verb, "over") != 0)
                 iface.makeInterfaceDirty();
             else post_hud_snapshot(c);
         }
     }
+}
+
+/* The mod's scripts, before a game: once. */
+/* What the original tells the scripts once they are loaded. Caveman2Cosmos makes most of
+ * its screens on the second one. */
+static Cv4PythonFacade* g_python = 0;
+static void tell_scripts_ready(HMODULE h)
+{
+    static bool told = false;
+    if (told || !g_python) return;
+    told = true;
+    typedef void* (__cdecl *GetFn)();
+    typedef void  (__thiscall *InitFn)(void*);
+    typedef void  (__thiscall *ActiveFn)(void*, bool);
+    GetFn get = (GetFn)cv4::proc(h, "?getInstance@CvEventReporter@@SAAAV1@XZ");
+    InitFn init = (InitFn)cv4::proc(h, "?init@CvEventReporter@@QAEXXZ");
+    ActiveFn active = (ActiveFn)cv4::proc(h, "?windowActivation@CvEventReporter@@QAEX_N@Z");
+    if (!get || !init || !active) return;
+    init(get());
+    active(get(), true);
+    fprintf(stderr, "[start] the scripts are told: Init, window active\n");
+}
+
+static void menu_scripts(HMODULE h, void* globals, Cv4LiveInterface& iface, bool& up)
+{
+    if (up) return;
+    up = true;
+    typedef void* (__thiscall *GetFn)(void*);
+    GetFn getGame = (GetFn)cv4::proc(h, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
+    if (getGame) cv4live::bind(h, getGame(globals));
+    assign_font_ids(h);
+    cv4live::installPython(&iface);
+    run_ui_bootstrap();
+    if (g_python) g_python->enableRules();
+    tell_scripts_ready(h);
+    if (g_python && cv4progdir::ownReader()) g_python->alwaysRules();
+    if (g_python) g_python->enableRules(false);
+}
+
+/* A map script may import the mod's other scripts (Caveman2Cosmos: its event managers).
+ * In the original game those are up already in the main menu; here only when one asks. */
+static void map_script_ready(const char* name, HMODULE h, void* globals, Cv4LiveInterface& iface, bool& up)
+{
+    if (!name || !name[0] || up) return;
+    run_python("import sys\n_cv4_before = sys.modules.keys()\n");
+    if (PyObject* m = cv4py::import(name)) { cv4py::decref(m); return; }
+    fprintf(stderr, "[start] map script %s needs the mod's scripts: %s\n", name, cv4py::lastError());
+    /* What it did import has copied the names there were: again, once all are there. */
+    run_python("for _m in sys.modules.keys():\n"
+               " _f = (getattr(sys.modules[_m], '__file__', None) or '').replace(chr(92), '/').lower()\n"
+               " if _m not in _cv4_before and _f.endswith(('.py', '.pyc')[_f.endswith('c')]) and '/python/system/' not in _f:\n"
+               "  del sys.modules[_m]\n");
+    menu_scripts(h, globals, iface, up);
+    cv4py::failedImports().clear();
 }
 
 /* A screen of the mod over the main menu: the Civilopedia or an entry of its own.
@@ -1503,17 +1633,9 @@ static void exec_ui_action(const char* act, cv4_ipc_conn* c, Cv4LiveInterface& i
  * script runs, without the main interface. */
 static void open_menu_screen(HMODULE h, void* globals, const char* line, Cv4LiveInterface& iface, bool& up)
 {
-    typedef void* (__thiscall *GetFn)(void*);
-    GetFn getGame = (GetFn)GetProcAddress(h, "?getGame@CvGlobals@@QAEAAVCvGameAI@@XZ");
     char id[64] = ""; int w = 1280, hh = 720;
     sscanf(line, "%63[A-Za-z0-9_]\t%d\t%d", id, &w, &hh);
-    if (!up) {
-        up = true;
-        if (getGame) { cv4live::bind(h, getGame(globals)); }
-        assign_font_ids(h);
-        cv4live::installPython(&iface);
-        run_ui_bootstrap();
-    }
+    menu_scripts(h, globals, iface, up);
     char py[160];
     _snprintf(py, sizeof py, "cv4_hud_live.menu_screen('%s',%d,%d)\n", id, w, hh);
     run_python(py);
@@ -1566,7 +1688,9 @@ int main(int argc, char** argv)
     DWORD attach = 0;                    /* pid of an engine that already runs */
     for (int i = 1; i + 1 < argc; ++i)
         if (strcmp(argv[i], "--attach") == 0) attach = strtoul(argv[i + 1], NULL, 10);
-    HANDLE singleton = CreateMutexA(NULL, TRUE, "Local\\Cv4ModHost.Singleton");
+    HANDLE singleton = CreateMutexA(NULL, TRUE,
+        /* a windowless test may run beside a real game */
+        (getenv("CV4_TEST_BESIDE") ? std::string("Local\\Cv4ModHost.Test.") + getenv("CV4_TEST_BESIDE") : std::string("Local\\Cv4ModHost.Singleton")).c_str());
     if (singleton && GetLastError() == ERROR_ALREADY_EXISTS
         /* The host we take over from is just closing. */
         && !(attach && WaitForSingleObject(singleton, 60000) != WAIT_TIMEOUT)) {
@@ -1576,6 +1700,10 @@ int main(int argc, char** argv)
     }
 
     AddVectoredExceptionHandler(1, cv4_modhost_veh);
+    if (const char* w = getenv("CV4_STACK_AFTER")) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main_thread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        CloseHandle(CreateThread(0, 0, stack_watch, (void*)(DWORD)atoi(w), 0, 0));
+    }
 
     /* Line-buffer stderr so we see crash-adjacent output rather than
      * losing the last buffered chunk to abrupt process termination.
@@ -1677,6 +1805,7 @@ int main(int argc, char** argv)
      * each call; the live loop drains the queue to the engine via async post
      * (python.drainEvents). See Cv4PythonFacade.h. */
     Cv4PythonFacade        python(c);
+    g_python = &python;
     Cv4UtilityFacade       utility(c, &entity, &engine, &iface, &xml,
                                    &iniparser, &symbol, &feature, &route,
                                    &plot_builder, &river, fa_star,
@@ -1758,10 +1887,10 @@ int main(int argc, char** argv)
         return 4;
     }
     {
-        int* p_no_site = (int*)GetProcAddress(hPyEarly, "Py_NoSiteFlag");
+        int* p_no_site = (int*)cv4::proc(hPyEarly, "Py_NoSiteFlag");
         if (p_no_site) *p_no_site = 1;
         typedef void (__cdecl *PyInitFn)(void);
-        PyInitFn pyInit = (PyInitFn)GetProcAddress(hPyEarly, "Py_Initialize");
+        PyInitFn pyInit = (PyInitFn)cv4::proc(hPyEarly, "Py_Initialize");
         if (!pyInit) {
             fprintf(stderr, "[modhost] FATAL: Py_Initialize missing\n");
             post_host_status(c, CV4_HOST_PHASE_ERROR,
@@ -1773,7 +1902,7 @@ int main(int argc, char** argv)
         /* Pre-create CvPythonExtensions module so DLL static-init boost.python
          * registrations have a real PyObject* scope to attach to. */
         typedef int (__cdecl *PyRunSimpleStringFn)(const char*);
-        PyRunSimpleStringFn pyRun = (PyRunSimpleStringFn)GetProcAddress(
+        PyRunSimpleStringFn pyRun = (PyRunSimpleStringFn)cv4::proc(
             hPyEarly, "PyRun_SimpleString");
         if (pyRun) {
             pyRun("import sys, imp\n"
@@ -1785,8 +1914,8 @@ int main(int argc, char** argv)
         /* Install scope-injection now so boost.python class_<>() during
          * DllMain attaches to our module. */
         typedef void* (__cdecl *AddModuleFn)(const char*);
-        AddModuleFn pyAddModule = (AddModuleFn)GetProcAddress(hPyEarly, "PyImport_AddModule");
-        void** p_scope = (void**)GetProcAddress(hBpEarly,
+        AddModuleFn pyAddModule = (AddModuleFn)cv4::proc(hPyEarly, "PyImport_AddModule");
+        void** p_scope = (void**)cv4::proc(hBpEarly,
             "?current_scope@detail@python@boost@@3PAU_object@@A");
         if (pyAddModule && p_scope) {
             *p_scope = pyAddModule("CvPythonExtensions");
@@ -1800,7 +1929,7 @@ int main(int argc, char** argv)
         const std::string rules = rules_file(dll_given(argc, argv) ? argv[1] : mod_rules(mod_root, bts_root).c_str());
         const char* dll_path = rules.c_str();
         fprintf(stderr, "[modhost] LoadLibrary(%s)\n", dll_path);
-        cv4progdir::set(mod_root);
+        cv4progdir::set(mod_root, bts_root, dll_path);
         HMODULE h = LoadLibraryA(dll_path);
         if (!h) {
             DWORD loadErr = GetLastError();
@@ -1814,6 +1943,7 @@ int main(int argc, char** argv)
         } else {
             fprintf(stderr, "[modhost]   DLL base = %p\n", h);
             cv4progdir::hook(h);
+            cv4::use_dll(h);
 
             /* The `_cv4host` extension module backs the Cy classes the
              * retail EXE used to publish -- CyFractal above all, since a
@@ -1825,7 +1955,7 @@ int main(int argc, char** argv)
 
             /* CvGlobals::getInstance() — static, returns CvGlobals&. */
             typedef void* (*GetInstanceFn)(void);
-            GetInstanceFn getInstance = (GetInstanceFn)GetProcAddress(
+            GetInstanceFn getInstance = (GetInstanceFn)cv4::proc(
                 h, "?getInstance@CvGlobals@@SAAAV1@XZ");
             if (!getInstance) {
                 fprintf(stderr, "[modhost]   getInstance not found\n");
@@ -1839,7 +1969,7 @@ int main(int argc, char** argv)
                 /* CvGlobals::setDLLIFace(CvDLLUtilityIFaceBase*) — __thiscall. */
                 typedef void (__thiscall *SetDLLIFaceFn)(void* /*this*/,
                                                         CvDLLUtilityIFaceBase*);
-                SetDLLIFaceFn setDLLIFace = (SetDLLIFaceFn)GetProcAddress(
+                SetDLLIFaceFn setDLLIFace = (SetDLLIFaceFn)cv4::proc(
                     h, "?setDLLIFace@CvGlobals@@QAEXPAVCvDLLUtilityIFaceBase@@@Z");
                 if (!setDLLIFace) {
                     fprintf(stderr, "[modhost]   setDLLIFace not found\n");
@@ -1895,9 +2025,9 @@ int main(int argc, char** argv)
                         } while (0)
 
                     /* Step 1: CvArtFileMgr::GetInstance() then ::Init() */
-                    GetSingleton getArtMgr = (GetSingleton)GetProcAddress(
+                    GetSingleton getArtMgr = (GetSingleton)cv4::proc(
                         h, "?GetInstance@CvArtFileMgr@@SAAAV1@XZ");
-                    VoidThiscall artInit  = (VoidThiscall)GetProcAddress(
+                    VoidThiscall artInit  = (VoidThiscall)cv4::proc(
                         h, "?Init@CvArtFileMgr@@QAEXXZ");
                     void* artMgr = getArtMgr ? getArtMgr() : NULL;
                     fprintf(stderr, "[modhost]   CvArtFileMgr instance = %p\n", artMgr);
@@ -1911,7 +2041,7 @@ int main(int argc, char** argv)
                      * ~20 bytes of visible members. Crash at end of
                      * SetGlobalClassInfo iteration suggests buffer overrun.
                      * 4 KB is safely beyond anything reasonable. */
-                    VoidThiscall xmlCtor = (VoidThiscall)GetProcAddress(
+                    VoidThiscall xmlCtor = (VoidThiscall)cv4::proc(
                         h, "??0CvXMLLoadUtility@@QAE@XZ");
                     void* xmlUtil = malloc(4096);
                     memset(xmlUtil, 0, 4096);
@@ -1920,17 +2050,17 @@ int main(int argc, char** argv)
                     }
 
                     /* Step 3: LoadPlayerOptions */
-                    BoolThiscall loadPlayerOpts = (BoolThiscall)GetProcAddress(
+                    BoolThiscall loadPlayerOpts = (BoolThiscall)cv4::proc(
                         h, "?LoadPlayerOptions@CvXMLLoadUtility@@QAE_NXZ");
                     if (loadPlayerOpts) STEP_BOOL("LoadPlayerOptions", loadPlayerOpts, xmlUtil);
 
                     /* Step 4: LoadGraphicOptions */
-                    BoolThiscall loadGfxOpts = (BoolThiscall)GetProcAddress(
+                    BoolThiscall loadGfxOpts = (BoolThiscall)cv4::proc(
                         h, "?LoadGraphicOptions@CvXMLLoadUtility@@QAE_NXZ");
                     if (loadGfxOpts) STEP_BOOL("LoadGraphicOptions", loadGfxOpts, xmlUtil);
 
                     /* Step 5: CvGlobals::init */
-                    VoidThiscall initGlobals = (VoidThiscall)GetProcAddress(
+                    VoidThiscall initGlobals = (VoidThiscall)cv4::proc(
                         h, "?init@CvGlobals@@QAEXXZ");
                     if (initGlobals) STEP_VOID("CvGlobals::init", initGlobals, globals);
 
@@ -1963,7 +2093,7 @@ int main(int argc, char** argv)
                         };
                         int nSet = 0;
                         for (int f = 0; f < 7; ++f) {
-                            SetFinderFn setf = (SetFinderFn)GetProcAddress(h, kFinderSetters[f]);
+                            SetFinderFn setf = (SetFinderFn)cv4::proc(h, kFinderSetters[f]);
                             if (!setf) {
                                 fprintf(stderr, "[modhost]   FAStar: missing %s\n",
                                         kFinderSetters[f]);
@@ -1983,10 +2113,10 @@ int main(int argc, char** argv)
                      * re-assert the scope right before publish in case any
                      * boost.python static-init mutated it. */
                     {
-                        void** p_scope = (void**)GetProcAddress(hBpEarly,
+                        void** p_scope = (void**)cv4::proc(hBpEarly,
                             "?current_scope@detail@python@boost@@3PAU_object@@A");
                         typedef void* (__cdecl *AddModuleFn)(const char*);
-                        AddModuleFn pyAddModule = (AddModuleFn)GetProcAddress(
+                        AddModuleFn pyAddModule = (AddModuleFn)cv4::proc(
                             hPyEarly, "PyImport_AddModule");
                         if (p_scope && pyAddModule) {
                             *p_scope = pyAddModule("CvPythonExtensions");
@@ -1996,7 +2126,7 @@ int main(int argc, char** argv)
                     /* Step 7: DLLPublishToPython — cdecl free function */
                     {
                         typedef void (__cdecl *PublishFn)(void);
-                        PublishFn publish = (PublishFn)GetProcAddress(
+                        PublishFn publish = (PublishFn)cv4::proc(
                             h, "?DLLPublishToPython@@YAXXZ");
                         if (!publish) {
                             fprintf(stderr, "[modhost]   DLLPublishToPython missing\n");
@@ -2013,9 +2143,10 @@ int main(int argc, char** argv)
                     }
 
                     /* ── heavy XML loads (steps 8-14) ── */
+                    if (cv4progdir::ownReader()) cv4bridge::initEnv(home_dir(), mod_root, bts_root, base_root, true);
                     #define BOOT_BOOL(label, mangled)                                       \
                         do {                                                                \
-                            BoolThiscall fn = (BoolThiscall)GetProcAddress(h, mangled);     \
+                            BoolThiscall fn = (BoolThiscall)cv4::proc(h, mangled);     \
                             if (!fn) { fprintf(stderr, "[modhost]   %s: missing export\n", label); \
                                        BOOT_FAIL("%s missing from the mod DLL", label); }   \
                             STEP_BOOL(label, fn, xmlUtil);                                  \
@@ -2023,7 +2154,7 @@ int main(int argc, char** argv)
                         } while (0)
                     #define BOOT_VOID(label, mangled, this_ptr)                             \
                         do {                                                                \
-                            VoidThiscall fn = (VoidThiscall)GetProcAddress(h, mangled);     \
+                            VoidThiscall fn = (VoidThiscall)cv4::proc(h, mangled);     \
                             if (!fn) { fprintf(stderr, "[modhost]   %s: missing export\n", label); \
                                        BOOT_FAIL("%s missing from the mod DLL", label); }   \
                             STEP_VOID(label, fn, this_ptr);                                 \
@@ -2063,11 +2194,11 @@ int main(int argc, char** argv)
                     {
                         typedef int  (__thiscall *IntThiscall)(void*);
                         typedef void (__thiscall *SetIntThiscall)(void*, int);
-                        VoidThiscall resetLandscape = (VoidThiscall)GetProcAddress(
+                        VoidThiscall resetLandscape = (VoidThiscall)cv4::proc(
                             h, "?ResetLandscapeInfo@CvXMLLoadUtility@@QAEXXZ");
-                        IntThiscall numLandscapes = (IntThiscall)GetProcAddress(
+                        IntThiscall numLandscapes = (IntThiscall)cv4::proc(
                             h, "?getNumLandscapeInfos@CvGlobals@@QAEHXZ");
-                        SetIntThiscall setLandscape = (SetIntThiscall)GetProcAddress(
+                        SetIntThiscall setLandscape = (SetIntThiscall)cv4::proc(
                             h, "?setActiveLandscapeID@CvGlobals@@QAEXH@Z");
                         if (!resetLandscape) {
                             fprintf(stderr, "[modhost]   ResetLandscapeInfo: missing export "
@@ -2094,11 +2225,11 @@ int main(int argc, char** argv)
                         {
                             typedef void* (__thiscall *GetLandscapeFn)(void*, int);
                             typedef int   (__thiscall *LIGetIntFn)(void*);
-                            GetLandscapeFn getLandscape = (GetLandscapeFn)GetProcAddress(
+                            GetLandscapeFn getLandscape = (GetLandscapeFn)cv4::proc(
                                 h, "?getLandscapeInfo@CvGlobals@@QAEAAVCvLandscapeInfo@@H@Z");
-                            LIGetIntFn ppcx = (LIGetIntFn)GetProcAddress(
+                            LIGetIntFn ppcx = (LIGetIntFn)cv4::proc(
                                 h, "?getPlotsPerCellX@CvLandscapeInfo@@QBEHXZ");
-                            LIGetIntFn ppcy = (LIGetIntFn)GetProcAddress(
+                            LIGetIntFn ppcy = (LIGetIntFn)cv4::proc(
                                 h, "?getPlotsPerCellY@CvLandscapeInfo@@QBEHXZ");
                             if (getLandscape && ppcx && ppcy && nLandscape > 0) {
                                 void* li = getLandscape(globals, 0);
@@ -2121,7 +2252,7 @@ int main(int argc, char** argv)
                      * game still playable, so a fault here is only a warning.
                      * An orderly `false` still means the XML didn't load. */
                     {
-                        BoolThiscall preMenu = (BoolThiscall)GetProcAddress(
+                        BoolThiscall preMenu = (BoolThiscall)cv4::proc(
                             h, "?LoadPreMenuGlobals@CvXMLLoadUtility@@QAE_NXZ");
                         if (!preMenu) BOOT_FAIL("LoadPreMenuGlobals missing from the mod DLL");
                         fprintf(stderr, "[modhost]   step: LoadPreMenuGlobals\n");
@@ -2138,7 +2269,7 @@ int main(int argc, char** argv)
                     /* Names in the defines (STANDARD_HANDICAP, LAND_TERRAIN,
                      * CAPITAL_BUILDINGCLASS ...) become numbers. Once only: the
                      * names are gone afterwards. */
-                    if (BoolThiscall names = (BoolThiscall)GetProcAddress(
+                    if (BoolThiscall names = (BoolThiscall)cv4::proc(
                             h, "?SetPostGlobalsGlobalDefines@CvXMLLoadUtility@@QAE_NXZ")) {
                         __try { fprintf(stderr, "[modhost]   SetPostGlobalsGlobalDefines -> %d\n", (int)names(xmlUtil)); }
                         __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -2163,6 +2294,7 @@ int main(int argc, char** argv)
                         post_host_status(c, CV4_HOST_PHASE_ERROR, bootErr);
                     } else {
                         /* Pre-menu globals ready; idle awaiting a menu action. */
+                        if (cv4progdir::ownReader()) assign_font_ids(h);
                         post_host_status(c, CV4_HOST_PHASE_PREMENU, "Ready");
 
                         /* Game-setup plane. The environment must be up
@@ -2258,6 +2390,7 @@ int main(int argc, char** argv)
                                 continue;
                             }
                             if (strncmp(act, "mapinfo ", 8) == 0) {
+                                map_script_ready(act + 8, h, globals, iface, menuUi);
                                 cv4bridge::postMapScriptInfo(c, act + 8);
                                 continue;
                             }
@@ -2352,7 +2485,7 @@ int main(int argc, char** argv)
                                 typedef void* (__cdecl *GetPlayerAIFn)(int);
 
                                 #define GET(label, type, mangled)                                   \
-                                    type label = (type)GetProcAddress(h, mangled);                  \
+                                    type label = (type)cv4::proc(h, mangled);                  \
                                     if (!label) {                                                   \
                                         fprintf(stderr, "[start] missing export %s\n", mangled);    \
                                         START_FAIL("Incompatible mod DLL: missing %s", mangled);    \
@@ -2412,22 +2545,6 @@ int main(int argc, char** argv)
                                  * copy from, causing AVs deep in resetPlayer for slots
                                  * beyond the active-slot count. */
                                 if (load_savefile) {
-                                    STEPCALL("LoadPostMenuGlobals", loadPostMenu(xmlUtil));
-
-                                    /* SetGraphicsInitialized — discovered via retail
-                                     * iface trace: CvPlayer::setupGraphical no-ops
-                                     * without it (see Cv4Engine_main.cpp step 5b). */
-                                    FARPROC pSetGfxInit = GetProcAddress(
-                                        h, "?SetGraphicsInitialized@CvGlobals@@QAEX_N@Z");
-                                    if (pSetGfxInit) {
-                                        struct StubObj {};
-                                        typedef void (StubObj::*mfp_t)(bool);
-                                        union { void* raw; mfp_t m; } u; u.raw = (void*)pSetGfxInit;
-                                        StubObj* g = (StubObj*)globals;
-                                        (g->*(u.m))(true);
-                                        fprintf(stderr, "[start] SetGraphicsInitialized(true)\n");
-                                    }
-
                                     /* Trigger cleanTGA() — strips the 38 bogus religion/
                                      * corp entries that AddTGABogus padded into the vectors
                                      * for GAMEFONT TGA-index alignment. cleanTGA fires from
@@ -2437,9 +2554,18 @@ int main(int argc, char** argv)
                                      * of 8. That made CvGame::read consume 38×8=304 too many
                                      * bytes from the save stream → garbage iSize → AV.
                                      * NO_GAMEMODE (=-1) skips setDefaults but still runs
-                                     * cleanTGA. */
+                                     * cleanTGA. Before the last definitions are read, as for a
+                                     * new game: Caveman2Cosmos then adds up its checksum, and with
+                                     * the bogus entries in it takes each save for one of another version. */
                                     fprintf(stderr, "[start] CvInitCore::init(NO_GAMEMODE) → cleanTGA\n");
                                     icInit(ic, -1);
+                                    STEPCALL("LoadPostMenuGlobals", loadPostMenu(xmlUtil));
+
+                                    graphics_ready(h, globals);
+
+                                    /* Such a mod's DLL starts the mod's scripts while it reads
+                                     * the map: they must be up by then, as after the main menu. */
+                                    if (cv4progdir::ownReader()) menu_scripts(h, globals, iface, menuUi);
 
                                     fprintf(stderr, "[start] loading save: %s\n",
                                             load_savefile);
@@ -2490,7 +2616,7 @@ int main(int argc, char** argv)
                                  * init() starts consistent with what we're about
                                  * to set, rather than being corrected afterwards. */
                                 typedef void (__thiscall *SetDefineIntFn)(void*, const char*, int);
-                                SetDefineIntFn setDefineINT = (SetDefineIntFn)GetProcAddress(
+                                SetDefineIntFn setDefineINT = (SetDefineIntFn)cv4::proc(
                                     h, "?setDefineINT@CvGlobals@@QAEXPBDH@Z");
                                 if (setDefineINT) {
                                     setDefineINT(globals, "STANDARD_WORLDSIZE",  GP_OR(worldsize, pathA::WORLD_STANDARD));
@@ -2522,7 +2648,7 @@ int main(int argc, char** argv)
                                 typedef int  (__thiscall *WIGetIntFn)(void*);
 
                                 #define OPT(label, type, mangled)                                   \
-                                    type label = (type)GetProcAddress(h, mangled);                  \
+                                    type label = (type)cv4::proc(h, mangled);                  \
                                     if (!label) fprintf(stderr, "[start] (optional) missing %s\n", mangled)
 
                                 OPT(icSetMapScript, ICSetWStrFn,    "?setMapScriptName@CvInitCore@@QAEXABVCvWString@@@Z");
@@ -2576,6 +2702,7 @@ int main(int argc, char** argv)
                                 if (activeSlots < 2) activeSlots = 2;
                                 /* Civ slots only — the top three are barbarians. */
                                 if (activeSlots > pathA::kMaxCivSlots) activeSlots = pathA::kMaxCivSlots;
+                                if (activeSlots > cv4bridge::maxCivs()) activeSlots = cv4bridge::maxCivs();
 
                                 int humanSlot = GP.humanSlot;
                                 if (humanSlot < 0 || humanSlot >= activeSlots) humanSlot = 0;
@@ -2629,11 +2756,11 @@ int main(int argc, char** argv)
                                     typedef int (__thiscall *InfoTypeFn)(void*, const char*, bool);
                                     typedef void* (__thiscall *CivInfoFn)(void*, int);
                                     typedef int (__thiscall *CivColorFn)(void*);
-                                    InfoTypeFn infoType = (InfoTypeFn)GetProcAddress(
+                                    InfoTypeFn infoType = (InfoTypeFn)cv4::proc(
                                         h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
-                                    CivInfoFn civInfoFn = (CivInfoFn)GetProcAddress(
+                                    CivInfoFn civInfoFn = (CivInfoFn)cv4::proc(
                                         h, "?getCivilizationInfo@CvGlobals@@QAEAAVCvCivilizationInfo@@W4CivilizationTypes@@@Z");
-                                    CivColorFn civColorFn = (CivColorFn)GetProcAddress(
+                                    CivColorFn civColorFn = (CivColorFn)cv4::proc(
                                         h, "?getDefaultPlayerColor@CvCivilizationInfo@@QBEHXZ");
                                     struct { int slot; const char *civDef, *civType, *ldrDef, *ldrType;
                                              int civ, leader; } barbs[3] = {
@@ -2653,6 +2780,14 @@ int main(int argc, char** argv)
                                     for (int b = 0; resolved && b < nBarbs; ++b) {
                                         barbs[b].civ    = infoType(globals, barbs[b].civType, true);
                                         barbs[b].leader = infoType(globals, barbs[b].ldrType, true);
+                                        /* Other names (Caveman2Cosmos): its script has made the
+                                         * defines numbers already. */
+                                        typedef int (__thiscall *GetFn)(void*, const char*);
+                                        GetFn getDefine = (GetFn)cv4::proc(h, "?getDefineINT@CvGlobals@@QBEHPBD@Z");
+                                        if (nBarbs == 1 && getDefine && (barbs[b].civ < 0 || barbs[b].leader < 0)) {
+                                            const int c = getDefine(globals, barbs[b].civDef), l = getDefine(globals, barbs[b].ldrDef);
+                                            if (c > 0 && c < 10000 && l > 0 && l < 10000) { barbs[b].civ = c; barbs[b].leader = l; }
+                                        }
                                         if (barbs[b].civ < 0 || barbs[b].leader < 0) resolved = false;
                                     }
                                     if (!resolved) {
@@ -2722,9 +2857,9 @@ int main(int argc, char** argv)
                                     typedef void (__thiscall *ResetFn)(void*);
                                     typedef void (__thiscall *SetFn)(void*, int);
                                     typedef int  (__thiscall *GetFn)(const void*);
-                                    ResetFn reset = (ResetFn)GetProcAddress(h, "?resetAdvancedStartPoints@CvInitCore@@QAEXXZ");
-                                    SetFn set = (SetFn)GetProcAddress(h, "?setNumAdvancedStartPoints@CvInitCore@@QAEXH@Z");
-                                    GetFn get = (GetFn)GetProcAddress(h, "?getNumAdvancedStartPoints@CvInitCore@@QBEHXZ");
+                                    ResetFn reset = (ResetFn)cv4::proc(h, "?resetAdvancedStartPoints@CvInitCore@@QAEXXZ");
+                                    SetFn set = (SetFn)cv4::proc(h, "?setNumAdvancedStartPoints@CvInitCore@@QAEXH@Z");
+                                    GetFn get = (GetFn)cv4::proc(h, "?getNumAdvancedStartPoints@CvInitCore@@QBEHXZ");
                                     if (reset) reset(ic);
                                     if (set && GP.points >= 0) set(ic, GP.points);
                                     if (get) fprintf(stderr, "[start] advanced start points: %d\n", get(ic));
@@ -2754,6 +2889,7 @@ int main(int argc, char** argv)
                                     GP.script = "ErebusContinent";
                                 else if (GP.script.empty() && cv4_util_find_map_script("Continents", 0, 0))
                                     GP.script = "Continents";
+                                map_script_ready(GP.script.c_str(), h, globals, iface, menuUi);
                                 if (!GP.script.empty() && icSetMapScript) {
                                     std::wstring wide;
                                     for (size_t i = 0; i < GP.script.size(); ++i)
@@ -2807,6 +2943,23 @@ int main(int argc, char** argv)
                                 game = getGame(globals);
                                 fprintf(stderr, "[start] CvGame = %p\n", game);
                                 STEPCALL("CvGame::init", cvgInit(game, GP_OR(handicap, pathA::HANDICAP_NOBLE)));
+                                /* Players the DLL has brought to life in there (the animals and
+                                 * Neanderthals of Caveman2Cosmos) are ready: not to be touched below. */
+                                std::vector<char> ownInit((size_t)pathA::kMaxSlots, 0);
+                                {
+                                    typedef bool (__thiscall *AliveFn)(void*);
+                                    AliveFn alive = (AliveFn)cv4::proc(h, "?isAlive@CvPlayer@@QBE_NXZ");
+                                    int n = 0;
+                                    for (int s = 0; alive && s < pathA::kMaxSlots; ++s) {
+                                        void* p = getPlayerAI(s);
+                                        if (p && alive(p)) { ownInit[(size_t)s] = 1; ++n; }
+                                    }
+                                    if (n) fprintf(stderr, "[start] %d players set up by the DLL itself\n", n);
+                                }
+                                /* It also closes the barbarians' slot, for the main program to open. */
+                                if (haveBarbs)
+                                    for (int b = 0; b < pathA::kBarbs; ++b)
+                                        icSetSlotSt(ic, pathA::kOrcSlot + b, pathA::SS_COMPUTER);
                                 if (!pick_random_civs(h, globals, ic, activeSlots)) START_FAIL("No civilization is left for one of the players");
 
                                 /* team + player init, driven by the host.
@@ -2817,6 +2970,7 @@ int main(int argc, char** argv)
                                  * players share a team. teamInit(ORC) initialises the
                                  * ANIMAL and DEMON teams itself (CvTeam.cpp). */
                                 for (int s = 0; s <= pathA::kOrcSlot; ++s) {
+                                    if (ownInit[(size_t)s]) continue;
                                     void* team = getTeamAI(s);
                                     if (!team) continue;
                                     __try { teamInit(team, s); }
@@ -2841,6 +2995,7 @@ int main(int argc, char** argv)
                                  * (which resets every slot during game setup). */
                                 for (int s = 0; s < pathA::kMaxSlots; ++s) {
                                     if (s < activeSlots && !(s < (int)GP.slots.size() && GP.slots[(size_t)s].closed)) continue;
+                                    if (ownInit[(size_t)s]) continue;
                                     void* player = getPlayerAI(s);
                                     if (!player) continue;
                                     __try { playerReset(player, s, 0); }
@@ -2883,7 +3038,7 @@ int main(int argc, char** argv)
                                 /* Report what actually came alive. */
                                 {
                                     typedef bool (__thiscall *IsAliveFn)(void*);
-                                    IsAliveFn isAlive = (IsAliveFn)GetProcAddress(
+                                    IsAliveFn isAlive = (IsAliveFn)cv4::proc(
                                         h, "?isAlive@CvPlayer@@QBE_NXZ");
                                     if (isAlive) {
                                         int nAlive = 0, nBarb = 0;
@@ -2925,7 +3080,7 @@ int main(int argc, char** argv)
                                  * "meet" itself and puts the barbarian teams at war
                                  * with everyone; without it they never attack. */
                                 {
-                                    VoidFn initDiplo = (VoidFn)GetProcAddress(
+                                    VoidFn initDiplo = (VoidFn)cv4::proc(
                                         h, "?initDiplomacy@CvGame@@QAEXXZ");
                                     if (initDiplo) STEPCALL("CvGame::initDiplomacy", initDiplo(game));
                                     else fprintf(stderr, "[start] WARNING: initDiplomacy missing — "
@@ -2939,19 +3094,21 @@ int main(int argc, char** argv)
                                     if (!cv4scenario::run("place_items")) START_FAIL("The scenario's cities and units can't be placed");
                                     /* Players the file gives neither units nor cities start
                                      * as in a new game; the DLL leaves the others alone. */
-                                    VoidFn freeUnits = (VoidFn)GetProcAddress(h, "?initFreeUnits@CvGame@@QAEXXZ");
+                                    VoidFn freeUnits = (VoidFn)cv4::proc(h, "?initFreeUnits@CvGame@@QAEXXZ");
                                     if (freeUnits) STEPCALL("CvGame::initFreeUnits", freeUnits(game));
                                     /* The rest of what regenerateMap() does. */
-                                    VoidFn initScore = (VoidFn)GetProcAddress(h, "?initScoreCalculation@CvGame@@QAEXXZ");
+                                    VoidFn initScore = (VoidFn)cv4::proc(h, "?initScoreCalculation@CvGame@@QAEXXZ");
                                     if (initScore) STEPCALL("CvGame::initScoreCalculation", initScore(game));
                                     typedef void (__thiscall *FlagFn)(void*, bool);
-                                    FlagFn finalInit = (FlagFn)GetProcAddress(h, "?setFinalInitialized@CvGame@@QAEX_N@Z");
+                                    FlagFn finalInit = (FlagFn)cv4::proc(h, "?setFinalInitialized@CvGame@@QAEX_N@Z");
                                     if (finalInit) STEPCALL("CvGame::setFinalInitialized", finalInit(game, true));
                                     else fprintf(stderr, "[start] WARNING: setFinalInitialized missing\n");
                                 } else
                                 STEPCALL("regenerateMap", gameRegen(game));
+                                pMap = getMapFn(globals);               /* may be another object now (viewports) */
                                 /* (don't call cvgSetItems separately — regenerateMap did it) */
                                 (void)cvgSetItems;
+                                graphics_ready(h, globals);
 
                             post_game_setup:
                                 /* Both paths (new game + save load) end here. In the
@@ -3005,7 +3162,9 @@ int main(int argc, char** argv)
                                 fprintf(stderr, "[start] auto-play off\n");
                                 run_python(
                                     "import CvPythonExtensions as C\n"
-                                    "C.CyGlobalContext().getGame().setAIAutoPlay(0)\n");
+                                    "g = C.CyGlobalContext().getGame()\n"
+                                    "try: g.setAIAutoPlay(0)\n"
+                                    "except: g.setAIAutoPlay(g.getActivePlayer(), 0)\n");
                                 /* A new game first runs the mod's start script, which may
                                  * move the start and opens a film: show nothing before. */
                                 bool inGame = load_savefile != 0;
@@ -3076,6 +3235,7 @@ int main(int argc, char** argv)
                                             do { cvgUpdate(game); }
                                             while (!entity.showingBattle() && iface.othersMoving()
                                                    && GetTickCount() - from < 100);
+                                            if (uiStamp && !entity.showingBattle() && !cv4diplo::active()) iface.testEndTurn();
                                         }
                                         __except (write_crash_dump(GetExceptionInformation(), "cvgUpdate")) {
                                             fprintf(stderr, "[start] tick %d RAISED 0x%08lx — crash dump captured; "
@@ -3149,6 +3309,7 @@ int main(int argc, char** argv)
                                     }
                                     /* What units did, then where that left them: the
                                      * engine starts an animation when it has both. */
+                                    entity.finishMoves();
                                     const std::string& news = entity.pending();
                                     const bool tell = !news.empty() && GetTickCount() - lastUnits >= 300;
                                     if (tell) {
@@ -3196,7 +3357,7 @@ int main(int argc, char** argv)
                                      * tick so the Python round-trips don't pile up. */
                                     if (hot || tick % 7 == 3) {
                                         const DWORD t0 = GetTickCount();
-                                        __try { post_map_snapshot(c, pMap, /*verbose=*/false); }
+                                        __try { post_map_snapshot(c, pMap = getMapFn(globals), /*verbose=*/false); }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[snap] map re-snapshot RAISED 0x%08lx\n",
                                                     GetExceptionCode());
@@ -3218,7 +3379,7 @@ int main(int argc, char** argv)
                                         if (boot) uiStamp = st;
                                         __try {
                                             if (boot) run_ui_bootstrap();
-                                            if (uiStamp) python.enableRules();
+                                            if (uiStamp) { python.enableRules(); tell_scripts_ready(h); }
                                             /* Retail's EXE reports these two itself. */
                                             if (uiStamp && !told) {
                                                 told = true;

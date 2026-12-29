@@ -586,7 +586,8 @@ def _safe_orders(C):
     as if they were Python's to delete. The EXE's memory lived with that; here
     it ends the game. So these are never let go, and the script gets a copy."""
     def guard(cls, name, parts):
-        real = getattr(cls, name)
+        real = getattr(cls, name, None)
+        if real is None: return             # Caveman2Cosmos: no such call
         def get(self, i):
             o = real(self, i)
             if o is None: return None

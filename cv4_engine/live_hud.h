@@ -90,6 +90,9 @@ std::vector<MapMark> liveHudMarks();
  * Told: true when what was typed is due to be sent. */
 bool liveHudBoxKey(bool enter, std::string& action);
 bool liveHudBoxTold(std::string& action);
+/* Where the mouse is, for scripts that ask; a few times a second while it moves.
+ * buttons: 1 left, 2 right, 4 middle. wheel: turned since the last call. */
+bool liveHudMouse(float mx, float my, int buttons, float wheel, float W, float H, double now, std::string& action);
 /* Esc: hides it at once; `action` tells modhost. */
 void liveHudScreenClose(std::string& action);
 /* Arrow keys: scrolls the largest area. */
@@ -128,6 +131,9 @@ bool liveHudHasSelection();
 bool liveHudHead(int& owner, int& unitId);
 /* InterfaceModeTypes; 0 = plain selection, others wait for a target plot. */
 int  liveHudMode();
+/* The mod's script handles all of its interface's input: also what the mouse
+ * is over, and the right button. */
+bool liveHudScripted();
 
 /* Sylfaen, any size; ImGui's default font if the mod's file is missing. */
 ImFont* interfaceFont();

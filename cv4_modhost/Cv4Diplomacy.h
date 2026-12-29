@@ -6,6 +6,7 @@
  * DLL are here.
  *
  * Side 0 is the other leader, side 1 the player. */
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
@@ -59,7 +60,8 @@ struct Dll
     Good* (__thiscall *next2)(const void*, Good*);
     bool  (__thiscall *cancelable)(void*, int, CvWString*);
     void  (__thiscall *kill)(void*, bool);
-    bool  (__cdecl *annual)(int);
+    bool  (__cdecl *annual)(int);           /* may be missing, as firstDeal, nextDeal and args */
+    int   (__thiscall *dealsEnd)(void*);
     bool  (__cdecl *dual)(int, bool);
     bool  (__cdecl *endsWar)(int);
     bool  (__cdecl *gold)(int);
@@ -97,8 +99,9 @@ inline bool bind(HMODULE h, void* game)
     Dll& d = dll();
     d.game = game; d.ok = game != 0;
 #define CV4_BIND(f, n) \
-    do { *(void**)&d.f = (void*)GetProcAddress(h, n); \
+    do { *(void**)&d.f = (void*)cv4::proc(h, n); \
          if (!d.f) { d.ok = false; fprintf(stderr, "[diplo] DLL export missing: %s\n", n); } } while (0)
+#define CV4_BIND_IF(f, n) (*(void**)&d.f = (void*)cv4::proc(h, n))
     CV4_BIND(player,       "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
     CV4_BIND(team,         "?getTeamNonInl@CvTeamAI@@SAAAV1@W4TeamTypes@@@Z");
     CV4_BIND(textMgr,      "?GetInstance@CvGameTextMgr@@SAAAV1@XZ");
@@ -118,8 +121,8 @@ inline bool bind(HMODULE h, void* game)
     CV4_BIND(maxGold,      "?AI_maxGoldTrade@CvPlayerAI@@UBEHW4PlayerTypes@@@Z");
     CV4_BIND(maxGoldTurn,  "?AI_maxGoldPerTurnTrade@CvPlayerAI@@UBEHW4PlayerTypes@@@Z");
     CV4_BIND(implement,    "?implementDeal@CvGame@@QAEXW4PlayerTypes@@0PAV?$CLinkList@UTradeData@@@@1_N@Z");
-    CV4_BIND(firstDeal,    "?firstDeal@CvGame@@QAEPAVCvDeal@@PAH_N@Z");
-    CV4_BIND(nextDeal,     "?nextDeal@CvGame@@QAEPAVCvDeal@@PAH_N@Z");
+    CV4_BIND_IF(firstDeal,    "?firstDeal@CvGame@@QAEPAVCvDeal@@PAH_N@Z");
+    CV4_BIND_IF(nextDeal,     "?nextDeal@CvGame@@QAEPAVCvDeal@@PAH_N@Z");
     CV4_BIND(deal,         "?getDeal@CvGame@@QAEPAVCvDeal@@H@Z");
     CV4_BIND(comment,      "?handleDiplomacySetAIComment@CvGame@@QBEXW4DiploCommentTypes@@@Z");
     CV4_BIND(header,       "?getTradeScreenHeader@CvGameTextMgr@@QAEXAAVCvWString@@W4PlayerTypes@@1_N@Z");
@@ -132,7 +135,7 @@ inline bool bind(HMODULE h, void* game)
     CV4_BIND(next2,        "?nextSecondTradesNode@CvDeal@@QBEPAV?$CLLNode@UTradeData@@@@PAV2@@Z");
     CV4_BIND(cancelable,   "?isCancelable@CvDeal@@QAE_NW4PlayerTypes@@PAVCvWString@@@Z");
     CV4_BIND(kill,         "?kill@CvDeal@@QAEX_N@Z");
-    CV4_BIND(annual,       "?isAnnual@CvDeal@@SA_NW4TradeableItems@@@Z");
+    CV4_BIND_IF(annual,       "?isAnnual@CvDeal@@SA_NW4TradeableItems@@@Z");
     CV4_BIND(dual,         "?isDual@CvDeal@@SA_NW4TradeableItems@@_N@Z");
     CV4_BIND(endsWar,      "?isEndWar@CvDeal@@SA_NW4TradeableItems@@@Z");
     CV4_BIND(gold,         "?isGold@CvDeal@@SA_NW4TradeableItems@@@Z");
@@ -146,10 +149,39 @@ inline bool bind(HMODULE h, void* game)
     CV4_BIND(aiContact,    "?getAIContact@CvDiploParameters@@QBE_NXZ");
     CV4_BIND(ours,         "?getOurOfferList@CvDiploParameters@@QBEABV?$CLinkList@UTradeData@@@@XZ");
     CV4_BIND(theirs,       "?getTheirOfferList@CvDiploParameters@@QBEABV?$CLinkList@UTradeData@@@@XZ");
-    CV4_BIND(args,         "?getDiploCommentArgs@CvDiploParameters@@QBEABV?$vector@VFVariable@@V?$allocator@VFVariable@@@std@@@std@@XZ");
+    CV4_BIND_IF(args,         "?getDiploCommentArgs@CvDiploParameters@@QBEABV?$vector@VFVariable@@V?$allocator@VFVariable@@@std@@@std@@XZ");
+    if (!d.firstDeal || !d.nextDeal) {
+        d.firstDeal = d.nextDeal = 0;
+        CV4_BIND(dealsEnd, "?getIndexAfterLastDeal@CvGame@@QAEHXZ");
+    }
 #undef CV4_BIND
+#undef CV4_BIND_IF
     d.maxGoldTurnFn = *(void**)&d.maxGoldTurn; d.maxGoldFn = *(void**)&d.maxGold;
     return d.ok;
+}
+
+/* The deals of the game one after another. Caveman2Cosmos does not export the
+ * two functions for it, but gives a deal by its place as well as by its number. */
+inline void* nextDeal(int& it, bool first)
+{
+    Dll& d = dll();
+    if (d.firstDeal) return first ? d.firstDeal(d.game, &it, false) : d.nextDeal(d.game, &it, false);
+    if (first) it = 0;
+    for (const int end = d.dealsEnd(d.game); it < end;)
+        if (void* k = d.deal(d.game, it++)) return k;
+    return 0;
+}
+/* Something that goes on for as long as the deal does. Where the DLL does not
+ * tell: a deal that is kept is kept for such things, or it is a peace treaty. */
+inline bool annual(int type) { Dll& d = dll(); return d.annual ? d.annual(type) : type != d.peaceItem(); }
+/* What fills the gaps in a comment. If the DLL has no function for it, it is
+ * found behind the second list of the request: the public class says how far. */
+struct AfterLists { bool a, b, c; int data; bool e, f, g; CvWString chat; std::vector<Var> args; };
+inline const std::vector<Var>& commentArgs(const void* params)
+{
+    Dll& d = dll();
+    if (d.args) return d.args(params);
+    return ((const AfterLists*)(&d.theirs(params) + 1))->args;
 }
 
 /* One call from the script: arguments in, text out. */
@@ -288,7 +320,7 @@ inline void startTrade(bool current)
     }
     s.trade = true;
     int it = 0;
-    if (current) for (void* k = d.firstDeal(d.game, &it, false); k; k = d.nextDeal(d.game, &it, false)) {
+    if (current) for (void* k = nextDeal(it, true); k; k = nextDeal(it, false)) {
         if (!betweenUs(k)) continue;
         const int first = d.dealFirst(k) == s.who ? 0 : 1;
         for (Good* n = d.head1(k); n; n = d.next1(k, n)) { s.side[first].offer.insertAtEnd(n->m_data); s.side[first].deals.push_back(d.dealId(k)); }
@@ -427,7 +459,7 @@ inline void info(Call& c)
     _snwprintf(b, 128, L"%d %d %d %d %d %d %d", s.who, s.me, d.said(s.params), d.aiContact(s.params) ? 1 : 0, d.data(s.params),
                d.ours(s.params).getLength(), d.theirs(s.params).getLength());
     c.out = b;
-    const std::vector<Var>& v = d.args(s.params);
+    const std::vector<Var>& v = commentArgs(s.params);
     for (size_t i = 0; i < v.size(); ++i) {
         c.out += L'\x3';
         if (v[i].type == 10) { c.out += L's'; if (v[i].w) c.out += v[i].w; }
@@ -461,12 +493,12 @@ inline void test(Call& c)
     void (__thiscall *make)(void*, int); void (__thiscall *said)(void*, int, CvWString, int, int);
     void (__thiscall *ai)(void*, bool); void (__thiscall *data)(void*, int);
     void (__thiscall *ours)(void*, const Goods&); void (__thiscall *theirs)(void*, const Goods&);
-    *(void**)&make   = (void*)GetProcAddress(h, "??0CvDiploParameters@@QAE@W4PlayerTypes@@@Z");
-    *(void**)&said   = (void*)GetProcAddress(h, "?setDiploComment@CvDiploParameters@@QAEXW4DiploCommentTypes@@VCvWString@@HH@Z");
-    *(void**)&ai     = (void*)GetProcAddress(h, "?setAIContact@CvDiploParameters@@QAEX_N@Z");
-    *(void**)&data   = (void*)GetProcAddress(h, "?setData@CvDiploParameters@@QAEXH@Z");
-    *(void**)&ours   = (void*)GetProcAddress(h, "?setOurOfferList@CvDiploParameters@@QAEXABV?$CLinkList@UTradeData@@@@@Z");
-    *(void**)&theirs = (void*)GetProcAddress(h, "?setTheirOfferList@CvDiploParameters@@QAEXABV?$CLinkList@UTradeData@@@@@Z");
+    *(void**)&make   = (void*)cv4::proc(h, "??0CvDiploParameters@@QAE@W4PlayerTypes@@@Z");
+    *(void**)&said   = (void*)cv4::proc(h, "?setDiploComment@CvDiploParameters@@QAEXW4DiploCommentTypes@@VCvWString@@HH@Z");
+    *(void**)&ai     = (void*)cv4::proc(h, "?setAIContact@CvDiploParameters@@QAEX_N@Z");
+    *(void**)&data   = (void*)cv4::proc(h, "?setData@CvDiploParameters@@QAEXH@Z");
+    *(void**)&ours   = (void*)cv4::proc(h, "?setOurOfferList@CvDiploParameters@@QAEXABV?$CLinkList@UTradeData@@@@@Z");
+    *(void**)&theirs = (void*)cv4::proc(h, "?setTheirOfferList@CvDiploParameters@@QAEXABV?$CLinkList@UTradeData@@@@@Z");
     if (!make || !said || !ai || !data || !ours || !theirs) { c.out = L"missing"; return; }
     void* p = operator new(512);
     memset(p, 0, 512);
@@ -505,9 +537,9 @@ inline void run(Call& c)
     else if (v == "tribute")   say(c, s.side[1].offer.getLength() == 0 && d.tribute(&s.side[0].offer));
     else if (v == "annual") {
         int it = 0; bool yes = false;
-        for (void* k = d.firstDeal(d.game, &it, false); k && !yes; k = d.nextDeal(d.game, &it, false)) if (betweenUs(k)) {
-            for (Good* n = d.head1(k); n; n = d.next1(k, n)) yes = yes || d.annual((int)n->m_data.m_eItemType);
-            for (Good* n = d.head2(k); n; n = d.next2(k, n)) yes = yes || d.annual((int)n->m_data.m_eItemType);
+        for (void* k = nextDeal(it, true); k && !yes; k = nextDeal(it, false)) if (betweenUs(k)) {
+            for (Good* n = d.head1(k); n; n = d.next1(k, n)) yes = yes || annual((int)n->m_data.m_eItemType);
+            for (Good* n = d.head2(k); n; n = d.next2(k, n)) yes = yes || annual((int)n->m_data.m_eItemType);
         }
         say(c, yes);
     }

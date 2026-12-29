@@ -56,6 +56,24 @@ def _norm(p):
 
 
 _MOD, _BTS, _BASE, _WARLORDS = _norm(_MOD), _norm(_BTS), _norm(_BASE), _norm(_WARLORDS)
+# Mods may read the player's CivilizationIV.ini. What they write (Caveman2Cosmos: its era
+# and itself as the start mod) goes to a copy here: the file belongs to the original game.
+def _guard_ini():
+    import __builtin__
+    if hasattr(__builtin__, '_cv4_open'): return
+    real = __builtin__._cv4_open = __builtin__.open
+    home = _norm(getattr(Cv4Env, 'options', '') or (Cv4Env.host_dir + '/x')).split('/')
+    copy = '/'.join(home[:-1] + ['CivilizationIV.%s.ini' % (_MOD or 'x').split('/')[-1]])
+    def opened(name, mode='r', *more):
+        if isinstance(name, basestring) and _norm(name).lower().endswith('/civilizationiv.ini'):
+            if mode[:1] in 'wa' or '+' in mode: return real(copy, mode, *more)
+            try: return real(copy, mode, *more)
+            except IOError: pass
+        return real(name, mode, *more)
+    __builtin__.open = opened
+_guard_ini()
+# Scripts find the game's folder by the program that runs (Caveman2Cosmos).
+if _BTS: sys.executable = _BTS.replace('/', '\\') + '\\Civ4BeyondSword.exe'
 
 # ── Step 1: stdlib ───────────────────────────────────────────────────────
 # The complete 2.4 stdlib ships as .pyc under Warlords/Assets/Python/System,
@@ -341,6 +359,14 @@ def NiTextOut(msg):
     return None
 
 
+def shuffleList(iNum, rand, order):
+    """Program function: order becomes 0..iNum-1, shuffled as the DLL's shuffleArray() does."""
+    for i in range(iNum): order[i] = i
+    for i in range(iNum):
+        j = rand.get(iNum - i, "shuffleList") + i
+        if i != j: order[i], order[j] = order[j], order[i]
+
+
 class CyInterface:
     """Retail EXE class - in-game UI. Nothing a map script needs to actually
     do; it only has to exist and be harmless rather than raise."""
@@ -376,6 +402,7 @@ try:
                         ('CyInterface', CyInterface),
                         ('CyPopupInfo', CyPopupInfo),
                         ('NiTextOut', NiTextOut),
+                        ('shuffleList', shuffleList),
                         # Civ4's lowercase boolean aliases. The retail EXE
                         # publishes these and its Python leans on them -
                         # ErebusContinent.generatePlotTypes returns `true`.
@@ -384,6 +411,8 @@ try:
         if not hasattr(_C, _name):
             setattr(_C, _name, _obj)
             _injected.append(_name)
+    import cv4_compat
+    if not cv4_compat.DONE: _note('filled in: %s' % ' '.join(cv4_compat.install()))
     _note('injected into CvPythonExtensions: %s' % (', '.join(_injected) or 'none',))
 except ImportError:
     _note('FATAL: CvPythonExtensions not importable')
@@ -552,34 +581,37 @@ def _preload_mapscripttools():
 
 
 
-_note('MapScriptTools preload: %s' % (_preload_mapscripttools(),))
+# The DLL of Caveman2Cosmos runs scripts out of its XML while it loads: for them the
+# folders and classes above are set up early; the rest asks the rules, which come later.
+if not Cv4Env.early:
+    _note('MapScriptTools preload: %s' % (_preload_mapscripttools(),))
 
-# ── Self-check ───────────────────────────────────────────────────────────
-# One line per import that map generation depends on. When a script fails
-# to load, this is the first thing to read.
-_probe = []
-for _m in ('random', 'math', 'array', 'operator', 'time',
-           'CvUtil', 'CvMapGeneratorUtil', 'MapScriptTools'):
-    try:
-        __import__(_m)
-        _probe.append('%s=ok' % _m)
-    except Exception:
-        _ei = sys.exc_info()
-        _probe.append('%s=FAIL(%s)' % (_m, str(_ei[1])[:60]))
-        # Log where it actually failed. MapScriptTools in particular runs
-        # getModInfo() at module scope, which calls into CyMap/CyGame -- so
-        # an import failure here is usually "asked the DLL something before
-        # that part of the game existed", not a syntax or path problem.
+    # ── Self-check ───────────────────────────────────────────────────────────
+    # One line per import that map generation depends on. When a script fails
+    # to load, this is the first thing to read.
+    _probe = []
+    for _m in ('random', 'math', 'array', 'operator', 'time',
+               'CvUtil', 'CvMapGeneratorUtil', 'MapScriptTools'):
         try:
-            import traceback
-            _tb = traceback.format_exc()
-            _note('%s import traceback:' % _m)
-            for _line in _tb.split(chr(10))[-12:]:
-                if _line.strip():
-                    _note('    ' + _line.rstrip())
+            __import__(_m)
+            _probe.append('%s=ok' % _m)
         except Exception:
-            pass
-_note('imports: ' + ' '.join(_probe))
+            _ei = sys.exc_info()
+            _probe.append('%s=FAIL(%s)' % (_m, str(_ei[1])[:60]))
+            # Log where it actually failed. MapScriptTools in particular runs
+            # getModInfo() at module scope, which calls into CyMap/CyGame -- so
+            # an import failure here is usually "asked the DLL something before
+            # that part of the game existed", not a syntax or path problem.
+            try:
+                import traceback
+                _tb = traceback.format_exc()
+                _note('%s import traceback:' % _m)
+                for _line in _tb.split(chr(10))[-12:]:
+                    if _line.strip():
+                        _note('    ' + _line.rstrip())
+            except Exception:
+                pass
+    _note('imports: ' + ' '.join(_probe))
 
 try:
     _f = open(Cv4Env.host_dir + '/mapenv.log', 'w')

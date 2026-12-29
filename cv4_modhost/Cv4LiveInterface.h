@@ -14,6 +14,7 @@
 #ifndef CV4_LIVE_INTERFACE_H
 #define CV4_LIVE_INTERFACE_H
 
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
@@ -92,7 +93,7 @@ inline bool bind(HMODULE h, void* game)
     d.game = game;
     d.ok = game != 0;
 #define CV4_BIND(field, name) \
-    do { *(void**)&d.field = (void*)GetProcAddress(h, name); \
+    do { *(void**)&d.field = (void*)cv4::proc(h, name); \
          if (!d.field) { d.ok = false; fprintf(stderr, "[ui] DLL export missing: %s\n", name); } } while (0)
     CV4_BIND(player,      "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
     CV4_BIND(unit,        "?getUnit@CvPlayer@@QBEPAVCvUnit@@H@Z");
@@ -136,7 +137,7 @@ inline bool bind(HMODULE h, void* game)
     CV4_BIND(cityPlot,    "?handleCityScreenPlotPicked@CvGame@@QBEXPAVCvCity@@PAVCvPlot@@_N22@Z");
     CV4_BIND(cityPlotRight,"?handleCityScreenPlotRightPicked@CvGame@@QBEXPAVCvCity@@PAVCvPlot@@_N22@Z");
     typedef void* (__cdecl *GlobalsFn)();
-    GlobalsFn g = (GlobalsFn)GetProcAddress(h, "?getInstance@CvGlobals@@SAAAV1@XZ");
+    GlobalsFn g = (GlobalsFn)cv4::proc(h, "?getInstance@CvGlobals@@SAAAV1@XZ");
     d.globals = g ? g() : 0;
     if (!d.globals) { d.ok = false; fprintf(stderr, "[ui] CvGlobals::getInstance missing\n"); }
 #undef CV4_BIND
@@ -340,8 +341,8 @@ public:
     virtual void lookAtSelectionPlot(bool)
     {
         typedef int (__thiscall *At)(const void*);
-        static At px = (At)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getX@CvPlot@@QBEHXZ");
-        static At py = (At)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getY@CvPlot@@QBEHXZ");
+        static At px = (At)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getX@CvPlot@@QBEHXZ");
+        static At py = (At)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getY@CvPlot@@QBEHXZ");
         CvPlot* p = getSelectionPlot();
         if (!p || !px || !py) return;
         m_lookX = px(p); m_lookY = py(p);
@@ -361,8 +362,32 @@ public:
         if (m_advanced || Cv4UtilityFacade::editing() || m_cycleCounter <= 0 || !d.ok || !canTalk() || isCityScreenUp()) return;
         if (--m_cycleCounter > 0) return;
         typedef void (__thiscall *Update)(void*);
-        static Update update = (Update)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?updateSelectionList@CvGame@@QAEXXZ");
+        static Update update = (Update)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?updateSelectionList@CvGame@@QAEXXZ");
         if (update) update(d.game);
+    }
+    /* The original asks the DLL with every step whether the user has nothing left to
+     * order. The DLL then lets Enter end the turn, sends units with orders for several
+     * turns on their way, or ends the turn itself, as the user's options say. */
+    void testEndTurn()
+    {
+        typedef void (__thiscall *Test)(void*);
+        typedef bool (__thiscall *Human)(void*);
+        typedef bool (__thiscall *HumanAny)(void*, bool);
+        static Test test; static Human human; static HumanAny humanAny; static bool looked = false;
+        if (!looked) {
+            HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
+            test = (Test)cv4::proc(h, "?updateTestEndTurn@CvGame@@QAEXXZ");
+            human = (Human)cv4::proc(h, "?isHuman@CvPlayer@@QBE_NXZ");
+            humanAny = human ? 0 : (HumanAny)cv4::proc(h, "?isHumanPlayer@CvPlayer@@QBE_N_N@Z");
+            looked = true;
+        }
+        cv4live::Dll& d = cv4live::dll();
+        if (!test || !d.ok || m_advanced || Cv4UtilityFacade::editing() || !canTalk()) return;
+        const int me = (int)d.activePlayer(d.game);
+        void* p = me >= 0 ? d.player(me) : 0;
+        if (!p || !d.turnActive(p)) return;
+        if (human ? !human(p) : humanAny ? !humanAny(p, false) : false) return;     /* the computer plays for the user */
+        test(d.game);
     }
     int m_lookX, m_lookY;
     int looks() const { return m_looks; }
@@ -440,8 +465,8 @@ public:
     void voice(CvUnit* u)
     {
         typedef int (__thiscall *At)(const void*);
-        static At px = (At)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getX@CvPlot@@QBEHXZ");
-        static At py = (At)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getY@CvPlot@@QBEHXZ");
+        static At px = (At)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getX@CvPlot@@QBEHXZ");
+        static At py = (At)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getY@CvPlot@@QBEHXZ");
         CvPlot* p = cv4live::dll().unitPlot(u);
         float w = 0, h = 0;
         if (!p || !px || !py || !Cv4EngineLocal::self()) return;
@@ -545,7 +570,11 @@ public:
     /* Codes 9000 + n for the free-standing text icons. The engine maps them, and
      * the codes assignFontIds gave the info classes, to cells of GameFont.tga. */
     enum { SYMBOL_BASE = 9000 };
-    virtual int getSymbolID(int iSymbol) { return SYMBOL_BASE + iSymbol; }
+    virtual int getSymbolID(int iSymbol)
+    {
+        const std::vector<int>& own = Cv4UtilityFacade::symbolIds();
+        return iSymbol >= 0 && iSymbol < (int)own.size() && own[iSymbol] ? own[iSymbol] : SYMBOL_BASE + iSymbol;
+    }
 
     virtual void exitingToMainMenu(const char*) { cv4saves::restart().want = true; }
 
@@ -1078,7 +1107,7 @@ inline PyObject* __cdecl py_edit_mode(PyObject*, PyObject* args)
 inline long regenerateMap()
 {
     typedef void (__thiscall *Fn)(void*);
-    Fn f = (Fn)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?regenerateMap@CvGame@@QAEXXZ");
+    Fn f = (Fn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?regenerateMap@CvGame@@QAEXXZ");
     if (!f || !dll().game) return 0;
     __try { f(dll().game); return 1; }
     __except (EXCEPTION_EXECUTE_HANDLER) { fprintf(stderr, "[wb] new map RAISED 0x%08lx\n", GetExceptionCode()); }
@@ -1112,7 +1141,7 @@ inline PyObject* __cdecl py_shop(PyObject*, PyObject* args)
     long tab; cv4shim::argLong(args, 0, &tab, -1);
     std::wstring s;
     if (tab >= 0 && tab < 5 && dll().ok) {
-        FARPROC f = GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), names[tab]);
+        FARPROC f = cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), names[tab]);
         if (!f) fprintf(stderr, "[ui] DLL export missing: %s\n", names[tab]);
         else {
             V v[3];                                     /* by list number */
@@ -1149,6 +1178,64 @@ inline PyObject* __cdecl py_can(PyObject*, PyObject* args)
     cv4shim::argLong(args, 0, &a, -1);
     cv4shim::argLong(args, 1, &vis, 0);
     return cv4shim::retLong(iface() && a >= 0 && iface()->canHandleAction((int)a, 0, vis != 0));
+}
+/* hotkey(key, x, y): a key of the keyboard. The mod's event script may take it; if not,
+ * the order or control it stands for: of those possible now the most important one.
+ * Returns that action to carry out, -1 for none. */
+inline PyObject* __cdecl py_hotkey(PyObject*, PyObject* args)
+{
+    long key, x, y;
+    cv4shim::argLong(args, 0, &key, 0);
+    cv4shim::argLong(args, 1, &x, 0);
+    cv4shim::argLong(args, 2, &y, 0);
+    typedef void* (__cdecl    *GetFn)();
+    typedef bool  (__thiscall *KeyFn)(void*, int, int, int, int);
+    typedef int   (__thiscall *CountFn)(void*);
+    typedef void* (__thiscall *InfoFn)(void*, int);
+    typedef int   (__thiscall *IntFn)(void*);
+    typedef bool  (__thiscall *BoolFn)(void*);
+    static HMODULE h = 0;
+    static GetFn reporter; static KeyFn event; static CountFn count; static InfoFn info;
+    static IntFn val[2], prio[2]; static BoolFn alt[2], shift[2], ctrl[2];
+    if (!h) {
+        h = GetModuleHandleA("CvGameCoreDLL.dll");
+        reporter = (GetFn)cv4::proc(h, "?getInstance@CvEventReporter@@SAAAV1@XZ");
+        event    = (KeyFn)cv4::proc(h, "?kbdEvent@CvEventReporter@@QAE_NHHHH@Z");
+        count    = (CountFn)cv4::proc(h, "?getNumActionInfos@CvGlobals@@QAEHXZ");
+        info     = (InfoFn)cv4::proc(h, "?getActionInfo@CvGlobals@@QAEAAVCvActionInfo@@H@Z");
+        val[0]   = (IntFn)cv4::proc(h, "?getHotKeyVal@CvActionInfo@@QBEHXZ");
+        val[1]   = (IntFn)cv4::proc(h, "?getHotKeyValAlt@CvActionInfo@@QBEHXZ");
+        prio[0]  = (IntFn)cv4::proc(h, "?getHotKeyPriority@CvActionInfo@@QBEHXZ");
+        prio[1]  = (IntFn)cv4::proc(h, "?getHotKeyPriorityAlt@CvActionInfo@@QBEHXZ");
+        alt[0]   = (BoolFn)cv4::proc(h, "?isAltDown@CvActionInfo@@QBE_NXZ");
+        alt[1]   = (BoolFn)cv4::proc(h, "?isAltDownAlt@CvActionInfo@@QBE_NXZ");
+        shift[0] = (BoolFn)cv4::proc(h, "?isShiftDown@CvActionInfo@@QBE_NXZ");
+        shift[1] = (BoolFn)cv4::proc(h, "?isShiftDownAlt@CvActionInfo@@QBE_NXZ");
+        ctrl[0]  = (BoolFn)cv4::proc(h, "?isCtrlDown@CvActionInfo@@QBE_NXZ");
+        ctrl[1]  = (BoolFn)cv4::proc(h, "?isCtrlDownAlt@CvActionInfo@@QBE_NXZ");
+    }
+    if (!dll().ok || !dll().globals || !iface() || key <= 0) return cv4shim::retLong(-1);
+    if (reporter && event) {
+        const bool taken = event(reporter(), 6, (int)key, (int)x, (int)y);   /* 6 down, 7 up */
+        event(reporter(), 7, (int)key, (int)x, (int)y);
+        if (taken) return cv4shim::retLong(-1);
+    }
+    if (!count || !info) return cv4shim::retLong(-1);
+    const int held = Cv4UtilityFacade::keys();
+    int best = -1, bestPrio = 0;
+    /* Shift with an order's key gives the order after the ones before it. */
+    for (int pass = 0; pass < ((held & 1) ? 2 : 1) && best < 0; ++pass)
+        for (int i = 0, n = count(dll().globals); i < n; ++i) {
+            void* a = info(dll().globals, i);
+            for (int k = 0; a && k < 2; ++k) {
+                if (!val[k] || !prio[k] || !alt[k] || !shift[k] || !ctrl[k] || val[k](a) != (int)key) continue;
+                if (alt[k](a) != ((held & 4) != 0) || ctrl[k](a) != ((held & 2) != 0)) continue;
+                if (shift[k](a) != (pass == 0 && (held & 1) != 0)) continue;
+                const int p = prio[k](a);
+                if ((best < 0 || p > bestPrio) && iface()->canHandleAction(i, 0, false)) { best = i; bestPrio = p; }
+            }
+        }
+    return cv4shim::retLong(best);
 }
 inline PyObject* __cdecl py_execute(PyObject*, PyObject* args)
 {
@@ -1417,7 +1504,7 @@ inline bool installPython(Cv4LiveInterface* live)
     HMODULE hpy = GetModuleHandleA("python24.dll");
     typedef PyObject* (__cdecl *InitModule4Fn)(const char*, cv4shim::MethodDef*,
                                                const char*, PyObject*, int);
-    InitModule4Fn init = hpy ? (InitModule4Fn)GetProcAddress(hpy, "Py_InitModule4") : 0;
+    InitModule4Fn init = hpy ? (InitModule4Fn)cv4::proc(hpy, "Py_InitModule4") : 0;
     static cv4shim::MethodDef methods[] = {
         { "selection",  py_selection,  cv4shim::kMethVarargs, "'owner:unit,...' of the selected units" },
         { "plot_units", py_plot_units, cv4shim::kMethVarargs, "units on the selected plot, in list order" },
@@ -1432,6 +1519,7 @@ inline bool installPython(Cv4LiveInterface* live)
         { "select_city",py_select_city,cv4shim::kMethVarargs, "select_city(owner, id[, add]); -1 clears" },
         { "city_plot",  py_city_plot,  cv4shim::kMethVarargs, "city_plot(x, y, right): a click in the city screen" },
         { "order",      py_order,      cv4shim::kMethVarargs, "order(i) of the head city: 'type data1 data2 repeat'" },
+        { "hotkey",     py_hotkey,     cv4shim::kMethVarargs, "hotkey(key, x, y): the action a key stands for now, or -1" },
         { "keys",       py_keys,       cv4shim::kMethVarargs, "keys([mask]): 1 shift, 2 ctrl, 4 alt" },
         { "city_tab",   py_city_tab,   cv4shim::kMethVarargs, "chosen production tab" },
         { "look",       py_look,       cv4shim::kMethVarargs, "'count city' of camera requests" },

@@ -7,13 +7,15 @@
     play.cmd                                       Ashes of Erebus if it is installed, else Beyond the Sword
     play.cmd bts                                   Beyond the Sword without a mod
     play.cmd "Rhye's and Fall of Civilization"     a folder of Beyond the Sword\Mods
+    play.cmd Caveman2Cosmos
 
 If the game is somewhere else, name the folder that contains `Beyond the Sword`:
 
     set "CIV4_DIR=D:\Games\Sid Meier's Civilization IV Beyond the Sword"
     play.cmd
 
-The first start of a large mod takes half a minute or more. Another mod can also be
+The first start of a large mod takes half a minute or more, that of Caveman2Cosmos
+longer: its pictures are unpacked once. Another mod can also be
 chosen in the main menu under *Mods*.
 
 ## Why play.cmd and not the exe
@@ -25,12 +27,13 @@ copied and the installed game is not changed.
 
 ## Keys
 
-The game's own keys work (Enter ends the turn, F1 and up open the advisors, Esc the
-menu). Besides these:
+The game's own keys work (Enter ends the turn when no unit waits for orders,
+Shift+Enter ends it at once, F1 and up open the advisors, Esc the menu). Besides these:
 
 | | |
 |---|---|
 | wheel | zoom |
+| arrow keys | move the camera |
 | click on the small map | go there |
 | Ctrl+W | WorldBuilder (single player) |
 | Shift+F5, Shift+F8 | quick save, quick load |

@@ -26,7 +26,7 @@ $input v_normal, v_color1, v_color2, v_color3, v_texcoord0, v_texcoord1, v_fogUv
  *      (detail is centered around 0.5) while adding micro-detail.
  */
 
-#define MAX_TERRAINS 32
+#define MAX_TERRAINS 64
 
 SAMPLER2DARRAY(s_masks,   0);
 SAMPLER2DARRAY(s_details, 1);

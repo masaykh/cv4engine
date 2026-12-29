@@ -68,7 +68,7 @@ def _gt_format(s, args):
     # text keys are translated.
     if _GT_ARG[0] is None:
         import re
-        _GT_ARG[0] = re.compile(u'%([sdDfFc])([1-9])(?::([0-9]))?(?:_[A-Za-z0-9_]*)?\x02?')
+        _GT_ARG[0] = re.compile(u'%([sdDfFc])([1-9])(?::([0-9]))?(?:_[A-Za-z0-9_]*|[A-Za-z0-9]+_[A-Za-z0-9_]*|[A-Z][a-z][A-Za-z0-9]*)?\x02?')
         _GT_ARG.append(re.compile(u'\\[NUM([1-9]):([^:\\]]*):([^\\]]*)\\]'))
         _GT_ARG.append(re.compile(u'%\\[([sdDfFc][1-9][^\\]]*)\\]'))
     if args is None: args = ()
@@ -236,6 +236,9 @@ def _hud_click(name, wt, d1, d2):
         except: pass
         ic = _HudInput(name, code, int(d1), int(d2))
         ic._bt = wti
+        if 'ScreenResolution' in sys.modules:   # Caveman2Cosmos splits "Name12" as the original does
+            import cv4_screens
+            ic = cv4_screens.Input(0, name, code, wti, int(d1), int(d2), int(d1))
         rc = 0
         if name in _CONTROL_SCREENS: _open_control_screen(name)
         else:
@@ -317,23 +320,23 @@ try:
         if not hasattr(_bi, 'true'):  _bi.true = True
         if not hasattr(_bi, 'false'): _bi.false = False
         # NotifyCode enum is missing from the embedded CvPythonExtensions but
-        # CvMainInterface.handleInput compares against it. We control both the
-        # enum and the inputClass shim, so distinct values are all that matter.
+        # CvMainInterface.handleInput compares against it. The numbers matter:
+        # many scripts (Caveman2Cosmos, Ashes of Erebus) compare with 0, 4, 11...
         if not hasattr(C, 'NotifyCode'):
             class _NotifyCode(object):
-                NOTIFY_CURSOR_MOVE_ON = 0
-                NOTIFY_CURSOR_MOVE_OFF = 1
-                NOTIFY_CHARACTER = 2
-                NOTIFY_CLICKED = 3
-                NOTIFY_DOUBLE_CLICKED = 4
-                NOTIFY_NEW_HILITE = 5
-                NOTIFY_LISTBOX_ITEM_SELECTED = 6
-                NOTIFY_FLYOUT_ITEM_SELECTED = 7
-                NOTIFY_FOCUS = 8
-                NOTIFY_UNFOCUS = 9
-                NOTIFY_SLIDER_NEWVALUE = 10
-                NOTIFY_MOVIE_DONE = 11
-                NOTIFY_SLIDER_NEWSTOP = 12
+                NOTIFY_CURSOR_MOVE_ON = 4
+                NOTIFY_CURSOR_MOVE_OFF = 5
+                NOTIFY_CHARACTER = 6
+                NOTIFY_CLICKED = 0
+                NOTIFY_DOUBLE_CLICKED = 1
+                NOTIFY_NEW_HILITE = 101
+                NOTIFY_LISTBOX_ITEM_SELECTED = 11
+                NOTIFY_FLYOUT_ITEM_SELECTED = 12
+                NOTIFY_FOCUS = 2
+                NOTIFY_UNFOCUS = 3
+                NOTIFY_SLIDER_NEWVALUE = 102
+                NOTIFY_MOVIE_DONE = 19
+                NOTIFY_SLIDER_NEWSTOP = 20
             C.NotifyCode = _NotifyCode
         if not hasattr(_bi, 'NotifyCode'): _bi.NotifyCode = C.NotifyCode
         # And for the keys: InputTypes was the EXE's too.
@@ -351,14 +354,14 @@ try:
         # The same for which button it was; tested as bits.
         if not hasattr(C, 'MouseFlags'):
             class _MouseFlags(object):
-                MOUSE_LBUTTONDOWN = 1
-                MOUSE_LBUTTONUP = 2
-                MOUSE_LBUTTONDBLCLK = 4
-                MOUSE_RBUTTONDOWN = 8
-                MOUSE_RBUTTONUP = 16
-                MOUSE_RBUTTONDBLCLK = 32
-                MOUSE_MBUTTONDOWN = 64
-                MOUSE_MBUTTONUP = 128
+                MOUSE_LBUTTONDOWN = 8192
+                MOUSE_LBUTTONUP = 16384
+                MOUSE_LBUTTONDBLCLK = 32768
+                MOUSE_RBUTTONDOWN = 65536
+                MOUSE_RBUTTONUP = 131072
+                MOUSE_RBUTTONDBLCLK = 262144
+                MOUSE_MBUTTONDOWN = 524288
+                MOUSE_MBUTTONUP = 1048576
             C.MouseFlags = _MouseFlags
         if not hasattr(_bi, 'MouseFlags'): _bi.MouseFlags = C.MouseFlags
     except: pass
@@ -409,6 +412,7 @@ try:
     class _Dummy(object):
         """Generic shim for an EXE-published Cy* class: any method returns _ANY."""
         __metaclass__ = _DummyMeta
+        STAND_IN = 1
         def __init__(self, *a, **k): pass
         def __getattr__(self, name):
             def _m(*a, **k): return _ANY
@@ -420,6 +424,7 @@ try:
     try:    _SHOW_VAL = int(C.InterfaceVisibility.INTERFACE_SHOW)
     except: _SHOW_VAL = 0
     class _Iface(object):
+        STAND_IN = 1
         def getShowInterface(self):  return _SHOW_VAL
         def isCityScreenUp(self):    return False
         def getXResolution(self):    return 1296
@@ -472,7 +477,11 @@ try:
     try:
         class _GTrans(object):
             def getText(self, key, args=()):
-                return _gt_format(_gt_lookup(key), args)
+                s = _gt_format(_gt_lookup(key), args)
+                if u'[ICON_' in s:
+                    L = sys.modules.get('cv4_hud_live')
+                    if L is not None and L.GC[0] is not None: s = L.icons(s)
+                return s
             def getTextKeyValue(self, key): return self.getText(key, ())
             def getColorText(self, key, args, iColor):
                 return self.changeTextColor(self.getText(key, args), iColor)
@@ -511,7 +520,7 @@ try:
                'CyPathFinder', 'CyConsole', 'CyDiplomacy', 'CyPopup',
                'CyPopupInfo', 'CyFlagEntity']:
         if not hasattr(C, nm):
-            setattr(C, nm, _Dummy); _shimmed.append(nm)
+            setattr(C, nm, _DummyMeta(nm, (_Dummy,), {})); _shimmed.append(nm)
     # Also publish every shim into __builtin__: modules already imported in a
     # prior probe tick did their `from CvPythonExtensions import *` before these
     # existed, so a bare reference (CyGlobeLayerManager()) only resolves via
@@ -519,7 +528,7 @@ try:
     try:
         import __builtin__ as _bi2
         for nm in _shimmed:
-            if not hasattr(_bi2, nm): setattr(_bi2, nm, _Dummy)
+            if not hasattr(_bi2, nm): setattr(_bi2, nm, getattr(C, nm))
     except: pass
     out.append("shimmed EXE classes: %s" % _shimmed)
 
@@ -536,8 +545,12 @@ try:
     cv4_advstart.install(C)
     import cv4_worldbuilder
     cv4_worldbuilder.install(C)
+    import cv4_compat
+    out.append("renewed: %d" % cv4_compat.renew(C))
     out.append("--- mod imports ---")
-    for mod in ['CvUtil', 'CvScreenEnums', 'CvScreensInterface',
+    # The original loads this one first (its PythonDbg.log). Scripts that import each other
+    # in circles (BUG, Caveman2Cosmos) work in that order only.
+    for mod in ['CvEventInterface', 'CvUtil', 'CvScreenEnums', 'CvScreensInterface',
                 'CvMainInterface',
                 # last: the screens import it, and it imports the screens
                 'CvGameInterface']:

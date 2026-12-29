@@ -109,7 +109,9 @@ public:
      * The DLL proposes codes that overlap its bonus icons, so we keep our own:
      * see SYMBOL_BASE in Cv4LiveInterface.h. */
     virtual int  getSymbolID(int iID);
-    virtual void setSymbolID(int, int) {}
+    virtual void setSymbolID(int iID, int iValue);
+    /* Caveman2Cosmos numbers them itself, by their place in its sheet. */
+    static std::vector<int>& symbolIds() { static std::vector<int> v; return v; }
 
     /* "Allow cheats" in Game Details; asked for every random number. */
     static int& cheats() { static int n = 0; return n; }

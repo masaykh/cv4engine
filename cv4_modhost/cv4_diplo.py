@@ -162,7 +162,7 @@ def open():
         s.setDimensions((L.RES[0] - W) / 2, (L.RES[1] - high) / 2, W, high)
         s.showScreen()
         import CvScreensInterface as SI
-        SI.HandleInputMap[ENUM] = HANDLER
+        (getattr(SI, 'HandleInputMap', None) or SI.screenMap)[ENUM] = HANDLER
         music(True)
         greet(True)
         L.log("diplomacy with %d: comment %d, %d answers" % (T.who, T.comment, len(T.answers)))
@@ -337,10 +337,12 @@ def _panel(s, name, x, y, w, h, style):
     s.setStyle(name, "Panel_Dip_%s_Style" % style)
 
 def _civics(s, them, right):
-    gc = _gc(); n = gc.getNumCivicOptionInfos(); x = right - 25 * n - 4
+    gc = _gc(); n = gc.getNumCivicOptionInfos(); x = right - 25 * n - 4; y = 10
+    # A mod with many kinds of civics: beside the name they would cover it.
+    if n > 8: x = right - (MID + 25 * n - 6) / 2; y = HEAD + 8
     for i in range(n):
-        civic = them.getCivics(i); s.addPanel("Slot%d" % i, u"", "", True, False, x, 10, 19, 19, _C[0].PanelStyles.PANEL_STYLE_IN)
-        if civic >= 0: s.addDDSGFC("Civic%d" % i, gc.getCivicInfo(civic).getButton(), x, 10, 19, 19, HELP, -2, civic)
+        civic = them.getCivics(i); s.addPanel("Slot%d" % i, u"", "", True, False, x, y, 19, 19, _C[0].PanelStyles.PANEL_STYLE_IN)
+        if civic >= 0: s.addDDSGFC("Civic%d" % i, gc.getCivicInfo(civic).getButton(), x, y, 19, 19, HELP, -2, civic)
         x += 25
 
 def draw():

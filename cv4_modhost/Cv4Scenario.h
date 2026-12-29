@@ -3,6 +3,7 @@
 #ifndef CV4_MODHOST_SCENARIO_H
 #define CV4_MODHOST_SCENARIO_H
 
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <string>
 #include "cv4_setup_bridge.h"
@@ -49,7 +50,7 @@ typedef void (__thiscall *Set2Fn)(void*, int, int);
 typedef void (__thiscall *SetTextFn)(void*, int, const CvWString&);
 template <class F> inline F get(HMODULE h, const char* name)
 {
-    F f = (F)GetProcAddress(h, name);
+    F f = (F)cv4::proc(h, name);
     if (!f) fprintf(stderr, "[start] (optional) missing %s\n", name);
     return f;
 }

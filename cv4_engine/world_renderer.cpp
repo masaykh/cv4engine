@@ -327,7 +327,8 @@ void WorldRenderer::buildMesh(uint16_t gridWidth, uint16_t gridHeight,
              * terrain, so a corner carries both: terrain in the low 6 bits,
              * raised kind (1 hill, 2 peak) in the top 2. */
             auto cornerIdx = [this](const cv4_plot_snap& p) -> uint8_t {
-                uint8_t c = p.terrain < kMaxTerrains ? p.terrain : 0;
+                uint8_t c = mLayerOf.size() == 256 ? mLayerOf[p.terrain] : p.terrain;
+                if (c >= kMaxTerrains) c = 0;
                 if (p.plotType == 0 && mPeakIdx >= 0) c |= 2 << 6;
                 if (p.plotType == 1 && mHillIdx >= 0) c |= 1 << 6;
                 return c;

@@ -9,6 +9,7 @@
  * see restart_host() in main.cpp. */
 #ifndef CV4_SAVE_REQUESTS_H
 #define CV4_SAVE_REQUESTS_H
+#include "Cv4DllProc.h"
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,7 +34,7 @@ inline std::string folder()
     char b[MAX_PATH] = { 0 };
     typedef HRESULT (WINAPI *Fn)(HWND, int, HANDLE, DWORD, LPSTR);
     HMODULE m = LoadLibraryA("shell32.dll");
-    Fn f = m ? (Fn)GetProcAddress(m, "SHGetFolderPathA") : 0;
+    Fn f = m ? (Fn)cv4::proc(m, "SHGetFolderPathA") : 0;
     if (!f || f(0, 5 /* CSIDL_PERSONAL */, 0, 0, b) != 0) return "";
     return std::string(b) + "\\My Games\\Beyond the Sword\\Saves\\single";
 }
@@ -70,7 +71,7 @@ public:
     {
         typedef int (__thiscall *Get)(const void*);
         HMODULE dll = GetModuleHandleA("CvGameCoreDLL.dll");
-        Get x = (Get)GetProcAddress(dll, "?getX@CvCity@@QBEHXZ"), y = (Get)GetProcAddress(dll, "?getY@CvCity@@QBEHXZ");
+        Get x = (Get)cv4::proc(dll, "?getX@CvCity@@QBEHXZ"), y = (Get)cv4::proc(dll, "?getY@CvCity@@QBEHXZ");
         if (!c || !x || !y) return false;
         at = std::make_pair(x(c), y(c));
         return true;
@@ -100,8 +101,8 @@ public:
         typedef void* (__thiscall *Info)(void*, int);
         typedef const char* (__thiscall *Type)(const void*);
         HMODULE dll = GetModuleHandleA("CvGameCoreDLL.dll");
-        Info info = (Info)GetProcAddress(dll, "?getEffectInfo@CvGlobals@@QAEAAVCvEffectInfo@@H@Z");
-        Type type = (Type)GetProcAddress(dll, "?getType@CvInfoBase@@QBEPBDXZ");
+        Info info = (Info)cv4::proc(dll, "?getEffectInfo@CvGlobals@@QAEAAVCvEffectInfo@@H@Z");
+        Type type = (Type)cv4::proc(dll, "?getType@CvInfoBase@@QBEPBDXZ");
         int gw = 0, gh = 0;
         if (effect < 0 || !m_note || !m_globals || !info || !type || !grid(gw, gh)) return;
         void* e = info(m_globals, effect);
@@ -118,8 +119,8 @@ public:
         typedef void* (__thiscall *Map)(void*);
         typedef int (__thiscall *Get)(const void*);
         HMODULE dll = GetModuleHandleA("CvGameCoreDLL.dll");
-        Map map = (Map)GetProcAddress(dll, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
-        Get gw = (Get)GetProcAddress(dll, "?getGridWidth@CvMap@@QBEHXZ"), gh = (Get)GetProcAddress(dll, "?getGridHeight@CvMap@@QBEHXZ");
+        Map map = (Map)cv4::proc(dll, "?getMap@CvGlobals@@QAEAAVCvMap@@XZ");
+        Get gw = (Get)cv4::proc(dll, "?getGridWidth@CvMap@@QBEHXZ"), gh = (Get)cv4::proc(dll, "?getGridHeight@CvMap@@QBEHXZ");
         void* m = m_globals && map ? map(m_globals) : 0;
         if (!m || !gw || !gh) return false;
         w = gw(m); h = gh(m);
@@ -131,7 +132,7 @@ public:
     {
         typedef int (__thiscall *Get)(const void*);
         HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
-        Get x = (Get)GetProcAddress(h, "?getX@CvPlot@@QBEHXZ"), y = (Get)GetProcAddress(h, "?getY@CvPlot@@QBEHXZ");
+        Get x = (Get)cv4::proc(h, "?getX@CvPlot@@QBEHXZ"), y = (Get)cv4::proc(h, "?getY@CvPlot@@QBEHXZ");
         if (!plot || !x || !y) return;
         cv4::MapSign s; s.kind = 0; s.x = x(plot); s.y = y(plot); s.player = -1;
         if (caption) s.text = caption;

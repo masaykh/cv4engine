@@ -52,6 +52,7 @@
 #ifndef CV4_MODHOST_PYTHON_FACADE_H
 #define CV4_MODHOST_PYTHON_FACADE_H
 
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
@@ -72,7 +73,7 @@ public:
     Cv4PythonFacade(cv4_ipc_conn* conn)
         :
           m_dropped(0), m_lastUsedDefault(false), m_dispatchAll(false),
-          m_rules(false),
+          m_rules(false), m_always(false),
           m_mgrDict(0), m_calls(0), m_dispatched(0), m_pyResolved(false),
           m_pyStr(0), m_pyAsStr(0), m_pyDecRef(0), m_pyErrClear(0)
     {
@@ -118,7 +119,10 @@ public:
 
     /* The mod's scripts are imported: from now on they answer the rules in
      * isRule(). Before that ruleFallback() does. */
-    void enableRules(bool on = true) { m_rules = on; }
+    void enableRules(bool on = true) { m_rules = on || m_always; }
+    /* As in the original, from the menu on: Caveman2Cosmos sets up its interface
+     * scripts while the map is made. */
+    void alwaysRules() { m_always = m_rules = true; }
 
     /* AoE counts experience in hundredths. */
     static int& xpScale() { static int n = 100; return n; }
@@ -414,7 +418,7 @@ private:
     unsigned                                  m_dropped;
     bool                                      m_lastUsedDefault;
     bool                                      m_dispatchAll;
-    bool                                      m_rules;
+    bool                                      m_rules, m_always;
     PyObject*                                 m_mgrDict;   /* borrowed */
     unsigned                                  m_calls;
     unsigned                                  m_dispatched;
@@ -632,10 +636,10 @@ private:
         m_pyResolved = true;
         HMODULE h = GetModuleHandleA("python24.dll");
         if (!h) return;
-        m_pyStr      = (PyObjStrFn)GetProcAddress(h, "PyObject_Str");
-        m_pyAsStr    = (PyStrAsFn)GetProcAddress(h, "PyString_AsString");
-        m_pyDecRef   = (PyRefFn)GetProcAddress(h, "Py_DecRef");
-        m_pyErrClear = (PyVoidFn)GetProcAddress(h, "PyErr_Clear");
+        m_pyStr      = (PyObjStrFn)cv4::proc(h, "PyObject_Str");
+        m_pyAsStr    = (PyStrAsFn)cv4::proc(h, "PyString_AsString");
+        m_pyDecRef   = (PyRefFn)cv4::proc(h, "Py_DecRef");
+        m_pyErrClear = (PyVoidFn)cv4::proc(h, "PyErr_Clear");
     }
 
     /* str() every element of an args tuple, for the event log. */

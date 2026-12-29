@@ -93,6 +93,21 @@ void UnitActors::snapshot(std::vector<UnitState> units, const Hooks& h)
     for (auto it = mSeen.begin(); it != mSeen.end(); )
         if (!mUnits.count(it->first) && !mActors.count(it->first)) it = mSeen.erase(it); else ++it;
 
+    /* Of a stack that walks together, only one is seen: the one its new plot
+     * shows, or the selected one, or else the first. */
+    typedef std::pair<std::pair<int, std::pair<int, int>>, std::pair<int, int>> Walk;   /* owner, from, to */
+    auto walkOf = [&](const Event& e) {
+        auto from = was.find(e.a);
+        return Walk(std::make_pair(e.a.first, from != was.end() ? from->second : std::make_pair(-1, -1)), e.path.back());
+    };
+    auto leads = [&](const Key& k) {
+        auto it = mUnits.find(k);
+        return it == mUnits.end() || it->second.centre || h.selected(it->second);
+    };
+    std::map<Walk, Key> led;
+    for (const Event& e : mQueue)
+        if (e.fresh && e.kind == 'M' && leads(e.a)) led.emplace(walkOf(e), e.a);
+
     for (Event& e : mQueue) {
         if (!e.fresh) continue;
         e.fresh = false;
@@ -105,9 +120,9 @@ void UnitActors::snapshot(std::vector<UnitState> units, const Hooks& h)
                 a->x = from->second.first; a->y = from->second.second;
                 park(*a, h);
             }
-            /* Of a stack that walks together, only one is seen. */
-            auto it = mUnits.find(e.a);
-            const bool hidden = it != mUnits.end() && !it->second.centre && !h.selected(it->second);
+            /* Units without figures here are others' that are not to be seen. */
+            const bool hidden = !leads(e.a)
+                && (mUnits[e.a].figures.empty() || led.emplace(walkOf(e), e.a).first->second != e.a);
             if (hidden || (!known && from == was.end())) { e.kind = 0; mActors.erase(e.a); }
         }
         if (e.kind == 'B') actorFor(e.b, h);

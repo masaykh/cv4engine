@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <unordered_map>
 
@@ -304,7 +305,16 @@ ThemeSkin build(const std::string& style, const Value* v)
                 : flag("SIDES_TILE") ? ThemeLayer::Tile
                 /* Sides nobody mentions follow the middle. */
                 : flag("SIDES_EMPTY") || o.center == ThemeLayer::Color || o.center == ThemeLayer::Fixed ? ThemeLayer::Empty : o.center;
-        if (center) { o.center = ThemeLayer::Scale; o.vtile = has(center, "GFC_BITMAPSKIN_SECTION_VTILE"); }
+        if (center) {
+            auto way = [&](char d, const char* end) {
+                const std::string s = std::string("GFC_BITMAPSKIN_SECTION_") + d;
+                return has(center, (s + "TILE").c_str()) ? ThemeLayer::Repeat
+                     : has(center, (s + "FIXED_CENTER").c_str()) ? ThemeLayer::Middle
+                     : has(center, (s + "FIXED_" + end).c_str()) ? ThemeLayer::End
+                     : has(center, (s + "FIXED").c_str()) ? ThemeLayer::Start : ThemeLayer::Stretch;
+            };
+            o.center = ThemeLayer::Scale; o.across = way('H', "RIGHT"); o.down = way('V', "BOTTOM");
+        }
 
         const char* const sides[4] = {"LeftFlags", "TopFlags", "RightFlags", "BottomFlags"};
         for (int s = 0; s < 4; ++s) { Value h; if (has(fieldOf(style, l, sides[s], h), "GFC_BITMAPSKIN_SECTION_EMPTY")) o.off |= 1 << s; }
@@ -372,7 +382,15 @@ bool Theme::load()
     mLoaded = false;
     for (const std::string& root : defaultAssetRoots()) {
         g_root = root;
-        if (parseFile(root + "/Resource/Civ4.thm") && g_styles.size() > 20) { mLoaded = true; break; }
+        std::string file = root + "/Resource/Civ4.thm";
+        std::error_code e;
+        if (!std::filesystem::exists(file, e)) {         /* Caveman2Cosmos: C2C.thm */
+            std::vector<std::string> own;
+            for (const auto& f : std::filesystem::directory_iterator(root + "/Resource", e))
+                if (f.path().extension() == ".thm") own.push_back(f.path().filename().string());
+            if (own.size() == 1) file = root + "/Resource/" + own[0];
+        }
+        if (parseFile(file) && g_styles.size() > 20) { mLoaded = true; break; }
     }
     fprintf(stderr, "[theme] %s: %d files, %zu styles\n", mLoaded ? g_root.c_str() : "none", g_files, g_styles.size());
     return mLoaded;
@@ -456,7 +474,30 @@ void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, 
                 quad(qx, qy, qx + pw, qy + ph, U[c], V[r], U[c + 1], V[r + 1]);
                 continue;
             }
-            const bool tx1 = f == ThemeLayer::Tile && !corner && c == 1, ty1 = (f == ThemeLayer::Tile && !corner && r == 1) || (mid && l.vtile);
+            if (mid && (l.across > ThemeLayer::Repeat || l.down > ThemeLayer::Repeat)) {
+                /* In its own size at least one way; what sticks out is cut off. */
+                auto line = [](ThemeLayer::Way way, float from, float to, float size, float& at, float& step) {
+                    at = from; step = size;
+                    if (way == ThemeLayer::Stretch) step = to - from;
+                    else if (way == ThemeLayer::Middle) at = floorf((from + to - size) / 2);
+                    else if (way == ThemeLayer::End) at = to - size;
+                };
+                float x1, y1, sx1, sy1;
+                line(l.across, X[1], X[2], pw, x1, sx1); line(l.down, Y[1], Y[2], ph, y1, sy1);
+                if (sx1 < 0.5f || sy1 < 0.5f) continue;
+                dl->PushClipRect(ImVec2(x0 * k, y0 * k), ImVec2(x3 * k, y3 * k), true);
+                for (float ay = y1; ay < Y[2] - 0.01f; ay += sy1) {
+                    for (float ax = x1; ax < X[2] - 0.01f; ax += sx1) {
+                        quad(ax, ay, ax + sx1, ay + sy1, U[1], V[1], U[2], V[2]);
+                        if (l.across != ThemeLayer::Repeat) break;
+                    }
+                    if (l.down != ThemeLayer::Repeat) break;
+                }
+                dl->PopClipRect();
+                continue;
+            }
+            const bool tx1 = (f == ThemeLayer::Tile && !corner && c == 1) || (mid && l.across == ThemeLayer::Repeat);
+            const bool ty1 = (f == ThemeLayer::Tile && !corner && r == 1) || (mid && l.down == ThemeLayer::Repeat);
             const float stepX = tx1 ? pw : X[c + 1] - X[c], stepY = ty1 ? ph : Y[r + 1] - Y[r];
             if (stepX < 0.5f || stepY < 0.5f) continue;
             for (float ay = Y[r]; ay < Y[r + 1] - 0.01f; ay += stepY)

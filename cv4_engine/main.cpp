@@ -81,6 +81,8 @@ static bgfx::TextureHandle load_dds_file(const std::string& path)
  * skinned with the same rocky-with-snow-top texture the terrain shader
  * samples for surrounding plots — that way the model reads as a bump in
  * the same surface, not a separate object on top. */
+bimg::ImageContainer* picture_rgba8(bx::AllocatorI* alloc, const bimg::ImageContainer& from);      /* texture_loader.cpp */
+
 static bgfx::TextureHandle extract_atlas_piece(const std::string& path,
                                                int rows, int pieceIdx)
 {
@@ -94,7 +96,7 @@ static bgfx::TextureHandle extract_atlas_piece(const std::string& path,
     static bx::DefaultAllocator alloc;
     bimg::ImageContainer* parsed = bimg::imageParse(&alloc, buf.data(), (uint32_t)sz);
     if (!parsed) return BGFX_INVALID_HANDLE;
-    bimg::ImageContainer* rgba = bimg::imageConvert(&alloc, bimg::TextureFormat::RGBA8, *parsed);
+    bimg::ImageContainer* rgba = picture_rgba8(&alloc, *parsed);
     bimg::imageFree(parsed);
     if (!rgba) return BGFX_INVALID_HANDLE;
     const int cols   = 4;
@@ -217,7 +219,7 @@ static bgfx::TextureHandle build_terrain_texture_array(const std::vector<std::st
                     tag, i, paths[i].c_str());
             fillMagenta(i); continue;
         }
-        bimg::ImageContainer* rgba = bimg::imageConvert(&alloc, bimg::TextureFormat::RGBA8, *parsed);
+        bimg::ImageContainer* rgba = picture_rgba8(&alloc, *parsed);
         bimg::imageFree(parsed);
         if (!rgba) {
             fprintf(stderr, "[engine] terrain[%s] layer %zu: convert failed (%s)\n",
@@ -437,6 +439,28 @@ static void engine_post_action(const char* action)
     const int held = (m & SDL_KMOD_SHIFT ? 1 : 0) | (m & SDL_KMOD_CTRL ? 2 : 0) | (m & SDL_KMOD_ALT ? 4 : 0);
     if (held != sent) { sent = held; g_actions.push_back("ui\tkeys\t" + std::to_string(held)); }
     g_actions.push_back(action);
+}
+
+/* The game's number for a key (FInputDevice.h of the SDK), 0 for keys it has none for. */
+static int gameKey(SDL_Keycode k)
+{
+    if (k >= SDLK_0 && k <= SDLK_9)   return 2 + (int)(k - SDLK_0);
+    if (k >= SDLK_A && k <= SDLK_Z)   return 13 + (int)(k - SDLK_A);
+    if (k >= SDLK_F1 && k <= SDLK_F12) return 59 + (int)(k - SDLK_F1);
+    if (k >= SDLK_KP_1 && k <= SDLK_KP_9) return 74 + (int)(k - SDLK_KP_1);
+    switch (k) {
+        case SDLK_MINUS: return 12;        case SDLK_EQUALS: return 39;       case SDLK_BACKSPACE: return 40;
+        case SDLK_TAB: return 41;          case SDLK_LEFTBRACKET: return 42;  case SDLK_RIGHTBRACKET: return 43;
+        case SDLK_RETURN: return 44;       case SDLK_SEMICOLON: return 46;    case SDLK_APOSTROPHE: return 47;
+        case SDLK_GRAVE: return 48;        case SDLK_BACKSLASH: return 50;    case SDLK_COMMA: return 51;
+        case SDLK_PERIOD: return 52;       case SDLK_SLASH: return 53;        case SDLK_KP_MULTIPLY: return 55;
+        case SDLK_SPACE: return 57;    case SDLK_KP_0: return 73;         case SDLK_KP_MINUS: return 83;
+        case SDLK_KP_PLUS: return 84;      case SDLK_KP_PERIOD: return 85;    case SDLK_KP_ENTER: return 90;
+        case SDLK_KP_DIVIDE: return 95;    case SDLK_PAUSE: return 98;        case SDLK_HOME: return 99;
+        case SDLK_PAGEUP: return 101;      case SDLK_END: return 104;         case SDLK_PAGEDOWN: return 106;
+        case SDLK_INSERT: return 107;      case SDLK_DELETE: return 108;
+        default: return 0;
+    }
 }
 
 /* Enter or Esc while a pop-up window is open. False if there is none. */
@@ -1120,6 +1144,7 @@ int main(int argc, char** argv)
     /* World renderer for IN_GAME state. Init returns false if shaders fail —
      * we still render the menu so the user can exit. */
     cv4engine::WorldRenderer worldRenderer;
+    cv4engine::ArtDb artDb;
     bool worldReady = worldRenderer.init();
     std::unique_ptr<cv4engine::ReligionScene> menuScene;      /* what the mod shows behind its menu */
     std::string menuSceneOf; float menuSceneTime = 0;
@@ -1141,6 +1166,130 @@ int main(int argc, char** argv)
                                           (float)h.sub(), h.nodesX(), h.nodesZ());
     };
     /* Terrain, heights and fog from the current plot snapshot. */
+    /* Which kind of ground each layer of the texture arrays shows. Every kind has one
+     * where they fit; of more (Caveman2Cosmos has 102), those on the map have. */
+    std::vector<int> groundLayers;
+    auto terrainLayers = [&]() {
+        std::vector<int> out;
+        const int n = (int)artDb.terrainCount();
+        if (n <= cv4engine::kMaxTerrains) { for (int i = 0; i < n; ++i) out.push_back(i); }
+        else {
+            std::vector<bool> used((size_t)n);
+            for (int i = 0; i < n; ++i) {
+                const std::string& t = artDb.terrain(i)->typeName;
+                used[i] = t == "ART_DEF_TERRAIN_PEAK" || t == "ART_DEF_TERRAIN_HILL";
+            }
+            { std::lock_guard<std::mutex> lk(g_state_mu); for (const cv4_plot_snap& p : g_plots) if (p.terrain < n) used[p.terrain] = true; }
+            for (int i = 0; i < n && (int)out.size() < cv4engine::kMaxTerrains; ++i) if (used[i]) out.push_back(i);
+        }
+        std::vector<uint8_t> of(256, 0);
+        for (size_t l = 0; l < out.size(); ++l) if (out[l] < 256) of[(size_t)out[l]] = (uint8_t)l;
+        worldRenderer.setTerrainLayers(of);
+        return groundLayers = out;
+    };
+    auto buildTerrain = [&]() {
+        /* Build two terrain texture arrays — the mask atlas (4 cols
+         * × 8 rows × 128px corner-mask pieces, 512×1024) and the
+         * tiled detail (512×512). Cap terrain count to the shader's
+         * MAX_TERRAINS so out-of-range indices fold safely. */
+        const std::vector<int> layers = terrainLayers();
+        const size_t nT = layers.size();
+        fprintf(stderr, "[engine] terrain: artDb.terrainCount=%zu, using %zu (kMaxTerrains=%d)\n",
+                artDb.terrainCount(), nT, (int)cv4engine::kMaxTerrains);
+        std::vector<std::string> maskPaths(nT), detailPaths(nT);
+        std::vector<cv4engine::TerrainMeta> metas(nT);
+        for (size_t i = 0; i < nT; ++i) {
+            const cv4engine::ArtInfo* a = artDb.terrain(layers[i]);
+            if (!a) continue;
+            maskPaths[i]   = a->nif;
+            detailPaths[i] = a->detail;
+            metas[i].layerOrder = a->layerOrder;
+            memcpy(metas[i].blend, a->blend, sizeof metas[i].blend);
+            for (int k = 0; k < 16; ++k) metas[i].variants[k] = a->variants[k];
+            /* Detect atlas grid from source DDS dimensions.
+             * 512×1024 → 4×8 of 128×128, 1024×1024 → 4×4 of 256×256. */
+            uint32_t ddsW = 0, ddsH = 0;
+            int rows = 8;
+            if (peek_dds_dimensions(a->nif, ddsW, ddsH) && ddsW > 0) {
+                rows = (int)((ddsH * 4 + ddsW / 2) / ddsW);
+                if (rows != 4 && rows != 8) rows = 8;
+            }
+            metas[i].atlasRows = rows;
+            fprintf(stderr, "[engine] terrain[%zu] %s lo=%d atlas=%ux%u rows=%d mask='%s'\n",
+                    i, a->typeName.c_str(), a->layerOrder,
+                    ddsW, ddsH, rows, a->nif.c_str());
+        }
+        /* Graceful fallback for terrains whose blend texture is absent
+         * from the install. AoE's "hell"/blighted terrains (Broken
+         * Lands, Fields of Perdition, Burning Sands, Marsh, blighted
+         * water...) reference blend DDS that ship in NO FPK and NO loose
+         * dir, so art_db.resolve() returns empty and they'd render as
+         * the magenta missing-texture placeholder — and the Armageddon
+         * mechanic converts terrain to them over time, so they spread
+         * as the game advances. Substitute a visually similar EXISTING
+         * terrain's blend so blighted land reads as plausible terrain
+         * (dry hell → Desert, Marsh → Grass, blighted water → Coast/
+         * Ocean) instead of magenta. */
+        {
+            std::map<std::string, size_t> byType;
+            for (size_t i = 0; i < nT; ++i) {
+                const cv4engine::ArtInfo* a = artDb.terrain(layers[i]);
+                if (a) byType[a->typeName] = i;
+            }
+            struct { const char* missing; const char* fallback; } fb[] = {
+                { "ART_DEF_TERRAIN_BROKEN_LANDS",        "ART_DEF_TERRAIN_DESERT" },
+                { "ART_DEF_TERRAIN_FIELDS_OF_PERDITION", "ART_DEF_TERRAIN_DESERT" },
+                { "ART_DEF_TERRAIN_BURNING_SANDS",       "ART_DEF_TERRAIN_DESERT" },
+                { "ART_DEF_TERRAIN_MARSH",               "ART_DEF_TERRAIN_GRASS"  },
+                { "ART_DEF_TERRAIN_SHALLOWS",            "ART_DEF_TERRAIN_COAST"  },
+                { "ART_DEF_TERRAIN_BLIGHTED_COAST",      "ART_DEF_TERRAIN_COAST"  },
+                { "ART_DEF_TERRAIN_BLACKWATER",          "ART_DEF_TERRAIN_OCEAN"  },
+                { "ART_DEF_TERRAIN_OCEAN_DEEP",          "ART_DEF_TERRAIN_OCEAN"  },
+            };
+            for (size_t i = 0; i < nT; ++i) {
+                if (!maskPaths[i].empty()) continue;   /* has a real blend */
+                const cv4engine::ArtInfo* a = artDb.terrain(layers[i]);
+                const char* fbType = "ART_DEF_TERRAIN_GRASS"; /* generic land default */
+                if (a) for (auto& m : fb) if (a->typeName == m.missing) { fbType = m.fallback; break; }
+                auto it = byType.find(fbType);
+                bool ok = false;
+                if (it != byType.end() && !maskPaths[it->second].empty()) {
+                    size_t j = it->second;
+                    maskPaths[i]       = maskPaths[j];
+                    detailPaths[i]     = detailPaths[j];
+                    metas[i].atlasRows = metas[j].atlasRows;
+                    ok = true;
+                }
+                fprintf(stderr, "[engine] terrain[%zu] %s: blend MISSING -> fallback %s (%s)\n",
+                        i, a ? a->typeName.c_str() : "?", fbType, ok ? "applied" : "unavailable");
+            }
+        }
+        std::vector<float> terrainTints;
+        std::vector<uint8_t> maskPixels;
+        bgfx::TextureHandle maskArr   = build_terrain_texture_array(maskPaths,   1024, 1024, "mask",
+                                                                    &terrainTints, &maskPixels);
+        bgfx::TextureHandle detailArr = build_terrain_texture_array(detailPaths, 512, 512,  "detail");
+        if (bgfx::isValid(maskArr))   worldRenderer.setTerrainMaskArray(maskArr);
+        if (bgfx::isValid(detailArr)) worldRenderer.setTerrainDetailArray(detailArr);
+        worldRenderer.setTerrainMetadata(metas);
+        worldRenderer.setTerrainMaskPixels(maskPixels, 1024, 1024);
+        worldRenderer.setTerrainTints(terrainTints);
+        /* Resolve peak/hill indices in the terrain layer array so the
+         * world mesh can override per-corner terrain index for plots
+         * with plotType=peak/hill. */
+        {
+            int peakIdx = -1, hillIdx = -1;
+            for (size_t i = 0; i < nT; ++i) {
+                const cv4engine::ArtInfo* a = artDb.terrain(layers[i]);
+                if (!a) continue;
+                if (a->typeName == "ART_DEF_TERRAIN_PEAK") peakIdx = (int)i;
+                if (a->typeName == "ART_DEF_TERRAIN_HILL") hillIdx = (int)i;
+            }
+            fprintf(stderr, "[engine] raised-terrain indices: peak=%d hill=%d\n",
+                    peakIdx, hillIdx);
+            worldRenderer.setRaisedTerrainIndices(peakIdx, hillIdx);
+        }
+    };
     auto rebuildWorld = [&]() {
         std::lock_guard<std::mutex> lk(g_state_mu);
         const int w = g_map_width, h = g_map_height;
@@ -1179,13 +1328,14 @@ int main(int argc, char** argv)
     /* Art-define database (XML driver): loaded once on first IN_GAME entry.
      * Uses the same search-root chain as modhost. Hardcoded paths until
      * we wire --mod-root through cv4_modhost spawn args. */
-    cv4engine::ArtDb artDb;
     for (const std::string& r : cv4engine::defaultAssetRoots()) artDb.addSearchRoot(r);
     auto fxTexture = [&artDb](const std::string& file, const std::string& nif) -> bgfx::TextureHandle {
         static std::map<std::string, bgfx::TextureHandle> had;
-        /* Beside the model first: the menu needs no index of all pictures. */
+        /* Beside the model first, unpacked or in an archive: the menu has no index of all pictures yet. */
         std::string path = nif.substr(0, nif.find_last_of("/\\") + 1) + file.substr(file.find_last_of("/\\") + 1);
+        const size_t art = path.rfind("/Art/");
         if (FILE* f = fopen(path.c_str(), "rb")) fclose(f);
+        else if (art != std::string::npos && !(path = artDb.resolve(path.substr(art + 1))).empty()) {}
         else if ((path = artDb.findTexture(file, nif)).empty()) path = artDb.resolve("Art/Shared/" + file.substr(file.find_last_of("/\\") + 1));
         if (path.empty()) { fprintf(stderr, "[fx] no texture %s for %s\n", file.c_str(), nif.c_str()); return BGFX_INVALID_HANDLE; }
         auto it = had.find(path);
@@ -1319,6 +1469,7 @@ int main(int argc, char** argv)
 
     int  mouse_x = 0, mouse_y = 0;
     uint8_t mouse_buttons = 0;
+    float wheelTold = 0;                        /* turned, not yet passed on to a script */
     int  scroll = 0;
     int  wheel_delta = 0;          /* per-frame wheel delta, consumed by camera */
     int  input_char = -1;
@@ -1494,17 +1645,17 @@ int main(int argc, char** argv)
                                 scene_save(sp.c_str(), c) ? "saved" : "FAILED", sp.c_str());
                     }
                 }
-                /* F7: show the whole map, or only what the player knows. */
-                else if (e.key.key == SDLK_F7) {
+                /* For testing. Ctrl+Shift+F7: show the whole map, or only what the player knows. */
+                else if (e.key.key == SDLK_F7 && (e.key.mod & SDL_KMOD_CTRL) && (e.key.mod & SDL_KMOD_SHIFT)) {
                     g_fog.enabled = !g_fog.enabled;
                     lastSnapshotSeq = 0;
                     fprintf(stderr, "[fog] %s\n", g_fog.enabled ? "on" : "off");
                 }
-                /* F6: flip TeamColor.bmp geometry between "paint it in the
+                /* Ctrl+Shift+F6: flip TeamColor.bmp geometry between "paint it in the
                  * owner's colour" and "don't draw it", on the live scene.
                  * The apitrace evidence points at Skip, but only the screen
                  * can say whether units then lose parts they need. */
-                else if (e.key.key == SDLK_F6) {
+                else if (e.key.key == SDLK_F6 && (e.key.mod & SDL_KMOD_CTRL) && (e.key.mod & SDL_KMOD_SHIFT)) {
                     bool skip = cv4engine::NifModel::teamColorMode()
                                 == cv4engine::NifModel::TeamColorMode::Skip;
                     cv4engine::NifModel::setTeamColorMode(
@@ -1512,6 +1663,15 @@ int main(int argc, char** argv)
                              : cv4engine::NifModel::TeamColorMode::Skip);
                     fprintf(stderr, "[nif] TeamColor geometry: %s\n",
                             skip ? "PAINTED in player colour" : "SKIPPED (not drawn)");
+                }
+                /* Every other key is the game's: orders, controls, the mod's own. */
+                else if (!cv4engine::liveHudScreen() && !cv4engine::liveHudPopup() && !cv4engine::liveHudTyping()) {
+                    const int key = gameKey(e.key.key);
+                    bool inGame;
+                    { std::lock_guard<std::mutex> lk(g_state_mu); inGame = g_engine_state == ENGINE_STATE_IN_GAME; }
+                    if (key && inGame && !e.key.repeat)
+                        engine_post_action(("ui\tkey\t" + std::to_string(key) + "\t" + std::to_string(mouse_x) + "\t"
+                                            + std::to_string(mouse_y)).c_str());
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
@@ -1545,7 +1705,11 @@ int main(int argc, char** argv)
                 }
                 if (cv4engine::liveHudClick(e.button.x, e.button.y, act)) {
                     float u = 0, v = 0;
-                    if (!left) break;
+                    if (!left) {
+                        if (cv4engine::liveHudScripted() && act.compare(0, 4, "hud\t") == 0)
+                            engine_post_action(("screen\trclick" + act.substr(3)).c_str());
+                        break;
+                    }
                     if (sscanf(act.c_str(), "minimap\t%f\t%f", &u, &v) == 2) {
                         int mw, mh;
                         { std::lock_guard<std::mutex> lk(g_state_mu); mw = g_map_width; mh = g_map_height; }
@@ -1584,6 +1748,7 @@ int main(int argc, char** argv)
                 cv4engine::liveHudType(e.text.text);
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
+                wheelTold += e.wheel.y;
                 if (std::string act; cv4engine::liveHudWheel(e.wheel.y, (float)mouse_x, (float)mouse_y, act)) {
                     if (!act.empty()) engine_post_action(act.c_str());
                     break;
@@ -1611,6 +1776,10 @@ int main(int argc, char** argv)
          * mesh. Keyed off g_map_seq (not g_snapshot_seq): unit snapshots don't
          * change plot data and shouldn't trigger a rebuild. */
         if (worldReady && state == ENGINE_STATE_IN_GAME && mapSeq != lastSnapshotSeq) {
+            if (artDbLoaded && (int)artDb.terrainCount() > cv4engine::kMaxTerrains) {
+                const std::vector<int> had = groundLayers;      /* another map, or ground of a new kind */
+                if (terrainLayers() != had) buildTerrain();
+            }
             rebuildWorld();
             lastSnapshotSeq = mapSeq;
         }
@@ -1725,10 +1894,10 @@ int main(int argc, char** argv)
             }
             const Camera camUntouched = cam;
             float panSpeed = typing || screenOpen || (SDL_GetModState() & SDL_KMOD_CTRL) ? 0.0f : cam.zoom * 0.6f * frameDt;
-            if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP])    cam.targetZ += panSpeed;
-            if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  cam.targetZ -= panSpeed;
-            if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  cam.targetX -= panSpeed;
-            if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) cam.targetX += panSpeed;
+            if (keys[SDL_SCANCODE_UP])    cam.targetZ += panSpeed;
+            if (keys[SDL_SCANCODE_DOWN])  cam.targetZ -= panSpeed;
+            if (keys[SDL_SCANCODE_LEFT])  cam.targetX -= panSpeed;
+            if (keys[SDL_SCANCODE_RIGHT]) cam.targetX += panSpeed;
             if (wheel_delta != 0) {
                 cam.zoom *= powf(0.85f, (float)wheel_delta);   /* wheel up → zoom in */
                 wheel_delta = 0;
@@ -1873,108 +2042,9 @@ int main(int argc, char** argv)
             /* Lazy-load art-defs on first IN_GAME frame. Roots come from
              * the shared `asset_roots.h` config. */
             if (!artDbLoaded) {
+                artDb.order = cv4engine::setupTypes;
                 artDb.load();
-                /* Build two terrain texture arrays — the mask atlas (4 cols
-                 * × 8 rows × 128px corner-mask pieces, 512×1024) and the
-                 * tiled detail (512×512). Cap terrain count to the shader's
-                 * MAX_TERRAINS so out-of-range indices fold safely. */
-                size_t nT = std::min<size_t>(artDb.terrainCount(),
-                                             cv4engine::kMaxTerrains);
-                fprintf(stderr, "[engine] terrain: artDb.terrainCount=%zu, using %zu (kMaxTerrains=%d)\n",
-                        artDb.terrainCount(), nT, (int)cv4engine::kMaxTerrains);
-                std::vector<std::string> maskPaths(nT), detailPaths(nT);
-                std::vector<cv4engine::TerrainMeta> metas(nT);
-                for (size_t i = 0; i < nT; ++i) {
-                    const cv4engine::ArtInfo* a = artDb.terrain((int)i);
-                    if (!a) continue;
-                    maskPaths[i]   = a->nif;
-                    detailPaths[i] = a->detail;
-                    metas[i].layerOrder = a->layerOrder;
-                    memcpy(metas[i].blend, a->blend, sizeof metas[i].blend);
-                    for (int k = 0; k < 16; ++k) metas[i].variants[k] = a->variants[k];
-                    /* Detect atlas grid from source DDS dimensions.
-                     * 512×1024 → 4×8 of 128×128, 1024×1024 → 4×4 of 256×256. */
-                    uint32_t ddsW = 0, ddsH = 0;
-                    int rows = 8;
-                    if (peek_dds_dimensions(a->nif, ddsW, ddsH) && ddsW > 0) {
-                        rows = (int)((ddsH * 4 + ddsW / 2) / ddsW);
-                        if (rows != 4 && rows != 8) rows = 8;
-                    }
-                    metas[i].atlasRows = rows;
-                    fprintf(stderr, "[engine] terrain[%zu] %s lo=%d atlas=%ux%u rows=%d mask='%s'\n",
-                            i, a->typeName.c_str(), a->layerOrder,
-                            ddsW, ddsH, rows, a->nif.c_str());
-                }
-                /* Graceful fallback for terrains whose blend texture is absent
-                 * from the install. AoE's "hell"/blighted terrains (Broken
-                 * Lands, Fields of Perdition, Burning Sands, Marsh, blighted
-                 * water...) reference blend DDS that ship in NO FPK and NO loose
-                 * dir, so art_db.resolve() returns empty and they'd render as
-                 * the magenta missing-texture placeholder — and the Armageddon
-                 * mechanic converts terrain to them over time, so they spread
-                 * as the game advances. Substitute a visually similar EXISTING
-                 * terrain's blend so blighted land reads as plausible terrain
-                 * (dry hell → Desert, Marsh → Grass, blighted water → Coast/
-                 * Ocean) instead of magenta. */
-                {
-                    std::map<std::string, size_t> byType;
-                    for (size_t i = 0; i < nT; ++i) {
-                        const cv4engine::ArtInfo* a = artDb.terrain((int)i);
-                        if (a) byType[a->typeName] = i;
-                    }
-                    struct { const char* missing; const char* fallback; } fb[] = {
-                        { "ART_DEF_TERRAIN_BROKEN_LANDS",        "ART_DEF_TERRAIN_DESERT" },
-                        { "ART_DEF_TERRAIN_FIELDS_OF_PERDITION", "ART_DEF_TERRAIN_DESERT" },
-                        { "ART_DEF_TERRAIN_BURNING_SANDS",       "ART_DEF_TERRAIN_DESERT" },
-                        { "ART_DEF_TERRAIN_MARSH",               "ART_DEF_TERRAIN_GRASS"  },
-                        { "ART_DEF_TERRAIN_SHALLOWS",            "ART_DEF_TERRAIN_COAST"  },
-                        { "ART_DEF_TERRAIN_BLIGHTED_COAST",      "ART_DEF_TERRAIN_COAST"  },
-                        { "ART_DEF_TERRAIN_BLACKWATER",          "ART_DEF_TERRAIN_OCEAN"  },
-                        { "ART_DEF_TERRAIN_OCEAN_DEEP",          "ART_DEF_TERRAIN_OCEAN"  },
-                    };
-                    for (size_t i = 0; i < nT; ++i) {
-                        if (!maskPaths[i].empty()) continue;   /* has a real blend */
-                        const cv4engine::ArtInfo* a = artDb.terrain((int)i);
-                        const char* fbType = "ART_DEF_TERRAIN_GRASS"; /* generic land default */
-                        if (a) for (auto& m : fb) if (a->typeName == m.missing) { fbType = m.fallback; break; }
-                        auto it = byType.find(fbType);
-                        bool ok = false;
-                        if (it != byType.end() && !maskPaths[it->second].empty()) {
-                            size_t j = it->second;
-                            maskPaths[i]       = maskPaths[j];
-                            detailPaths[i]     = detailPaths[j];
-                            metas[i].atlasRows = metas[j].atlasRows;
-                            ok = true;
-                        }
-                        fprintf(stderr, "[engine] terrain[%zu] %s: blend MISSING -> fallback %s (%s)\n",
-                                i, a ? a->typeName.c_str() : "?", fbType, ok ? "applied" : "unavailable");
-                    }
-                }
-                std::vector<float> terrainTints;
-                std::vector<uint8_t> maskPixels;
-                bgfx::TextureHandle maskArr   = build_terrain_texture_array(maskPaths,   1024, 1024, "mask",
-                                                                            &terrainTints, &maskPixels);
-                bgfx::TextureHandle detailArr = build_terrain_texture_array(detailPaths, 512, 512,  "detail");
-                if (bgfx::isValid(maskArr))   worldRenderer.setTerrainMaskArray(maskArr);
-                if (bgfx::isValid(detailArr)) worldRenderer.setTerrainDetailArray(detailArr);
-                worldRenderer.setTerrainMetadata(metas);
-                worldRenderer.setTerrainMaskPixels(maskPixels, 1024, 1024);
-                worldRenderer.setTerrainTints(terrainTints);
-                /* Resolve peak/hill indices in the terrain layer array so the
-                 * world mesh can override per-corner terrain index for plots
-                 * with plotType=peak/hill. */
-                {
-                    int peakIdx = -1, hillIdx = -1;
-                    for (size_t i = 0; i < nT; ++i) {
-                        const cv4engine::ArtInfo* a = artDb.terrain((int)i);
-                        if (!a) continue;
-                        if (a->typeName == "ART_DEF_TERRAIN_PEAK") peakIdx = (int)i;
-                        if (a->typeName == "ART_DEF_TERRAIN_HILL") hillIdx = (int)i;
-                    }
-                    fprintf(stderr, "[engine] raised-terrain indices: peak=%d hill=%d\n",
-                            peakIdx, hillIdx);
-                    worldRenderer.setRaisedTerrainIndices(peakIdx, hillIdx);
-                }
+                buildTerrain();
                 /* Force mesh rebuild so per-terrain submeshes get UVs +
                  * white color where textures are now available. */
                 rebuildWorld();
@@ -2295,16 +2365,7 @@ int main(int argc, char** argv)
                  * extracted to _fpk_cache, so the idle KF must be pulled from
                  * the archive (on-disk checks next to the KFM would miss). FPK
                  * keys are matched case-insensitively, so lowercasing is safe. */
-                auto toRel = [](std::string a) -> std::string {
-                    for (char& c : a) if (c == '\\') c = '/';
-                    size_t fp = a.find("_fpk_cache/");
-                    if (fp != std::string::npos) return a.substr(fp + 11);
-                    std::string low = a;
-                    for (char& c : low) if (c >= 'A' && c <= 'Z') c += 32;
-                    size_t as = low.find("/assets/");
-                    if (as != std::string::npos) return a.substr(as + 8);
-                    return std::string();
-                };
+                auto toRel = [](const std::string& a) { return cv4engine::assetRelative(a); };
                 /* Collect (dir, stem) pairs in asset-relative form. */
                 std::vector<std::pair<std::string, std::string>> ds;
                 const std::string srcs[2] = { kfmPath, nifPath };
@@ -2617,6 +2678,8 @@ int main(int argc, char** argv)
                 }
                 if (cv4engine::liveHudHelp(key, now, act)) engine_post_action(act.c_str());
                 if (cv4engine::liveHudBoxTold(act)) engine_post_action(act.c_str());
+                if (cv4engine::liveHudMouse((float)mouse_x, (float)mouse_y, (mouse_buttons & 1) | (mouse_buttons & 2) | (mouse_buttons & 4), wheelTold, (float)W, (float)H, now, act)) engine_post_action(act.c_str());
+                wheelTold = 0;
             }
 
             if (pendingPickX >= 0 && !plots.empty() && gridW > 0) {

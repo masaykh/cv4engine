@@ -5,8 +5,9 @@ place of the game's own program: it loads the unmodified rules (`CvGameCoreDLL.d
 Python scripts, XML and art of the game you own, or of a mod, and does the rest
 itself - window, 3D map, interface, sound, films, saving.
 
-It plays *Beyond the Sword* and large mods such as *Ashes of Erebus* and *Rhye's and
-Fall of Civilization*. This is a hobby project in an early state; expect rough edges.
+It plays *Beyond the Sword* and large mods such as *Ashes of Erebus*, *Rhye's and
+Fall of Civilization* and *Caveman2Cosmos*. What changed between versions is in
+[CHANGELOG.md](CHANGELOG.md). This is a hobby project in an early state; expect rough edges.
 
 > **You need your own installed copy of the game.** Nothing of it is included here or
 > in the releases: no art, sound, text, scripts or program files.

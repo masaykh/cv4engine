@@ -21,13 +21,17 @@ struct ThemeLayer {
     Fill center = Empty, sides = Empty;
     uint32_t tint = 0xffffffffu, color = 0;      /* IM_COL32 */
     int off = 0;                                 /* sides left out: 1 left 2 top 4 right 8 bottom */
-    bool vtile = false;                          /* centre: stretched across, repeated down */
+    /* The middle, across and down: stretched, repeated, or in its own size at
+     * one place. */
+    enum Way { Stretch, Repeat, Start, Middle, End };
+    Way across = Stretch, down = Stretch;
 };
 typedef std::vector<ThemeLayer> ThemeSkin;
 
 class Theme {
 public:
-    /* The first asset root with a Resource/Civ4.thm: the mod's, else the game's. */
+    /* The first asset root with a Resource/Civ4.thm, or one .thm file of another
+     * name there: the mod's, else the game's. */
     bool load();
     bool loaded() const { return mLoaded; }
 

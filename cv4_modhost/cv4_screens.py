@@ -9,7 +9,7 @@
 #
 # py2.4 ONLY: no ternaries / with / except-as / set-dict comprehensions.
 
-import struct, re, time
+import struct, re, sys, time
 import cv4_hud_live as L
 import _cv4ui as U
 num = L.num; flt = L.flt; Widget = L.Widget
@@ -75,6 +75,7 @@ def _flashes(m):
 
 def playing():
     """A replay is running: time goes on for its script, and nothing else changes."""
+    if OPEN and _lively(OPEN[-1]): return _frame(OPEN[-1])
     if not OPEN or OPEN[-1].enum != REPLAY: return 0
     m = OPEN[-1]; now = time.time(); dt = now - m.clock; m.clock = now
     h = _handler(m.enum); run = getattr(h, 'bPlaying', False)
@@ -83,6 +84,25 @@ def playing():
         try: h.update(min(dt, 1.0))
         except: L.oops('replay')
     U.dirty()
+    return 1
+
+def _lively(m):
+    """Caveman2Cosmos' tech tree fills and moves itself in update(), a little in
+    every frame of the original."""
+    return 'ScreenResolution' in sys.modules and m.enum != REPLAY and hasattr(_handler(m.enum), 'updates')
+
+def _frame(m):
+    """As many of its frames as fit in a short time. 1: only this has changed."""
+    h = _handler(m.enum); m.touched = 0
+    now = time.time(); end = time.clock() + 0.05; n = 0
+    try:
+        while n < 40:
+            h.update(max(0.0, min(now - m.clock, 1.0))); m.clock = now; n += 1
+            if not h.updates or time.clock() > end: break
+    except: L.oops('frame of ' + m.name); return 0
+    if not m.touched: return 0
+    update()
+    m.rev += 1; U.dirty()
     return 1
 
 def _film_over(m, serial, log):
@@ -103,6 +123,7 @@ class Model(object):
         self.name = name; self.enum = enum
         self.W = {}; self.ORDER = []
         self.rev = 0; self.persistent = False; self.serial = 0
+        self.touched = 0        # widgets made or moved since the last frame
         self.dim = [0, 0, 1024, 768]
         self.sent = None; self.text = ""
         self.clock = 0.0
@@ -144,12 +165,16 @@ class Screen(L.MainScreen):
         # The film window's frame comes before this call.
         # So does the background of the WorldBuilder's pages.
         import cv4_worldbuilder
-        if not m.persistent and m.enum not in (WONDER_FILM, _beside()) and not cv4_worldbuilder.ON[0]: m.clear()
+        # Caveman2Cosmos fills all its screens before it shows them.
+        if not m.persistent and m.enum not in (WONDER_FILM, _beside()) and not cv4_worldbuilder.ON[0] \
+           and 'ScreenResolution' not in sys.modules: m.clear()
         _serial[0] += 1; m.serial = _serial[0]; m.clock = time.time()
         if m.enum == WONDER_FILM: m.over = 1            # a window beside the city
         if m.enum == _beside(): m.over = 3; m.dim = [0, 0, L.RES[0], L.RES[1]]
         elif m.dim == [0, 0, 1024, 768]:
-            if cv4_worldbuilder.ON[0]: m.dim = [0, 0, L.RES[0], L.RES[1]]     # PlatyBuilder's pages name no size
+            # PlatyBuilder's pages name no size; neither do some of Caveman2Cosmos,
+            # whose scripts measure the window themselves.
+            if cv4_worldbuilder.ON[0] or 'ScreenResolution' in sys.modules: m.dim = [0, 0, L.RES[0], L.RES[1]]
         OPEN.append(m); BITS.clear(); U.dirty(); U.film_open(_film_open())
     def hideScreen(self, *a):
         m = self.m
@@ -183,8 +208,12 @@ class Screen(L.MainScreen):
         # A widget made again replaces the old one and comes to the front.
         w.name = _name(w.name)
         if w.name in self.W: self.deleteWidget(w.name)
-        self.W[w.name] = w; self.ORDER.append(w.name)
+        self.W[w.name] = w; self.ORDER.append(w.name); self.m.touched = 1
         return w
+    def moveItem(self, name, x, y, *r):
+        w = self.W.get(name)
+        if w is None or (w.x, w.y) == (num(x), num(y)): return
+        w.x = num(x); w.y = num(y); self.m.touched = 1
     def deleteWidget(self, name):
         w = self.W.get(name)
         if w is None: return
@@ -503,7 +532,7 @@ class Writer(object):
     def __init__(self, m):
         self.m = m; self.W = m.W; self.out = []; self.kids = {}; self.size = {}
         self.hover = 0
-        if wants_hover(m.enum): self.hover = 8
+        if m is PART[0] or wants_hover(m.enum): self.hover = 8
         for n in m.ORDER:
             w = m.W[n]
             if not w.vis: continue
@@ -564,6 +593,7 @@ class Writer(object):
         x = ox + q.x; y = oy + q.y
         if w is None: w = q.w; h = q.h
         fl = self.hover
+        if not q.hit and k in 'BIP': fl = 0
         if q.on: fl |= 1
         if q.state: fl |= 2
         if q.hit: fl |= 4
@@ -652,25 +682,38 @@ class Writer(object):
                 cw = max(cw, placed[-1][1] + a); ch = max(ch, placed[-1][2] + b)
         scrolls = q.extra[3]; ax = x; ay = y
         if self.m.enum == _beside() and style == 'MAIN' and scrolls: ax = x + 8; ay = y + 10      # the WorldBuilder's
-        if style == 'EXTERNAL' and scrolls:
-            ax = x + 8; ay = y + 8
+        if scrolls and (style == 'EXTERNAL' or q.style[:11] == 'ScrollPanel'):
+            pad = 8
+            if 'CityTabFilter' in q.style: pad = 0          # the theme gives this row no margin
+            ax = x + pad; ay = y + pad
             for c in kids:
                 k = self.W[c]
                 if k.flow: continue
                 a, b = k.w, k.h
                 # A long line does not make the area wider.
                 if k.kind == 'T': a, b = 0, measure(k.text, text_px(k.font))[1] - 4
-                cw = max(cw, k.x + a + 8); ch = max(ch, k.y + b + 8)
+                cw = max(cw, k.x + a + pad); ch = max(ch, k.y + b + pad)
             if cw <= w + 16: cw = 0
             view = (cw > w or ch > h + 16)
-            box = (x, y, w, h)
+            box = (x, y, w, h + 14)         # the frame comes on top of the height given
         else:
             if not q.extra[2]: ch = 0           # a row only scrolls sideways
             view = scrolls and flow and (cw > iw + 1 or ch > ih + 8)
             box = (ix, iy, iw, ih)
+        # A panel at a fixed place inside another cuts off what is too big for it.
+        cut = 0
+        if not view and q.parent in self.W and not q.flow and w > 0 and h > 0:
+            for c in kids:
+                k = self.W[c]
+                if k.kind in 'BIP' and not k.flow and (k.x < 0 or k.y < 0 or k.x + k.w > w or k.y + k.h > h): cut = 1
+        if cut: view = 1; box = (x, y, w, h); cw = ch = 0
         if view: self.row('V', n, box[0], box[1], box[2], box[3], "", -1, cw, ch)
+        far = not view and w > 2 * self.m.dim[2]        # a tech tree: only what is near the window
         for c in kids:
-            if not self.W[c].flow: self.one(c, ax, ay)
+            k = self.W[c]
+            if k.flow: continue
+            if far and k.kind in 'BIP' and (ax + k.x > self.m.dim[2] + 100 or ax + k.x + k.w < -100): continue
+            self.one(c, ax, ay)
         for c, dx, dy, a, b in placed: self.one(c, ix + dx, iy + dy, a, b)
         if view: self.row('v', n, 0, 0, 0, 0)
 
@@ -691,7 +734,7 @@ class Writer(object):
         heights = []
         for r in t['rows']:
             b = line
-            if not known and 0 in r:
+            if not known and 0 in r and not t.get('fixed'):       # (tooltips come broken into lines)
                 b = max(line, measure(r[0][0])[1])
                 if long_line(r[0], w): b = max(b, lines_high(r[0][0], w - 24))
             heights.append(b)
@@ -738,7 +781,7 @@ class Writer(object):
                     elif u & 4: tx = cx + cw / 2
                     ty = cy + max(0, (b - 20) / 2)
                     if not known: ty = cy
-                    if not known and long_line(e, w):       # broken at the edge of the box
+                    if not known and not t.get('fixed') and long_line(e, w):       # broken at the edge of the box
                         self.row('M', n, tx, ty, w - 24, b + 40, "", -1, -1, -1, 1, 1, 3, "", L._utf(e[0]))
                     elif e[0]: self.row('T', n, tx, ty, cw, 0, "", e[2], e[3], e[4], f, u, 3, "", L._utf(e[0]))
                 cx += cw
@@ -763,8 +806,39 @@ class Writer(object):
             cy += (i + per - 1) / per * bh
         if view: self.row('v', n, 0, 0, 0, 0)
 
+PART = [None, ""]
+def part():
+    """Caveman2Cosmos puts scrolling panels, pull-downs and sliders into the main
+    interface. They are drawn as a screen that leaves the rest alone. Returns
+    the names of the widgets in it."""
+    if 'ScreenResolution' not in sys.modules: return ()
+    m = PART[0]
+    if m is None: m = PART[0] = Model("MainInterface", 0); m.serial = 1000000
+    m.W = L.W; m.ORDER = L.ORDER; m.dim = [0, 0, L.RES[0], L.RES[1]]
+    kids = {}; mine = []; tips = []
+    for n in L.ORDER:
+        w = L.W[n]
+        if w.kind == 'G' and n in ('Tooltip', 'PlotHelp'):      # above all else
+            tips.append(n)
+            for k, v in (('line', 22), ('style', 0), ('sel', {}), ('pick', 0), ('fixed', 1)): w.extra.setdefault(k, v)
+            continue
+        if w.parent in L.W: kids.setdefault(w.parent, []).append(n)
+        elif w.kind in 'DHE' or (w.kind == 'P' and type(w.extra) is list): mine.append(n)
+    mine += tips
+    names = {}; todo = mine[:]
+    while todo:
+        n = todo.pop()
+        if n in names: continue
+        names[n] = 1; todo.extend(kids.get(n, []))
+    w = Writer(m)
+    for n in mine:
+        if L.W[n].vis: w.one(n, 0, 0)
+    PART[1] = ""
+    if w.out: PART[1] = "SCREEN\t%d\t0\t0\t%d\t%d\t5\n%s\n" % (m.serial, L.RES[0], L.RES[1], "\n".join(w.out))
+    return names
+
 def lines():
-    if not OPEN: return ""
+    if not OPEN: return PART[1]
     m = OPEN[-1]
     if m.sent != m.rev:
         m.sent = m.rev
@@ -777,7 +851,9 @@ def lines():
 _hovers = {}
 def _handler(enum):
     import CvScreensInterface as SI
-    try: return SI.HandleInputMap.get(enum)
+    m = getattr(SI, 'HandleInputMap', None)
+    if m is None: m = getattr(SI, 'screenMap', None)    # Caveman2Cosmos' name for it
+    try: return m.get(enum)
     except: return None
 
 def wants_hover(enum):
@@ -799,6 +875,12 @@ class Input(object):
         self._v = (enum, name, code, wt, d1, d2, data)
         F = L.GC[1].MouseFlags; self._f = int(F.MOUSE_LBUTTONUP)
         if right: self._f = int(F.MOUSE_RBUTTONUP)
+        # Caveman2Cosmos reads the fields, not the functions.
+        self.ePythonFileEnum = enum; self.szFunctionName = name; self.eNotifyCode = code
+        self.iButtonType = wt; self.iData1 = d1; self.iData2 = d2; self.iData = data
+        self.iItemID = self._id; self.uiFlags = self._f; self.bOption = False
+        k = U.keys(); self.bShift = bool(k & 1); self.bCtrl = bool(k & 2); self.bAlt = bool(k & 4)
+        self.iMouseX = self.iMouseY = 0
     def getPythonFile(self): return self._v[0]
     def getFunctionName(self): return self._v[1]
     def getNotifyCode(self): return self._v[2]
@@ -819,12 +901,37 @@ class Input(object):
         if n[:2] == '__': raise AttributeError(n)
         return lambda *a, **k: 0
 
+def _main(verb, f):
+    """Caveman2Cosmos' main interface shows its own tooltips."""
+    if L.HUD[0] is None: return
+    N = L.GC[1].NotifyCode
+    code = {'on': N.NOTIFY_CURSOR_MOVE_ON, 'off': N.NOTIFY_CURSOR_MOVE_OFF, 'rclick': N.NOTIFY_CLICKED}[verb]
+    d1 = num(f[3], -1)
+    try: L.HUD[0].handleInput(Input(0, f[1], int(code), num(f[2], -1), d1, num(f[4], -1), d1, verb == 'rclick'))
+    except: L.oops('main interface ' + f[1])
+    U.dirty()
+
+def main_key(code):
+    """The main interface hears about a key before the game does. True: it took it."""
+    h = L.HUD[0]
+    if OPEN or h is None or 'ScreenResolution' not in sys.modules: return False
+    N = L.GC[1].NotifyCode; r = 0
+    try:
+        r = h.handleInput(Input(0, "", 16, data=code)); h.handleInput(Input(0, "", 17, data=code))
+    except: L.oops('main interface key %d' % code)
+    U.dirty()
+    return bool(r)
+
 def close():
     if not OPEN: return
     m = OPEN[-1]
     if m.escape is not None: m.escape(); return
     Screen(m.name, m.enum).hideScreen()
     import CvScreensInterface as SI
+    if not hasattr(SI, 'HandleCloseMap'):       # Caveman2Cosmos looks for the screen itself
+        try: SI.onClose((m.enum,))
+        except: L.oops('onClose')
+        return
     s = SI.HandleCloseMap.get(m.enum)
     if s is not None:
         try: s.onClose()
@@ -834,14 +941,19 @@ def act(line, log):
     """screen <verb> ...: what the player did in the open screen."""
     try:
         f = line.split('\t'); verb = f[0]
-        if not OPEN: return
+        if not OPEN:
+            if verb in ('on', 'off', 'rclick'): _main(verb, f)
+            if verb not in ('click', 'row', 'pick', 'slide', 'edit') or PART[0] is None: return
         if verb == 'close': close(); return
         if verb == 'link':
             import CvScreensInterface as SI
             SI.linkToPedia([f[1].decode('utf-8', 'replace')])
             log("link %s -> %s" % (f[1], OPEN[-1].name)); return
         if verb == 'film': _film_over(OPEN[-1], num(f[1]), log); return
-        m = OPEN[-1]; name = f[1]; h = _handler(m.enum); C = L.GC[1]; N = C.NotifyCode
+        name = f[1]
+        if OPEN: m = OPEN[-1]; h = _handler(m.enum)
+        else: m = PART[0]; h = L.HUD[0]; U.dirty()
+        C = L.GC[1]; N = C.NotifyCode
         import cv4_worldbuilder as WB
         typed = u""
         if verb == 'edit': typed = unicode(''.join([chr(int(f[2][i:i + 2], 16)) for i in range(0, len(f[2]) - 1, 2)]), 'utf-8', 'replace')
@@ -904,7 +1016,7 @@ def act(line, log):
             except: L.oops('screen %s %s' % (m.name, name)); rc = 1
         # What the script leaves alone is the DLL's: research, sliders, links.
         # A list's entry is followed even so: the pedia answers 1 to all of them.
-        if verb == 'click' and (not rc or f[0] == 'row') and 0 <= wt < 100000 and wt != GENERAL[0] and m in OPEN: rc = L.widget(wt, d1, d2)
+        if verb == 'click' and (not rc or f[0] == 'row') and 0 <= wt < 100000 and wt != GENERAL[0] and (m in OPEN or m is PART[0]): rc = L.widget(wt, d1, d2)
         if WB.ON[0]: WB.draw(); U.dirty()
         if verb not in ('on', 'off'): log("screen %s: %s -> %s" % (m.name, line.replace('\t', ' '), rc))
     except: L.oops('screen action')
@@ -923,10 +1035,10 @@ def update():
             if m.enum == E.TECH_CHOOSER:
                 import cv4_advstart
                 if cv4_advstart.SHOWN[0]: SI.techChooser.update(0.0)       # the points and the price
-                SI.techChooser.updateTechRecords(False)
+                _handler(m.enum).updateTechRecords(False)
             else:
                 h = _handler(m.enum)
-                if h is not None: h.update(0.0)
+                if h is not None and hasattr(h, 'update'): h.update(0.0)
         except: L.oops('update ' + m.name)
     finally: _updating[0] = 0
 

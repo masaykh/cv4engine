@@ -56,6 +56,7 @@ inline bool runPython(const std::string& src)
 {
     cv4py::Api* a = cv4py::api();
     if (!a->ok) return false;
+    if (a->ErrOccurred()) cv4py::clearError("left by the DLL");   /* or this script fails with it */
     int rc = a->RunSimpleString(src.c_str());
     if (rc != 0) {
         /* PyRun_SimpleString already printed the traceback to sys.stderr if
@@ -88,7 +89,8 @@ inline std::string readFile(const char* path)
 inline int& plotsPerCellX() { static int v = 0; return v; }
 inline int& plotsPerCellY() { static int v = 0; return v; }
 
-/* Players a game can have, barbarians left out. */
+/* Players a game can have, barbarians left out (and in Caveman2Cosmos the
+ * animals, whom its getMaxCivPlayers counts). cv4_setup_query.py asks the DLL. */
 inline int& maxCivs() { static int v = 50; return v; }
 /* The rules file in use and the settings file, for the scripts. */
 inline std::string& dllPath() { static std::string s; return s; }
@@ -112,7 +114,8 @@ inline std::string tempPath(const char* leaf)
 inline bool initEnv(const std::string& hostDir,
                     const std::string& modRoot,
                     const std::string& btsRoot,
-                    const std::string& baseRoot)
+                    const std::string& baseRoot,
+                    bool early = false)         /* before the rules are loaded: folders and classes only */
 {
     if (!cv4py::ready()) {
         fprintf(stderr, "[setup] python not available — map scripts disabled\n");
@@ -141,10 +144,12 @@ inline bool initEnv(const std::string& hostDir,
     src += "_e.options   = " + pyQuote(optionsPath()) + "\n";
     src += "_e.wb_dir    = " + pyQuote(wbDir()) + "\n";
     src += "_e.map_dirs  = " + mapdirs + "\n";
+    src += early ? "_e.early = 1\n" : "_e.early = 0\n";
     src += "if _e.host_dir not in sys.path:\n";
     src += "    sys.path.insert(0, _e.host_dir)\n";
     src += "execfile(_e.host_dir + '/cv4_mapenv.py')\n";
 
+    cv4py::failedImports().clear();                     /* the folders change */
     fprintf(stderr, "[setup] initialising map-script Python environment\n");
     bool ok = runPython(src);
     fprintf(stderr, "[setup] map-script environment %s (see mapenv.log)\n",
@@ -173,6 +178,12 @@ inline bool postSetupData(cv4_ipc_conn* c)
     if (!runPython(src)) return false;
 
     std::string payload = readFile(out.c_str());
+    const size_t civs = payload.find("\n@civs\t");        /* its last line, for us */
+    if (civs != std::string::npos) {
+        const int n = atoi(payload.c_str() + civs + 7);
+        if (n > 1) maxCivs() = n;
+        payload.resize(civs + 1);
+    }
     /* Constants the Python enumeration cannot see: CvLandscapeInfo is not
      * exposed through CyGlobalContext, so plots-per-cell comes from the
      * C++ side. Appended as its own section so the engine never has to

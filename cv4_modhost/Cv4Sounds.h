@@ -5,6 +5,7 @@
  *
  * The DLL knows sounds by number and only asks which number a name has, so any
  * steady numbering will do: here, the order in the mod's own XML files. */
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,8 +109,8 @@ inline void nextSong(void* game, void* globals, bool now = false)
     HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
     typedef int (__thiscall *Next)(const void*, int, int);
     typedef int (__thiscall *Space)(const void*);
-    static Next  next  = (Next)GetProcAddress(h, "?getNextSoundtrack@CvGame@@QBEHW4EraTypes@@H@Z");
-    static Space space = (Space)GetProcAddress(h, "?getSoundtrackSpace@CvGame@@QBEHXZ");
+    static Next  next  = (Next)cv4::proc(h, "?getNextSoundtrack@CvGame@@QBEHW4EraTypes@@H@Z");
+    static Space space = (Space)cv4::proc(h, "?getSoundtrackSpace@CvGame@@QBEHXZ");
     static int last = -1, played = 0;
     int id = -1, wait = 1;
     /* Songs are drawn with the generator that isn't part of the game's own
@@ -117,8 +118,8 @@ inline void nextSong(void* game, void* globals, bool now = false)
     if (!played && globals) {
         typedef void* (__thiscall *Rand)(void*);
         typedef void (__thiscall *Init)(void*, unsigned long);
-        Rand rand = (Rand)GetProcAddress(h, "?getASyncRand@CvGlobals@@QAEAAVCvRandom@@XZ");
-        Init init = (Init)GetProcAddress(h, "?init@CvRandom@@QAEXK@Z");
+        Rand rand = (Rand)cv4::proc(h, "?getASyncRand@CvGlobals@@QAEAAVCvRandom@@XZ");
+        Init init = (Init)cv4::proc(h, "?init@CvRandom@@QAEXK@Z");
         if (rand && init) init(rand(globals), GetTickCount());
         else fprintf(stderr, "[sound] can't seed the song choice\n");
     }
@@ -150,7 +151,7 @@ inline void talk(const char* script, void* game, void* globals)
 inline void land(void* map, void* (__thiscall *plotAt)(const void*, int, int), int w, int h)
 {
     typedef int (__thiscall *Fn)(const void*);
-    static Fn of = (Fn)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSoundScriptId@CvPlot@@QBEHXZ");
+    static Fn of = (Fn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSoundScriptId@CvPlot@@QBEHXZ");
     static std::string sent;
     if (!of || !map || w <= 0 || h <= 0) return;
     std::vector<int> used;
@@ -185,10 +186,10 @@ inline void steps(void* globals, void* map, void* (__thiscall *plotAt)(const voi
     typedef const char* (__thiscall *Tag)(void*, int);              /* a VC7.1 std::string& */
     typedef int (__thiscall *Of)(const void*, int);
     HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
-    static Num num  = (Num)GetProcAddress(m, "?getNumFootstepAudioTypes@CvGlobals@@QAEAAHXZ");
-    static Tag type = (Tag)GetProcAddress(m, "?getFootstepAudioTypes@CvGlobals@@QAEAAVCvString@@H@Z");
-    static Tag tag  = (Tag)GetProcAddress(m, "?getFootstepAudioTags@CvGlobals@@QAEAAVCvString@@H@Z");
-    static Of  of   = (Of)GetProcAddress(m, "?get3DAudioScriptFootstepIndex@CvPlot@@QBEHH@Z");
+    static Num num  = (Num)cv4::proc(m, "?getNumFootstepAudioTypes@CvGlobals@@QAEAAHXZ");
+    static Tag type = (Tag)cv4::proc(m, "?getFootstepAudioTypes@CvGlobals@@QAEAAVCvString@@H@Z");
+    static Tag tag  = (Tag)cv4::proc(m, "?getFootstepAudioTags@CvGlobals@@QAEAAVCvString@@H@Z");
+    static Of  of   = (Of)cv4::proc(m, "?get3DAudioScriptFootstepIndex@CvPlot@@QBEHH@Z");
     static std::string sent;
     if (!num || !type || !tag || !of || !globals || !map || w <= 0 || h <= 0) return;
     const int n = *num(globals);
@@ -241,13 +242,13 @@ inline void places(const void* game, void* map, void* (__thiscall *plotAt)(const
     typedef bool (__thiscall *Goody)(const void*, int);
     typedef bool (__thiscall *Vis)(const void*, bool);
     HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
-    static City  cityOf = (City)GetProcAddress(m, "?getPlotCity@CvPlot@@QBEPAVCvCity@@XZ");
-    static Num   scape  = (Num)GetProcAddress(m, "?getSoundscapeScriptId@CvCity@@QBEHXZ");
-    static Num   song   = (Num)GetProcAddress(m, "?getMusicScriptId@CvCity@@QBEHXZ");
-    static Num   team   = (Num)GetProcAddress(m, "?getActiveTeam@CvGame@@QBE?AW4TeamTypes@@XZ");
-    static Seen  seen   = (Seen)GetProcAddress(m, "?isVisible@CvCity@@QBE_NW4TeamTypes@@_N@Z");
-    static Goody goody  = (Goody)GetProcAddress(m, "?isGoody@CvPlot@@QBE_NW4TeamTypes@@@Z");
-    static Vis   vis    = (Vis)GetProcAddress(m, "?isActiveVisible@CvPlot@@QBE_N_N@Z");
+    static City  cityOf = (City)cv4::proc(m, "?getPlotCity@CvPlot@@QBEPAVCvCity@@XZ");
+    static Num   scape  = (Num)cv4::proc(m, "?getSoundscapeScriptId@CvCity@@QBEHXZ");
+    static Num   song   = (Num)cv4::proc(m, "?getMusicScriptId@CvCity@@QBEHXZ");
+    static Num   team   = (Num)cv4::proc(m, "?getActiveTeam@CvGame@@QBE?AW4TeamTypes@@XZ");
+    static Seen  seen   = (Seen)cv4::proc(m, "?isVisible@CvCity@@QBE_NW4TeamTypes@@_N@Z");
+    static Goody goody  = (Goody)cv4::proc(m, "?isGoody@CvPlot@@QBE_NW4TeamTypes@@@Z");
+    static Vis   vis    = (Vis)cv4::proc(m, "?isActiveVisible@CvPlot@@QBE_N_N@Z");
     static std::string sent;
     if (!cityOf || !scape || !song || !team || !seen || !goody || !vis || !game || !map) return;
     const int t = team(game);
@@ -273,7 +274,7 @@ inline void places(const void* game, void* map, void* (__thiscall *plotAt)(const
 inline void city(const void* c)
 {
     typedef int (__thiscall *Fn)(const void*);
-    static Fn of = (Fn)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSoundscapeScriptId@CvCity@@QBEHXZ");
+    static Fn of = (Fn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSoundscapeScriptId@CvCity@@QBEHXZ");
     static std::string sent = "-";
     const char* s = c && of ? name(of(c), AUDIOTAG_SOUNDSCAPE) : "";
     if (!s[0]) s = "-";
@@ -285,7 +286,7 @@ inline void city(const void* c)
 inline void chosen(const void* unit, float x, float y)
 {
     typedef int (__thiscall *Fn)(const void*);
-    static Fn of = (Fn)GetProcAddress(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSelectionSoundScript@CvUnit@@QBEHXZ");
+    static Fn of = (Fn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getSelectionSoundScript@CvUnit@@QBEHXZ");
     if (!of || !unit) return;
     NiPoint3 at; at.x = x; at.y = y; at.z = 0;
     play(name(of(unit), AUDIOTAG_3DSCRIPT), at);

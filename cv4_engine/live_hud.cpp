@@ -68,7 +68,8 @@ struct Part {                                    /* of a pop-up window */
 };
 struct Hud {
     std::string raw;
-    bool quit = false;
+    bool quit = false, mouse = false, hover = false;     /* mouse: a script asks where it is; hover: it handles all input */
+    bool part = false;                           /* the "screen" is the main interface's own lists that scroll */
     int popupEsc = -1;                          /* the item Escape stands for */
     int popup = 0; bool popupOk = false;         /* serial, 0 = none */
     std::vector<Part> parts;
@@ -160,7 +161,8 @@ std::vector<std::string> split(const std::string& s, char sep)
 struct IconSheet {
     bgfx::TextureHandle tex = BGFX_INVALID_HANDLE;
     int width = 1, height = 1, top = 0, pitch = 0;
-    std::vector<std::pair<int, int>> cells[13];      /* x, width */
+    enum { ROWS = 48 };
+    std::vector<std::pair<int, int>> cells[ROWS];    /* x, width */
     bool ok = false;
 
     void load(const char* file, int top_, int pitch_, int cell)
@@ -181,7 +183,7 @@ struct IconSheet {
             fclose(f);
             if (!read) continue;
             const bool topDown = (hd[17] & 0x20) != 0;
-            for (int r = 0; r < 13; ++r) {
+            for (int r = 0; r < ROWS && top + r * pitch < height; ++r) {
                 int from = 0;
                 for (int x = 0; x < width; ++x) {
                     bool mark = false;
@@ -222,8 +224,16 @@ const IconSheet& iconSheet(bool small)
 /* Character code -> cell, for the codes modhost has the DLL hand out:
  * assignFontIds(8483, 25) for the info classes, 9000 + n for symbols. The
  * original's sheet has 25 cells in a row; AoE's has wide rows in another order. */
-bool iconCell(unsigned c, bool wide, int& row, int& col)
+bool iconCell(const IconSheet& sh, unsigned c, int& row, int& col)
 {
+    const bool wide = sh.width > sh.pitch * 40;
+    /* Caveman2Cosmos: 25 in a row too, but far more rows, and the DLL numbers
+     * every cell of the sheet by its place. */
+    if (!wide && sh.height > sh.pitch * 25) {
+        if (c < 8483 || c >= 8475 + 25 * IconSheet::ROWS) return false;
+        row = (int)(c - 8475) / 25; col = (int)(c - 8475) % 25 - (row == 0 ? 8 : 0);
+        return true;
+    }
     if (!wide) {
         if (c >= 8483 && c < 8900) { row = (int)(c - 8475) / 25; col = (int)(c - 8475) % 25 - (row == 0 ? 8 : 0); }
         else if (c >= 9000 && c < 9100) { row = 8 + (int)(c - 9000) / 25; col = (int)(c - 9000) % 25; }
@@ -332,7 +342,7 @@ std::vector<Line> layoutText(const std::string& s, float px, float wrap)
         const unsigned c = nextChar(s, i);
         int row, col = 0;
         const IconSheet& sh = iconSheet(fonts.back().px < 15);
-        if (iconCell(c, sh.width > sh.pitch * 40, row, col)) {
+        if (iconCell(sh, c, row, col)) {
             flush();
             if (row < 0) continue;
             if (!sh.ok || col >= (int)sh.cells[row].size()) continue;
@@ -565,7 +575,15 @@ struct Painter {
             dl->AddCircle(c, w.w * k * 0.40f, ready ? IM_COL32(90, 255, 90, al) : IM_COL32(255, 60, 40, al), 0, 4 * k);
             return;
         }
-        if (!w.tex.empty()) image(w.tex, w.x, w.y, w.w, w.h, tint);
+        /* A button without a picture can still have a look from the mod's theme. */
+        const ThemeSkin* skin = nullptr;
+        if (w.tex.empty() && w.extra.size() > 6 && w.extra[0] != '#') {
+            const std::string in = "GFC_CtrlTheme_Bitmap_Control_Button_Skin_";
+            if (hover && w.enabled && w.clicks) skin = theme().skin(w.extra, in + "Rollover");
+            if (!skin) skin = theme().skin(w.extra, in + "Default");
+        }
+        if (skin) drawSkin(dl, k, skin, w.x + ox, w.y + oy, w.w, w.h);
+        else if (!w.tex.empty()) image(w.tex, w.x, w.y, w.w, w.h, tint);
         else if (w.extra == "#22" || w.extra == "#23") {
             const float cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2, r = 4 * k;
             dl->AddRectFilled(a, b, IM_COL32(40, 30, 20, 200), 3 * k);
@@ -578,7 +596,7 @@ struct Painter {
             dl->AddRect(a, b, IM_COL32(120, 220, 255, al), 2 * k, 0, 3 * k);
         }
         if (w.on)              dl->AddRect(a, b, IM_COL32(255, 240, 60, 255), 2 * k, 0, 2 * k);
-        if (hover && w.enabled) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 45), 2 * k);
+        if (hover && w.enabled && w.clicks) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, skin ? 20 : 45), 2 * k);
     }
 
     void panel(const Widget& w) const
@@ -590,8 +608,11 @@ struct Painter {
         else if (w.extra.compare(0, 1, "=") == 0) themed(w);
         else if (const ThemeSkin* skin = theme().skin(w.extra, "GFC_CtrlTheme_Bitmap_Control_Panel_Skin_Inner_Default"))
             drawSkin(dl, k, skin, w.x + ox, w.y + oy, w.w, w.h);
-        else
-            dl->AddRectFilled(pt(w.x, w.y), pt(w.x + w.w, w.y + w.h), IM_COL32(0, 0, 0, 90), 6 * k);
+        else {                                   /* a style the theme doesn't know: only its colour */
+            int r = 0, g = 0, b = 0;
+            const bool colored = sscanf(w.text.c_str(), "%d,%d,%d", &r, &g, &b) == 3;
+            dl->AddRectFilled(pt(w.x, w.y), pt(w.x + w.w, w.y + w.h), IM_COL32(r, g, b, colored ? 255 : 90), std::min(6.f, w.h / 3) * k);
+        }
     }
 
     void fade(float x, float y, float w, float h, ImU32 tl, ImU32 tr, ImU32 br, ImU32 bl) const
@@ -1153,7 +1174,7 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
     if (!drop) for (size_t i = g_scrHits.size(); i-- > 0; ) {
         const Hit& q = g_scrHits[i];
         if (mx < q.x0 || mx >= q.x1 || my < q.y0 || my >= q.y1) continue;
-        if (!q.w->clicks && q.w->kind != 'B') continue;
+        if (!q.w->clicks) continue;
         if (q.w->hovers) g_overNow = q.w->name + "\t" + std::to_string(q.w->widget) + "\t" +
                                      std::to_string(q.w->d1) + "\t" + std::to_string(q.w->d2);
         break;
@@ -1210,13 +1231,16 @@ void liveHudIngest(const char* text, size_t n)
             continue;
         }
         if (f[0] == "QUIT") { h->quit = true; continue; }
+        if (f[0] == "MOUSE") { h->mouse = true; continue; }
+        if (f[0] == "HOVER") { h->hover = true; continue; }
         if (f[0] == "SCREEN" && f.size() >= 6) {
             h->screen = atoi(f[1].c_str());
             h->sx = (float)atof(f[2].c_str()); h->sy = (float)atof(f[3].c_str());
             h->sw = (float)atof(f[4].c_str()); h->sh = (float)atof(f[5].c_str());
             h->over = f.size() > 6 && (f[6] == "1" || f[6] == "4");   /* 4: over black */
             h->world = f.size() > 6 && f[6] != "0" && f[6] != "4";
-            h->beside = f.size() > 6 && f[6] == "3";
+            h->part = f.size() > 6 && f[6] == "5";
+            h->beside = h->part || (f.size() > 6 && f[6] == "3");
             continue;
         }
         if (f[0] == "MARK" && f.size() >= 3) {
@@ -1407,7 +1431,8 @@ bool liveHudPopup() { return g_popShown; }
 int liveHudMe() { return current()->me; }
 
 /* Such a screen leaves the keys, the camera and the rest of the window alone. */
-bool liveHudBeside() { return g_drawn && g_drawn->beside && screenShown(*g_drawn); }
+static bool shownBeside() { return g_drawn && g_drawn->beside && screenShown(*g_drawn); }
+bool liveHudBeside() { return shownBeside() && !g_drawn->part; }
 bool liveHudAim(int& x, int& y)
 {
     if (!liveHudBeside() || g_drawn->aimX < 0) return false;
@@ -1416,7 +1441,7 @@ bool liveHudAim(int& x, int& y)
 }
 static bool onBeside(float mx, float my)
 {
-    if (!liveHudBeside() || g_popShown) return false;
+    if (!shownBeside() || g_popShown) return false;
     if (!g_dropOpen.empty()) return true;        /* its list may hang out of the panel */
     for (const ImVec4& r : g_scrPanels) if (mx >= r.x && mx < r.z && my >= r.y && my < r.w) return true;
     for (const Hit& h : g_scrHits)
@@ -1475,7 +1500,8 @@ bool liveHudScreenClick(float mx, float my, bool left, std::string& action)
             return true;
         }
         if (w.kind == 'B') {
-            if (w.enabled && w.clicks) action = screenAction(left ? "click" : "rclick", w);
+            if (!w.clicks) continue;             /* the mouse goes through it */
+            if (w.enabled) action = screenAction(left ? "click" : "rclick", w);
             return true;
         }
         if (w.clicks && w.enabled && (does || w.kind == 'T')) {
@@ -1509,7 +1535,19 @@ void liveHudScreenScroll(float dx, float dy)
 bool liveHudScreenHover(std::string& action)
 {
     action.clear();
-    if (!liveHudScreen() || g_overNow == g_overTold) return false;
+    if (!liveHudScreen()) {                      /* the main interface, for scripts that want to know */
+        if (!g_drawn || !g_drawn->hover) return false;
+        const ImVec2 at = ImGui::GetIO().MousePos;
+        if (!g_drawn->part || !onBeside(at.x, at.y)) g_overNow.clear();      /* else drawScreen() found it */
+        if (!g_popShown && g_overNow.empty()) for (size_t i = g_hits.size(); i-- > 0; ) {
+            const Hit& q = g_hits[i];
+            if (at.x < q.x0 || at.x >= q.x1 || at.y < q.y0 || at.y >= q.y1 || !q.w->clicks) continue;
+            if (q.w->kind == 'P' || q.w->kind == 'N') continue;
+            g_overNow = q.w->name + "\t" + std::to_string(q.w->widget) + "\t" + std::to_string(q.w->d1) + "\t" + std::to_string(q.w->d2);
+            break;
+        }
+    }
+    if (g_overNow == g_overTold) return false;
     /* First what was left, then what was entered. */
     if (!g_overTold.empty()) { action = "screen\toff\t" + g_overTold; g_overTold.clear(); }
     else { action = "screen\ton\t" + g_overNow; g_overTold = g_overNow; }
@@ -1579,6 +1617,20 @@ bool liveHudBoxKey(bool enter, std::string& action)
     if (!boxTyping()) return false;
     if (enter) action = boxAction(true);
     g_boxName.clear();
+    return true;
+}
+bool liveHudMouse(float mx, float my, int buttons, float wheel, float W, float H, double now, std::string& action)
+{
+    static int x = -1, y = -1, held = 0; static float turned = 0; static double next = 0;
+    turned += wheel;
+    if (!g_drawn || !g_drawn->mouse) { turned = 0; return false; }
+    const float k = std::min(W / g_drawn->w, H / g_drawn->h);
+    const int nx = (int)(mx / k), ny = (int)(my / k);
+    if (nx == x && ny == y && buttons == held && turned == 0) return false;
+    if (buttons == held && now < next) return false;            /* a press is told at once */
+    next = now + 0.15; x = nx; y = ny; held = buttons;
+    action = "ui\tmouse\t" + std::to_string(x) + "\t" + std::to_string(y) + "\t" + std::to_string(held) + "\t" + std::to_string((int)(turned * 120));
+    turned = 0;
     return true;
 }
 bool liveHudBoxTold(std::string& action)
@@ -1723,7 +1775,8 @@ bool liveHudClick(float mx, float my, std::string& action)
                          std::to_string(w.d1) + "\t" + std::to_string(w.d2);
             return true;
         }
-        if (w.kind != 'P' && w.clicks && w.enabled && w.widget >= 0 && w.widget != general) {
+        const bool own = g_drawn && g_drawn->hover && w.kind == 'T';      /* the script knows it by its name */
+        if (w.kind != 'P' && w.clicks && w.enabled && w.widget >= 0 && (w.widget != general || own)) {
             action = "hud\t" + w.name + "\t" + std::to_string(w.widget) + "\t" +
                      std::to_string(w.d1) + "\t" + std::to_string(w.d2);
             return true;
@@ -1748,6 +1801,7 @@ bool liveHudHead(int& owner, int& id)
     return true;
 }
 int liveHudMode() { return current()->mode; }
+bool liveHudScripted() { return current()->hover; }
 
 bool liveHudCity(int& x, int& y)
 {

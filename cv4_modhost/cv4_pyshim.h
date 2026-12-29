@@ -53,6 +53,7 @@
 #ifndef CV4_MODHOST_PYSHIM_H
 #define CV4_MODHOST_PYSHIM_H
 
+#include "Cv4DllProc.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -132,7 +133,7 @@ inline void setDll(HMODULE h)
     s->dll = h;
     if (!h) return;
     #define CV4SH_R(field, mangled)                                            \
-        do { *(FARPROC*)&s->field = GetProcAddress(h, mangled);                \
+        do { *(FARPROC*)&s->field = cv4::proc(h, mangled);                \
              if (!s->field)                                                    \
                  fprintf(stderr, "[shim] missing export %s\n", mangled);       \
         } while (0)
@@ -349,6 +350,66 @@ inline PyObject* __cdecl fn_host_log(PyObject*, PyObject* args)
     return retNone();
 }
 
+/* ask(kind, i, j, name, arguments...): one function of the rules DLL, by its name in the
+ * DLL's symbols, on a plot (index), unit or city (owner, id), a kind of unit, build or
+ * action (index), or an object an earlier call returned. Numbers in, a number or text out.
+ * Only cv4_compat.py uses it, with names written there. */
+inline long ask_call(void* f, void* object, const long* v, int n)
+{
+    typedef long (__thiscall *F0)(void*);
+    typedef long (__thiscall *F1)(void*, long);
+    typedef long (__thiscall *F2)(void*, long, long);
+    __try {
+        return n == 0 ? ((F0)f)(object) : n == 1 ? ((F1)f)(object, v[0]) : ((F2)f)(object, v[0], v[1]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+inline void* ask_object(HMODULE h, const std::string& kind, long i, long j)
+{
+    static void* globals = 0;
+    if (kind == "object") return (void*)i;
+    if (kind == "unit" || kind == "city") {
+        typedef void* (__cdecl *Player)(int);
+        Player player = (Player)cv4::proc(h, "?getPlayer@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
+        void* f = (void*)cv4::proc(h, kind == "unit" ? "?getUnit@CvPlayer@@QBEPAVCvUnit@@H@Z" : "?getCity@CvPlayer@@QBEPAVCvCity@@H@Z");
+        return player && f && i >= 0 ? (void*)ask_call(f, player(i), &j, 1) : 0;
+    }
+    if (!globals) if (void** p = (void**)cv4::proc(h, "?gGlobals@@3PAVcvInternalGlobals@@A")) globals = *p;
+    if (!globals) return 0;
+    if (kind == "plot") {
+        void* map = (void*)cv4::proc(h, "?getMap@cvInternalGlobals@@QBEAAVCvMap@@XZ");
+        void* f = (void*)cv4::proc(h, "?plotByIndex@CvMap@@UBEPAVCvPlot@@H@Z");
+        void* m = map ? (void*)ask_call(map, globals, 0, 0) : 0;
+        return m && f ? (void*)ask_call(f, m, &i, 1) : 0;
+    }
+    const char* get = kind == "unitinfo"  ? "?getUnitInfo@cvInternalGlobals@@QBEAAVCvUnitInfo@@W4UnitTypes@@@Z"
+                    : kind == "buildinfo" ? "?getBuildInfo@cvInternalGlobals@@QBEAAVCvBuildInfo@@W4BuildTypes@@@Z"
+                    : kind == "action"    ? "?getActionInfo@cvInternalGlobals@@QBEAAVCvActionInfo@@H@Z" : 0;
+    void* f = get && i >= 0 ? (void*)cv4::proc(h, get) : 0;
+    return f ? (void*)ask_call(f, globals, &i, 1) : 0;
+}
+inline PyObject* __cdecl fn_ask(PyObject*, PyObject* args)
+{
+    cv4py::Api* a = cv4py::api();
+    if (!a->ok) return 0;
+    std::string kind, name;
+    long v[6] = { 0 };
+    const int n = argCount(args);
+    for (int k = 0; k < n && k < 6; ++k) {
+        PyObject* o = a->SequenceGetItem(args, k);
+        if (!o) { a->ErrClear(); continue; }
+        if (k == 0) cv4py::toNarrow(o, &kind); else if (k == 3) cv4py::toNarrow(o, &name); else cv4py::toLong(o, &v[k]);
+        a->DecRef(o);
+    }
+    HMODULE h = cv4::dll_symbols().dll;
+    void* f = h ? (void*)cv4::proc(h, name.c_str()) : 0;
+    void* object = f ? ask_object(h, kind, v[1], v[2]) : 0;
+    const bool text = name.find("PBDXZ") != std::string::npos;
+    long r = object ? ask_call(f, object, v + 4, n > 4 ? n - 4 : 0) : 0;
+    if (text) return a->StringFromString(r ? (const char*)r : "");
+    if (name.find("BE_N") != std::string::npos) r &= 0xff;             /* bool */
+    return retLong(r);
+}
+
 /* get_text(key) -> unicode. Backs CyTranslator().getText(). */
 inline PyObject* __cdecl fn_get_text(PyObject*, PyObject* args)
 {
@@ -383,7 +444,7 @@ inline bool install()
     typedef PyObject* (__cdecl *InitModule4Fn)(const char*, MethodDef*,
                                                const char*, PyObject*, int);
     InitModule4Fn initModule =
-        (InitModule4Fn)GetProcAddress(hpy, "Py_InitModule4");
+        (InitModule4Fn)cv4::proc(hpy, "Py_InitModule4");
     if (!initModule) {
         fprintf(stderr, "[shim] Py_InitModule4 missing — _cv4host unavailable\n");
         return false;
@@ -397,6 +458,7 @@ inline bool install()
         { "fractal_init_hinted", fn_fractal_init_hinted, kMethVarargs, "CvFractal::fracInitHinted" },
         { "fractal_height",      fn_fractal_height,      kMethVarargs, "CvFractal::getHeight" },
         { "fractal_height_pct",  fn_fractal_height_pct,  kMethVarargs, "CvFractal::getHeightFromPercent" },
+        { "ask",                 fn_ask,                 kMethVarargs, "a function of the rules DLL" },
         { "host_log",            fn_host_log,            kMethVarargs, "write to modhost stderr" },
         { "get_text",            fn_get_text,            kMethVarargs, "TXT_KEY -> translated text" },
         { "map_seed",            fn_map_seed,            kMethVarargs, "seed the fractals were built from" },

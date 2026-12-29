@@ -22,7 +22,7 @@
 namespace cv4engine {
 
 /* Must match MAX_TERRAINS in fs_terrain.sc. AoE has 28 terrains, vanilla has 7. */
-static const int kMaxTerrains = 32;
+static const int kMaxTerrains = 64;
 
 struct TerrainMeta
 {
@@ -74,6 +74,8 @@ public:
      * Hill/peak plots in Civ4
      * render the raised mask piece in place of the base terrain. */
     void setRaisedTerrainIndices(int peakIdx, int hillIdx);
+    /* The layer that shows each kind of ground (256 of them). Default: its own number. */
+    void setTerrainLayers(const std::vector<uint8_t>& of) { if (of != mLayerOf) { mLayerOf = of; mMeshKey.clear(); } }
 
     /* Rebuild the intersection-quad mesh from the plot snapshot. */
     void buildMesh(uint16_t gridWidth, uint16_t gridHeight,
@@ -112,6 +114,7 @@ private:
     bgfx::TextureHandle             mDetailArr   = BGFX_INVALID_HANDLE;
 
     /* CPU-side packed uniform buffers — uploaded each frame. */
+    std::vector<uint8_t> mLayerOf;
     float    mBlendUniform[kMaxTerrains * 4 * 4];   /* 4 vec4s per terrain */
     float    mLayerOrderUniform[(kMaxTerrains / 4) * 4]; /* packed 4-per-vec4 */
     float    mTerrainTintUniform[kMaxTerrains * 4]; /* RGBA per terrain */

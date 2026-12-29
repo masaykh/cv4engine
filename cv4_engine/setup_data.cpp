@@ -104,4 +104,15 @@ int Setup::constant(const std::string& name, int otherwise) const
     return otherwise;
 }
 
+std::vector<std::string> setupTypes(const char* kind)
+{
+    std::vector<std::string> out;
+    for (const SetupRow& r : setup().rows(kind)) {
+        if (r.index < 0 || r.index > 65535) continue;
+        if ((size_t)r.index >= out.size()) out.resize(r.index + 1);
+        out[r.index] = r.type;
+    }
+    return out;
+}
+
 } // namespace cv4engine

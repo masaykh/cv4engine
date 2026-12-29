@@ -121,7 +121,7 @@ class CyUserProfile(object):
     def getResolutionString(self, i):
         import CvPythonExtensions as C
         s = C.CyGInterfaceScreen("MainInterface", 0)
-        return "%dx%d" % (s.getXResolution(), s.getYResolution())
+        return "%d x %d" % (s.getXResolution(), s.getYResolution())
     def getMusicPath(self): return ""
     def resetOptions(self, group):
         if int(group) != int(_C().TabGroupTypes.TABGROUP_GAME): return

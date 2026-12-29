@@ -39,5 +39,8 @@ struct Setup {
     int constant(const std::string& name, int otherwise) const;
 };
 const Setup& setup();
+/* The rules' own order of a kind ("TERRAINTYPE", "UNITTYPE"...): type names by index.
+ * Empty if the host did not say. */
+std::vector<std::string> setupTypes(const char* kind);
 
 } // namespace cv4engine

@@ -15,6 +15,8 @@ def _w(s):
     except:
         pass
 
+import time as _time0
+_T_BOOT = _time0.time()
 def _chk(s):
     # stage tracer: last value in ui_chk.txt = where the bootstrap hung
     try:
@@ -339,12 +341,14 @@ try:
         # And for the keys: InputTypes was the EXE's too.
         if not hasattr(C, 'InputTypes'):
             class _InputTypes(object): NO_INPUT = -1
-            _k = ['NONE', 'ESCAPE'] + [str(_i) for _i in range(10)] + [chr(65 + _i) for _i in range(26)]
-            _k += ['F%d' % _i for _i in range(1, 13)] + ['NUMPAD%d' % _i for _i in range(10)]
-            _k += ['MINUS', 'EQUALS', 'BACKSPACE', 'TAB', 'LBRACKET', 'RBRACKET', 'RETURN', 'LCONTROL', 'SEMICOLON', 'APOSTROPHE', 'GRAVE',
-                   'LSHIFT', 'BACKSLASH', 'COMMA', 'PERIOD', 'SLASH', 'RSHIFT', 'NUMPADSTAR', 'LALT', 'SPACE', 'CAPSLOCK', 'NUMLOCK', 'SCROLL',
-                   'NUMPADMINUS', 'NUMPADPLUS', 'NUMPADPERIOD', 'NUMPADEQUALS', 'NUMPADENTER', 'RCONTROL', 'NUMPADCOMMA', 'NUMPADSLASH', 'SYSRQ',
-                   'RALT', 'PAUSE', 'HOME', 'UP', 'PGUP', 'LEFT', 'RIGHT', 'END', 'DOWN', 'PGDN', 'INSERT', 'DELETE']
+            # In the order of the SDK's FInputDevice.h: the game counts keys the same way.
+            _k = ['NONE', 'ESCAPE'] + [str(_i) for _i in range(10)] + ['MINUS'] + [chr(65 + _i) for _i in range(26)]
+            _k += ['EQUALS', 'BACKSPACE', 'TAB', 'LBRACKET', 'RBRACKET', 'RETURN', 'LCONTROL', 'SEMICOLON', 'APOSTROPHE', 'GRAVE',
+                   'LSHIFT', 'BACKSLASH', 'COMMA', 'PERIOD', 'SLASH', 'RSHIFT', 'NUMPADSTAR', 'LALT', 'SPACE', 'CAPSLOCK']
+            _k += ['F%d' % _i for _i in range(1, 13)] + ['NUMLOCK', 'SCROLL'] + ['NUMPAD%d' % _i for _i in range(10)]
+            _k += ['NUMPADMINUS', 'NUMPADPLUS', 'NUMPADPERIOD', 'NUMPADEQUALS', 'AT', 'UNDERLINE', 'COLON', 'NUMPADENTER', 'RCONTROL',
+                   'VOLUMEDOWN', 'VOLUMEUP', 'NUMPADCOMMA', 'NUMPADSLASH', 'SYSRQ', 'RALT', 'PAUSE', 'HOME', 'UP', 'PGUP', 'LEFT',
+                   'RIGHT', 'END', 'DOWN', 'PGDN', 'INSERT', 'DELETE']
             for _i in range(len(_k)): setattr(_InputTypes, 'KB_' + _k[_i], _i)
             C.InputTypes = _InputTypes
         if not hasattr(_bi, 'InputTypes'): _bi.InputTypes = C.InputTypes
@@ -440,6 +444,11 @@ try:
     _iface_singleton = _Iface()
     # The main interface and the full-window screens are live models.
     if _mhdir not in sys.path: sys.path.insert(0, _mhdir)
+    # sys.path has over two hundred folders: answer "where is module X" from one listing.
+    try:
+        import cv4_import
+        cv4_import.install()
+    except: pass
     import cv4_hud_live, cv4_screens
     def _ScreenCls(*a):
         if a and a[0] == "MainInterface": return cv4_hud_live.MainScreen(*a)
@@ -529,8 +538,9 @@ try:
     except: pass
     out.append("shimmed EXE classes: %s" % _shimmed)
 
-    import cv4_popup, cv4_options
+    import cv4_popup, cv4_options, cv4_globe
     cv4_popup.install(C)
+    cv4_globe.install(C, _clog)
     cv4_options.install(C, _os.path.dirname(cv4_popup.__file__), _clog)
     import cv4_saves
     cv4_saves.install(C, _clog)
@@ -544,7 +554,8 @@ try:
     cv4_worldbuilder.install(C)
     import cv4_compat
     out.append("renewed: %d" % cv4_compat.renew(C))
-    out.append("--- mod imports ---")
+    import time as _time
+    out.append("--- mod imports --- (host parts took %.1f s)" % (_time.time() - _T_BOOT))
     # The original loads this one first (its PythonDbg.log). Scripts that import each other
     # in circles (BUG, Caveman2Cosmos) work in that order only.
     for mod in ['CvEventInterface', 'CvUtil', 'CvScreenEnums', 'CvScreensInterface',
@@ -552,7 +563,7 @@ try:
                 # last: the screens import it, and it imports the screens
                 'CvGameInterface']:
         try:
-            __import__(mod); out.append("  %-18s OK" % mod)
+            _t0 = _time.time(); __import__(mod); out.append("  %-18s OK  %.1f s" % (mod, _time.time() - _t0))
         except:
             ei = sys.exc_info(); out.append("  %-18s FAIL %s: %s" % (mod, ei[0].__name__, str(ei[1])[:160]))
 
@@ -565,8 +576,9 @@ try:
     try:
         import CvEventInterface as _CEI
         _em = _CEI.getEventManager()
+        _t0 = _time.time()
         if hasattr(_em, 'verifyLoaded'): _em.verifyLoaded(False)
-        out.append("  mod data init: cf set=%s" % (getattr(_em, 'cf', None) is not None))
+        out.append("  mod data init: cf set=%s  %.1f s" % (getattr(_em, 'cf', None) is not None, _time.time() - _t0))
     except:
         out.append("  mod data init FAIL %s" % str(sys.exc_info()[1])[:110])
     # These read the mod's data tables while they load.

@@ -31,6 +31,13 @@ struct ArtInfo
     std::string kfm;
     std::string shadowAttachNode;
     float       fScale = 1.0f;
+    /* Features with <TileArtType>TILE_ART_TYPE_HALF_TILING (ice): the models are
+     * one plot wide and stand on the CORNERS between plots. tiles[mask] lists the
+     * game paths to choose from where the plots round a corner that have the
+     * feature are `mask`: 1 north-west, 2 north-east, 4 south-east, 8 south-west.
+     * `nif` is empty then: no single model in the middle of a plot. */
+    std::vector<std::string> tiles[16];
+    bool tiled() const { for (const auto& t : tiles) if (!t.empty()) return true; return false; }
     std::string shadowNif;          /* <ShadowDef>: blob shadow quad (units) */
     float       shadowScale = 1.0f;
     std::string runLoop, runEnd;    /* units: what is heard while they move, and as they stop */
@@ -142,6 +149,13 @@ public:
     const EffectArt* effect(const std::string& type);
     /* CIV4AttachableInfos.xml: effects a model carries for good. */
     const EffectArt* attachable(const std::string& type);
+    /* CIV4PlotEffectInfos.xml (mods that have it): the model of the feature a
+     * plot effect is drawn as, by PLOT_EFFECT_X. Null if it has none. */
+    const EffectArt* plotEffect(const std::string& type) const;
+    /* A feature that is played like an effect instead of standing as a model:
+     * an animated one whose shapes turn to the camera (storm clouds, mist) or
+     * that is nothing but what hangs on it (flames). Null for all others. */
+    const EffectArt* featureEffect(int index) const;
 
     /* Bare-filename texture lookup. Matches retail Civ4's behaviour: NIFs
      * reference textures by filename only (e.g. "Trees_1024.dds") and the
@@ -168,7 +182,8 @@ public:
                                      int& outRotationDeg) const;
 
 private:
-    std::map<std::string, EffectArt> mEffects, mAttachables;
+    std::map<std::string, EffectArt> mEffects, mAttachables, mPlotEffects;
+    std::map<int, EffectArt> mFeatureEffects;
     std::map<std::string, bool> mEffectsFound;
     std::string clipNamed(const std::string& kfm, const char* word);
 

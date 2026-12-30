@@ -7,6 +7,8 @@
 #include <dear-imgui/imgui.h>
 #include "imgui/imgui.h"
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <functional>
 #include <math.h>
 #include <set>
@@ -62,15 +64,31 @@ static std::vector<std::string> split(const std::string& s, char sep)
     return out;
 }
 
+/* What the snapshot says besides the cities; read by the drawing thread. */
+static std::mutex gBarMu;
+static std::map<std::string, std::string> gBarArt;       /* INTERFACE_CITY_BAR_... -> game path */
+static std::atomic<unsigned> gBarArtSeq{0};
+static std::atomic<uint64_t> gBarbarians{0};             /* one bit per player */
+
+bool cityBarbarian(int player) { return player >= 0 && player < 64 && (gBarbarians.load() >> player & 1) != 0; }
+
 std::vector<CityInfo> parseCities(const char* text, size_t len)
 {
     std::vector<CityInfo> out;
-    std::map<std::string, std::string> types;
+    std::map<std::string, std::string> types, art;
+    uint64_t barbarians = 0;
+    bool told = false;
     std::vector<std::pair<int, int>> walls;
     for (const std::string& line : split(std::string(text, len), '\n')) {
         const std::vector<std::string> f = split(line, '\t');
         if (f[0] == "B" && f.size() >= 3) { types[f[1]] = f[2]; continue; }
         if (f[0] == "W" && f.size() >= 3) { walls.push_back({atoi(f[1].c_str()), atoi(f[2].c_str())}); continue; }
+        if (f[0] == "A" && f.size() >= 3) { art[f[1]] = f[2]; told = true; continue; }
+        if (f[0] == "K" && f.size() >= 2) {
+            told = true;
+            for (const std::string& p : split(f[1], ',')) if (!p.empty() && atoi(p.c_str()) >= 0 && atoi(p.c_str()) < 64) barbarians |= 1ull << atoi(p.c_str());
+            continue;
+        }
         if (f[0] != "C" || f.size() < 16) continue;
         CityInfo c;
         c.x = atoi(f[1].c_str());     c.y = atoi(f[2].c_str());
@@ -78,6 +96,8 @@ std::vector<CityInfo> parseCities(const char* text, size_t len)
         c.pop = atoi(f[5].c_str());
         const int fl = atoi(f[6].c_str());
         c.own = fl & 1; c.capital = fl & 2; c.atWar = fl & 4; c.greatWall = fl & 8;
+        c.star = fl & 16; c.selected = fl & 32;
+        if (f.size() > 16) c.icons = f[16]; else c.star = c.capital;      /* an old scene file */
         c.growth = atoi(f[7].c_str());
         c.era = f[8]; c.style = f[9];
         int a[3];
@@ -91,6 +111,11 @@ std::vector<CityInfo> parseCities(const char* text, size_t len)
         out.push_back(std::move(c));
     }
     for (const auto& w : walls) for (CityInfo& c : out) if (c.x == w.first && c.y == w.second) c.greatWall = true;
+    if (told) {
+        gBarbarians = barbarians;
+        std::lock_guard<std::mutex> lk(gBarMu);
+        if (art != gBarArt) { gBarArt = art; ++gBarArtSeq; }
+    }
     return out;
 }
 
@@ -228,8 +253,10 @@ bool CityRenderer::add(Bake& b, const std::string& file, const std::string& node
             for (size_t i = 0; i < pm.v.size(); i += 8) { lo = std::min(lo, pm.v[i]); hi = std::max(hi, pm.v[i]); }
     const float sx = hi > lo ? length / (hi - lo) : s, mid = hi > lo ? 0.5f * (lo + hi) : 0.0f;
     for (const PMesh& pm : *mod) {
-        /* Vines and stalks are blended too, but only shadows lie flat. */
-        const bool shadow = pm.blend && (how == Bake::Upright || (how == Bake::Bend && pm.height < 6.0f));
+        /* Houses, vines and stalks are marked as blended too (nearly every city
+         * model is), but only shadows lie flat. A house taken for a shadow is
+         * drawn without depth, and its real shadow then lands on top of it. */
+        const bool shadow = pm.blend && (how == Bake::Upright || how == Bake::Bend) && pm.height < 6.0f;
         const int kind = how == Bake::Paving || how == Bake::Flat ? 0 : shadow ? 1 : 2;
         Bake::Group& grp = b.groups[{ kind, pm.texture }];
         grp.ref = std::max(grp.ref, kind == 2 && pm.blend ? std::max(0.4f, pm.alphaRef) : pm.alphaRef);
@@ -240,7 +267,9 @@ bool CityRenderer::add(Bake& b, const std::string& file, const std::string& node
             const float lx = (q[0] - mid) * sx, ly = q[1] * s;
             v.x = ox + lx * cr - ly * sr;
             v.z = oz + lx * sr + ly * cr;
-            v.y = (how == Bake::Upright && !shadow ? gy : ground.at(v.x, v.z)) + q[2] * sz;
+            /* Ice is modelled round height 0, its skirt reaching under the sea. */
+            v.y = (how == Bake::Afloat ? 0.0f
+                   : how == Bake::Upright && !shadow ? gy : ground.at(v.x, v.z)) + q[2] * sz;
             v.nx = q[3] * cr - q[4] * sr; v.nz = q[3] * sr + q[4] * cr; v.ny = q[5];
             v.abgr = pm.colour[i]; v.u = q[6]; v.v = q[7];
             grp.v.push_back(v);
@@ -642,8 +671,20 @@ void CityRenderer::drawBar(const CityInfo& c, const Colours& col, float sx, floa
         dl->AddText(font, px, p, ink, s.c_str());
     };
 
-    image(c.capital ? "Art/Interface/CityBar/CityBar_Glow.dds" : "Art/Interface/CityBar/CityBar_Glow_no_star.dds",
-          -110.5f, -54.6f, 140.0f, 24.7f, rgb(col.primary, 1));
+    /* The pictures are those the mod's CIV4ArtDefines_Interface.xml names. */
+    static std::map<std::string, std::string> art;
+    static unsigned artSeq = ~0u;
+    if (artSeq != gBarArtSeq.load()) { std::lock_guard<std::mutex> lk(gBarMu); art = gBarArt; artSeq = gBarArtSeq.load(); }
+    auto artOf = [&](const char* key, const char* usual) {
+        const auto it = art.find(key);
+        return it != art.end() && !it->second.empty() ? it->second.c_str() : usual; };
+
+    /* The glow marks the cities picked on the map (CvDLLInterfaceIFaceBase::isCitySelected);
+     * otherwise the bar is plain. Its colour, the owner's, is a guess. */
+    if (c.selected)
+        image(c.star ? artOf("INTERFACE_CITY_BAR_CAPITAL_GLOW", "Art/Interface/CityBar/CityBar_Glow.dds")
+                     : artOf("INTERFACE_CITY_BAR_REGULAR_GLOW", "Art/Interface/CityBar/CityBar_Glow_no_star.dds"),
+              -110.5f, -54.6f, 140.0f, 24.7f, rgb(col.primary, 1));
     const float back[3] = { c.atWar ? 0.5f : 0.0f, 0, 0 };
     dl->AddRectFilled(pt(-70.6f, 0), pt(109.9f, -32), rgb(back, 0.5f));
     if (c.own) {
@@ -666,13 +707,23 @@ void CityRenderer::drawBar(const CityInfo& c, const Colours& col, float sx, floa
     /* CvCity::getCityBillboardSizeIconColors */
     static const float grow[3] = { 0.73f, 1, 0.73f }, shrink[3] = { 1, 0.73f, 0.73f }, still[3] = { 0.83f, 0.83f, 0.83f };
     const float* dot = !c.own ? col.primary : c.growth > 0 ? grow : c.growth < 0 ? shrink : still;
-    image("Art/Interface/CityBar/CityBar_Circle.tga", -102.6f, -48, -38.6f, 16, rgb(dot, 1));
+    /* A star city (the capital) has its size in a star instead of the circle. */
+    image(c.star ? artOf("INTERFACE_CITY_BAR_CAPITAL_TEXTURE", "Art/Interface/CityBar/CityBar_Star.tga")
+                 : artOf("INTERFACE_CITY_BAR_REGULAR_TEXTURE", "Art/Interface/CityBar/CityBar_Circle.tga"),
+          -102.6f, -48, -38.6f, 16, rgb(dot, 1));
     text(std::to_string(c.pop), -70.6f, -15.5f, 23, 21, c.own ? IM_COL32(0, 0, 0, 255) : rgb(col.secondary, 1), false);
 
     /* The strips inside the black frame are 12.8 and 13.5 units high. */
     const float room = 136.0f;
     text(c.name, 20.0f, -8.3f, 12.5f, room, IM_COL32_WHITE, true);
     text(c.production, 20.0f, -23.4f, 12.5f, room, IM_COL32_WHITE, true);
+    /* IconTextMarkerTop of the model, (-0.1, 20): the row of icons and numbers over
+     * the bar (defence, trade, religions, ...), as the DLL wrote it. The markers
+     * are 8.7 above the middle of their line. */
+    if (!c.icons.empty() && 12.5f * k >= 6.0f) {
+        const ImVec2 at = pt(1.6f, 11.3f);
+        liveHudDrawText(c.icons, at.x, at.y, 12.5f * k);
+    }
     if (c.own) {
         dl->AddCircleFilled(pt(109.6f, -15.9f), 15.0f * k, IM_COL32(20, 20, 28, 255), 32);
         /* ",picture,sheet,column,row": the sheet's 64 pixel cell counts, the
@@ -695,9 +746,10 @@ void CityRenderer::drawBar(const CityInfo& c, const Colours& col, float sx, floa
                 u0 = ImVec2((x - 1.f) / cols, (y - 1.f) / rows); u1 = ImVec2((float)x / cols, (float)y / rows);
             }
         }
-        image(b.empty() ? "Art/Interface/Buttons/Builds/NO_PRODUCTION.dds" : b.c_str(),
+        image(b.empty() ? artOf("INTERFACE_BUTTONS_NOPRODUCTION", "Art/Interface/Buttons/Builds/NO_PRODUCTION.dds") : b.c_str(),
               95.5f, -30.0f, 123.8f, -1.7f, IM_COL32_WHITE, 14.0f, u0, u1);
-        image("Art/Interface/CityBar/ProductionIconBevel.tga", 93.3f, -32.2f, 126, 0.5f, IM_COL32_WHITE);
+        image(artOf("INTERFACE_CITY_BAR_PRODUCTION_ICON_BEVEL", "Art/Interface/CityBar/ProductionIconBevel.tga"),
+              93.3f, -32.2f, 126, 0.5f, IM_COL32_WHITE);
     }
 }
 

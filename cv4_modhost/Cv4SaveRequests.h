@@ -52,6 +52,22 @@ inline int setting(const char* key, int preset)
     return (int)GetPrivateProfileIntA("CONFIG", key, preset, p.c_str());
 }
 
+/* "CheatCode = chipotle" in the original's settings file turns the testing keys on
+ * (Ctrl+Z shows the whole map; the mod's own keys, such as auto play, follow).
+ * CV4_CHEATS=1 does the same for tests, which have no settings file. */
+inline bool cheatCode()
+{
+    if (const char* e = getenv("CV4_CHEATS")) return atoi(e) != 0;
+    if (getenv("CV4_SAVE_DIR")) return false;
+    std::string p = folder();
+    const size_t cut = p.rfind("\\Saves\\");
+    if (cut == std::string::npos) return false;
+    p = p.substr(0, cut) + "\\CivilizationIV.ini";
+    char b[64] = { 0 };
+    GetPrivateProfileStringA("CONFIG", "CheatCode", "", b, sizeof b, p.c_str());
+    return lstrcmpiA(b, "chipotle") == 0;
+}
+
 } /* namespace cv4saves */
 
 /* What the DLL asks of the EXE's engine and this host answers itself. */

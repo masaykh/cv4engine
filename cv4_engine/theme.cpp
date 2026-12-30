@@ -428,11 +428,13 @@ float Theme::number(const std::string& s, const std::string& prop, float otherwi
     return v && v->tokens.size() == 1 && v->tokens[0].kind == 'd' ? (float)atof(v->tokens[0].s.c_str()) : otherwise;
 }
 
-void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, float w, float h, float solid)
+void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, float w, float h, float solid, int only, uint32_t tint)
 {
     auto thin = [&](ImU32 c) { return (c & 0x00ffffffu) | ((ImU32)((c >> 24) * solid + 0.5f) << 24); };
     if (!skin || w <= 0 || h <= 0) return;
+    int layer = -1;
     for (const ThemeLayer& l : *skin) {
+        if (++layer != only && only >= 0) continue;
         const float x0 = x + l.indent[0], y0 = y + l.indent[1], x3 = x + w - l.indent[2], y3 = y + h - l.indent[3];
         if (x3 <= x0 || y3 <= y0) continue;
         if (l.center == ThemeLayer::Color)
@@ -460,7 +462,7 @@ void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, 
             /* Stretched pieces must not pick up their neighbours. */
             if (bx - ax > u1 - u0 && u1 - u0 > 1) { u0 += 0.5f; u1 -= 0.5f; }
             if (by - ay > v1 - v0 && v1 - v0 > 1) { v0 += 0.5f; v1 -= 0.5f; }
-            dl->AddImage(id, ImVec2(ax * k, ay * k), ImVec2(bx * k, by * k), ImVec2(u0 / tw, v0 / th), ImVec2(u1 / tw, v1 / th), thin(l.tint));
+            dl->AddImage(id, ImVec2(ax * k, ay * k), ImVec2(bx * k, by * k), ImVec2(u0 / tw, v0 / th), ImVec2(u1 / tw, v1 / th), thin(tint ? tint : l.tint));
         };
         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
             if (((l.off & 1) && c == 0 && r == 1) || ((l.off & 2) && r == 0 && c == 1) || ((l.off & 4) && c == 2 && r == 1) || ((l.off & 8) && r == 2 && c == 1)) continue;

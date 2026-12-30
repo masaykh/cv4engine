@@ -7,6 +7,7 @@
  * draws it from Chunk::goals. */
 #pragma once
 #include "city_renderer.h"
+#include "effects.h"
 #include "cv4_ipc.h"
 #include <memory>
 #include <string>
@@ -26,6 +27,9 @@ struct PlotList
     std::vector<Plot> plots;
     std::map<int, std::string> improvements, bonuses;     /* index -> XML type */
     std::map<int, Owner> owners;                          /* -1 = unclaimed land */
+    std::map<int, std::string> effects;                   /* index -> PLOT_EFFECT_X */
+    std::vector<std::pair<int, int>> effectPlots;         /* plot, effect index */
+    std::vector<int> enemies;                             /* plots where an enemy stands on the player's land */
 };
 PlotList parsePlots(const char* text, size_t len);
 
@@ -55,6 +59,10 @@ public:
     const std::vector<const Chunk*>& visible() const { return mVisible; }
     void draw(const Chunk& c, bgfx::ProgramHandle prog, bgfx::UniformHandle sampler) { mPieces->draw(c.mesh, prog, sampler); }
 
+    /* Plot effects (a mod's flames, mists, haunted lands) of the plots the last
+     * update() saw: each plays its feature's model for as long as this is called. */
+    void holdEffects(Effects& fx, ArtDb& art, const TerrainHeight& ground);
+
     /* True when the layout already shows it, so the fixed model must not. */
     bool showsImprovement(int plot) const { return plot < (int)mShown.size() && (mShown[(size_t)plot] & 1); }
     bool showsBonus(int plot)       const { return plot < (int)mShown.size() && (mShown[(size_t)plot] & 2); }
@@ -67,10 +75,24 @@ private:
 
     CityRenderer* mPieces = nullptr;
     CityLayout    mLayout;
-    std::shared_ptr<const PlotList> mList;
+    std::shared_ptr<const PlotList> mList, mEffectList;     /* the second keeps mEffects' names alive */
     std::unordered_map<int, Chunk>  mChunks;
     std::vector<uint8_t>            mShown;     /* 1 improvement, 2 bonus */
     std::vector<const Chunk*>       mVisible;
+    /* Features that tile on the corners between plots (ice), baked like the rest. */
+    static constexpr int kTileChunk = 8;
+    void updateTiles(const std::vector<cv4_plot_snap>& map, int gridW, int gridH, const TerrainHeight& ground,
+                     const std::function<bool(int x, int y)>& seen);
+    std::unordered_map<int, Chunk>  mTileChunks;
+    std::vector<uint8_t>            mTiling;    /* by feature index: 1 = tiles on corners */
+    std::vector<const EffectArt*>   mPlayed;    /* by feature index: played as an effect, or null */
+    bool                            mAnyPlayed = false, mPlayedKnown = false;
+    bool                            mAnyTiling = false;
+    size_t                          mTileMap = 0;
+    int                             mTileFrame = 0;
+    struct EffectAt { int plot; float x, z; const std::string* type; const EffectArt* art = nullptr; };
+    std::vector<EffectAt>           mEffects;   /* in view */
+    std::vector<EffectAt>           mEnemies;   /* in view; no type */
     int mFrame = 0;
 };
 

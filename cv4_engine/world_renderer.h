@@ -76,6 +76,12 @@ public:
     void setRaisedTerrainIndices(int peakIdx, int hillIdx);
     /* The layer that shows each kind of ground (256 of them). Default: its own number. */
     void setTerrainLayers(const std::vector<uint8_t>& of) { if (of != mLayerOf) { mLayerOf = of; mMeshKey.clear(); } }
+    /* The average colour (r, g, b) of a kind of ground as drawn, of the peaks' cover
+     * (-1) or the hills' (-2); null if there is none. The small map paints with it. */
+    const float* groundTint(int terrain) const {
+        const int l = terrain == -1 ? mPeakIdx : terrain == -2 ? mHillIdx : terrain < 0 || terrain > 255 ? -1
+                    : mLayerOf.size() == 256 ? mLayerOf[(size_t)terrain] : terrain;
+        return l >= 0 && l < kMaxTerrains ? &mTerrainTintUniform[l * 4] : nullptr; }
 
     /* Rebuild the intersection-quad mesh from the plot snapshot. */
     void buildMesh(uint16_t gridWidth, uint16_t gridHeight,

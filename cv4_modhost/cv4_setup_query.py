@@ -196,6 +196,31 @@ def dump_setup(path):
         return [playable and 1 or 0, ai and 1 or 0,
                 ','.join(leaders), style, short]
 
+    # The traits' short names, as the original's Custom Game shows them behind a
+    # leader: "Phi/Spi". None: "" (the mod's "Random Good Leader []").
+    ntraits = _safe(lambda: gc.getNumTraitInfos(), 0) or 0
+    short = {}
+    def trait_short(t):
+        if not short.has_key(t):
+            info = gc.getTraitInfo(t)
+            s = _safe(lambda: info.getShortDescription(), None)
+            if isinstance(s, basestring) and s[:4] == 'TXT_':      # some rules hand out the key
+                from CvPythonExtensions import CyTranslator
+                key = s
+                s = _safe(lambda: CyTranslator().getText(key, ()), None)
+                if not s or s[:4] == 'TXT_': s = None
+            if not isinstance(s, basestring) or not s:
+                s = _safe(lambda: info.getDescription(), '') or ''
+            short[t] = s
+        return short[t]
+    def leader_extra(info, i):
+        names = []
+        for t in range(ntraits):
+            if _safe(lambda: info.hasTrait(t), False):
+                s = _safe(lambda: trait_short(t), '')
+                if s: names.append(_clean(s))
+        return ['/'.join(names)]
+
     def world_extra(info, i):
         return [_safe(lambda: info.getGridWidth(), 0) or 0,
                 _safe(lambda: info.getGridHeight(), 0) or 0,
@@ -206,7 +231,7 @@ def dump_setup(path):
                 _safe(lambda: info.getVisible(), True) and 1 or 0]
 
     _simple_section(out, 'CIV',       gc.getNumCivilizationInfos, gc.getCivilizationInfo, civ_extra)
-    _simple_section(out, 'LEADER',    gc.getNumLeaderHeadInfos,   gc.getLeaderHeadInfo)
+    _simple_section(out, 'LEADER',    gc.getNumLeaderHeadInfos,   gc.getLeaderHeadInfo, leader_extra)
     _simple_section(out, 'HANDICAP',  gc.getNumHandicapInfos,     gc.getHandicapInfo)
     _simple_section(out, 'WORLDSIZE', gc.getNumWorldInfos,        gc.getWorldInfo, world_extra)
     _simple_section(out, 'CLIMATE',   gc.getNumClimateInfos,      gc.getClimateInfo)

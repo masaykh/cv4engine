@@ -35,6 +35,10 @@ Shift+Enter ends it at once, F1 and up open the advisors, Esc the menu). Besides
 |---|---|
 | wheel | zoom |
 | arrow keys | move the camera |
+| middle mouse button | centre on the selected unit; leave the city screen |
+| left and right button together | drag the map |
+| right button held | shows the path; the units go where it is let go |
+| Ctrl+Tab | event log |
 | click on the small map | go there |
 | Ctrl+W | WorldBuilder (single player) |
 | Shift+F5, Shift+F8 | quick save, quick load |
@@ -49,6 +53,10 @@ their own, so they do not replace those of the original game. Keep a copy of a s
 that matters to you. `CV4_SAVE_DIR` names another folder.
 
 Settings are in `cv4_options.txt` beside the program.
+
+`CheatCode = chipotle` in the original's `CivilizationIV.ini` turns on the testing
+keys, as in the original: Ctrl+Z shows the whole map, and a mod's own testing keys
+work (in *Ashes of Erebus* Ctrl+Shift+Z for auto play).
 
 ## Problems
 

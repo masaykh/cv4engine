@@ -386,8 +386,12 @@ std::string startAction(bool hotseat)
 struct Named { std::vector<std::string> names; std::vector<int> index; int at(int v) const { for (size_t i = 0; i < index.size(); ++i) if (index[i] == v) return (int)i; return 0; } };
 Named civs(bool person)
 {
+    /* By name, as the original lists them: a mod's "@Random (by Alignment)" counts on it. */
+    std::vector<std::pair<std::string, int>> all;
+    for (const SetupRow& r : setup().rows("CIV")) if (r.num(person ? 0 : 1)) all.push_back({r.extra.size() > 4 && !r.extra[4].empty() ? r.extra[4] : r.desc, r.index});
+    std::stable_sort(all.begin(), all.end(), [](const std::pair<std::string, int>& a, const std::pair<std::string, int>& b) { return a.first < b.first; });
     Named n; n.names.push_back("Random"); n.index.push_back(-1);
-    for (const SetupRow& r : setup().rows("CIV")) if (r.num(person ? 0 : 1)) { n.names.push_back(r.extra.size() > 4 && !r.extra[4].empty() ? r.extra[4] : r.desc); n.index.push_back(r.index); }
+    for (const auto& a : all) { n.names.push_back(a.first); n.index.push_back(a.second); }
     return n;
 }
 Named leaders(int civ)
@@ -411,16 +415,17 @@ std::set<int> leadersOf(const SetupRow& civ)
     for (size_t p = 0; p < l.size();) { of.insert(atoi(l.c_str() + p)); p = l.find(',', p); if (p == std::string::npos) break; ++p; }
     return of;
 }
-/* Every leader of the civilizations a person or the AI may have, by name. */
+/* Every leader of the civilizations a person or the AI may have, as the original shows them:
+ * in the order of the mod's XML (which puts its "Random Good / Neutral / Evil Leader" first)
+ * and with the traits behind the name. */
 Named allLeaders(bool person)
 {
     std::set<int> of;
     for (const SetupRow& r : setup().rows("CIV")) if (r.num(person ? 0 : 1)) of.merge(leadersOf(r));
-    std::vector<std::pair<std::string, int>> all;
-    for (int i : of) if (const SetupRow* r = setup().row("LEADER", i)) all.push_back({r->desc, i});
-    std::sort(all.begin(), all.end());
     Named n; n.names.push_back("Random"); n.index.push_back(-1);
-    for (const auto& a : all) { n.names.push_back(a.first); n.index.push_back(a.second); }
+    for (int i : of) if (const SetupRow* r = setup().row("LEADER", i)) {
+        n.names.push_back(r->desc + (r->extra.empty() ? "" : " [" + r->extra[0] + "]")); n.index.push_back(i);
+    }
     return n;
 }
 bool anyLeader()
@@ -474,7 +479,8 @@ void drawCustom(bool hotseat)
     const float top = 42, split = floorf(H * 0.42f);
     const float s = ui.scrollBegin("players", 10, top, W - 20, split - top, game.slots.size() * 42.0f);
     const float iw = ui.cx1 - ui.cx0 - 4;
-    const float cw[5] = {iw * 0.225f, iw * 0.135f, iw * 0.18f, iw * 0.30f, iw * 0.14f};
+    /* The original's columns: who, team, leader (wide: it carries the traits), civilization, difficulty. */
+    const float cw[5] = {iw * 0.225f, iw * 0.135f, iw * 0.34f, iw * 0.135f, iw * 0.14f};
     std::vector<std::string> teams; for (size_t i = 0; i < game.slots.size(); ++i) teams.push_back("Team " + std::to_string(i + 1));
     std::vector<std::string> hcaps; std::vector<int> hidx; for (const SetupRow& r : setup().rows("HANDICAP")) { hcaps.push_back(r.desc); hidx.push_back(r.index); }
     /* "Unrestricted Leaders" may have been taken back. */
@@ -917,6 +923,7 @@ void open(const std::string& a)
     if (a == "load") listSaves();
     if (a == "mods") listMods();
     if (a == "playnow") g_step = 0;
+    if (a == "settings") settingsReload();                 /* a game may have changed them */
     g_page = a;
     /* A person at every hot seat, but only one in the other games. */
     if (a == "hotseat") { if (game.slots.size() > 1) game.slots[1].who = 0; }
@@ -1031,6 +1038,9 @@ bool menuStatus(float W, float H, bool error, const std::string& message, std::s
     sound = g_sound;
     return back;
 }
+
+/* A game is on: leaving it leads to the first page, not to where the game was set up. */
+void menuHome() { g_page = g_from = "main"; ui.list.id.clear(); }
 
 bool menuEscape()
 {

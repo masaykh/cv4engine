@@ -22,7 +22,9 @@ void main()
     v_fogUv = (world.xz - u_fogMap.xy) * u_fogMap.zw;
     if (u_ground.x > 0.5) {
         vec2 uv = ((world.xz - u_groundMap.xy) * u_groundMap.z + 0.5) / u_groundSize.xy;
-        world.y += texture2DLod(s_height, uv, 0.0).x;
+        /* Not below the water (height 0): what stands on a sea plot stands on the water,
+         * not on the sea floor, where it would show through as a dark patch. */
+        world.y += max(texture2DLod(s_height, uv, 0.0).x, 0.0);
     }
     if (u_ground.y > 0.0) {
         vec3 eye = mul(u_invView, vec4(0.0, 0.0, 0.0, 1.0)).xyz;

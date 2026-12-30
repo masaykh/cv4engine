@@ -1,5 +1,10 @@
 #include "plot_renderer.h"
 #include "asset_roots.h"
+#include "nif_release.h"
+#include <niflib.h>
+#include <obj/NiAVObject.h>
+#include <obj/NiStringExtraData.h>
+#include <map>
 #include "view_math.h"
 #include <algorithm>
 #include <chrono>
@@ -30,6 +35,15 @@ PlotList parsePlots(const char* text, size_t len)
         } else if (kind == "O") {
             int i; PlotList::Owner o;
             if (f >> i >> o.era >> o.style) out.owners[i] = o;
+        } else if (kind == "E") {
+            int i; std::string t;
+            if (f >> i >> t) out.effects[i] = t;
+        } else if (kind == "G") {
+            int at;
+            if (f >> at) out.enemies.push_back(at);
+        } else if (kind == "X") {
+            int at, e;
+            if (f >> at >> e) out.effectPlots.push_back({ at, e });
         } else if (kind == "P") {
             PlotList::Plot p; int fl = 0;
             if (!(f >> p.index >> p.improvement >> p.bonus >> p.owner >> fl >> p.yield)) continue;
@@ -59,6 +73,39 @@ void PlotRenderer::update(const std::shared_ptr<const PlotList>& list, const std
                           const std::function<bool(int, int)>& seen, double budgetMs)
 {
     mVisible.clear();
+    mEffects.clear();
+    if (list && gridW > 0 && map.size() == (size_t)gridW * gridH)
+        for (const auto& e : list->effectPlots) {
+            auto it = list->effects.find(e.second);
+            if (it == list->effects.end() || e.first < 0 || e.first >= (int)map.size()) continue;
+            const int x = e.first % gridW, y = e.first / gridW;
+            if (seen(x, y)) mEffects.push_back({ e.first, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, &it->second });
+        }
+    /* Features that are played, not built: storm clouds, mists, flames. */
+    if (!mPlayedKnown && mPieces && mPieces->art()) {
+        mPlayedKnown = true;
+        ArtDb* art = mPieces->art();
+        for (size_t i = 0; i < art->featureCount(); ++i) {
+            mPlayed.push_back(art->featureEffect((int)i));
+            mAnyPlayed |= mPlayed.back() != nullptr;
+        }
+    }
+    if (mAnyPlayed && gridW > 0 && map.size() == (size_t)gridW * gridH)
+        for (size_t i = 0; i < map.size(); ++i) {
+            const uint8_t f = map[i].feature;
+            if (f >= mPlayed.size() || !mPlayed[f]) continue;
+            const int x = (int)i % gridW, y = (int)i / gridW;
+            if (seen(x, y)) mEffects.push_back({ (int)i, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, nullptr, mPlayed[f] });
+        }
+    mEnemies.clear();
+    if (list && gridW > 0 && map.size() == (size_t)gridW * gridH)
+        for (int at : list->enemies) {
+            if (at < 0 || at >= (int)map.size()) continue;
+            const int x = at % gridW, y = at / gridW;
+            if (seen(x, y)) mEnemies.push_back({ at, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, nullptr });
+        }
+    mEffectList = list;
+    updateTiles(map, gridW, gridH, ground, seen);
     if (!list || !mLayout.loaded() || gridW <= 0 || map.size() != (size_t)gridW * gridH) return;
     ++mFrame;
     const int chunksX = (gridW + kChunk - 1) / kChunk;
@@ -88,6 +135,78 @@ void PlotRenderer::update(const std::shared_ptr<const PlotList>& list, const std
         if (c.age == 0 || (mFrame + kv.first) % 16 == 0) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms <= budgetMs) { build(c, *mList, map, gridW, gridH, ground); c.age = 1; }
+        }
+        mVisible.push_back(&c);
+    }
+}
+
+void PlotRenderer::updateTiles(const std::vector<cv4_plot_snap>& map, int gridW, int gridH,
+                               const TerrainHeight& ground, const std::function<bool(int, int)>& seen)
+{
+    ArtDb* art = mPieces ? mPieces->art() : nullptr;
+    if (!art || gridW <= 0 || gridH <= 0 || map.size() != (size_t)gridW * gridH) return;
+    if (mTiling.empty()) {
+        mTiling.assign(std::max<size_t>(1, art->featureCount()), 0);
+        for (size_t i = 0; i < art->featureCount(); ++i)
+            if (const ArtInfo* f = art->feature((int)i)) if (f->tiled()) { mTiling[i] = 1; mAnyTiling = true; }
+    }
+    if (!mAnyTiling) return;
+    ++mTileFrame;
+    if (mTileMap != map.size()) {
+        for (auto& kv : mTileChunks) CityRenderer::destroy(kv.second.mesh);
+        mTileChunks.clear();
+        mTileMap = map.size();
+    }
+    auto tiles = [&](int x, int y) -> int {         /* the tiling feature of a plot, or -1 */
+        if (x < 0 || y < 0 || x >= gridW || y >= gridH) return -1;
+        const uint8_t f = map[(size_t)y * gridW + x].feature;
+        return f < mTiling.size() && mTiling[f] ? (int)f : -1;
+    };
+    /* A plot's feature reaches the chunks of its four corners. */
+    const int across = gridW / kTileChunk + 1;
+    std::vector<int> wanted;
+    for (int y = 0; y < gridH; ++y)
+        for (int x = 0; x < gridW; ++x) {
+            if (tiles(x, y) < 0 || !seen(x, y)) continue;
+            for (int k = 0; k < 4; ++k) {
+                const int id = (y + (k >> 1)) / kTileChunk * across + (x + (k & 1)) / kTileChunk;
+                if (std::find(wanted.begin(), wanted.end(), id) == wanted.end()) wanted.push_back(id);
+            }
+        }
+    for (int id : wanted) {
+        Chunk& c = mTileChunks[id];
+        if (c.age == 0 || (mTileFrame + id) % 16 == 0) {
+            /* Corner (cx, cy) is the south-west corner of plot (cx, cy). */
+            struct Piece { int cx, cy, feature, mask; };
+            std::vector<Piece> pieces;
+            const int x0 = id % across * kTileChunk, y0 = id / across * kTileChunk;
+            for (int cy = y0; cy < y0 + kTileChunk && cy <= gridH; ++cy)
+                for (int cx = x0; cx < x0 + kTileChunk && cx <= gridW; ++cx) {
+                    const int round[4] = { tiles(cx - 1, cy), tiles(cx, cy), tiles(cx, cy - 1), tiles(cx - 1, cy - 1) };   /* NW NE SE SW */
+                    for (int a = 0; a < 4; ++a) {
+                        if (round[a] < 0) continue;
+                        bool first = true;
+                        for (int b = 0; b < a; ++b) first &= round[b] != round[a];
+                        if (!first) continue;
+                        int mask = 0;
+                        for (int b = 0; b < 4; ++b) if (round[b] == round[a]) mask |= 1 << b;
+                        pieces.push_back({ cx, cy, round[a], mask });
+                    }
+                }
+            std::string key((const char*)pieces.data(), pieces.size() * sizeof(Piece));
+            if (c.age == 0 || key != c.key) {
+                c.key = key; c.age = 1;
+                CityRenderer::Bake bake;
+                for (const Piece& p : pieces) {
+                    const ArtInfo* f = art->feature(p.feature);
+                    const std::vector<std::string>& files = f->tiles[p.mask];
+                    if (files.empty()) continue;
+                    const uint32_t pick = 2654435761u * (uint32_t)(p.cy * (gridW + 1) + p.cx + 1) >> 16;
+                    mPieces->add(bake, files[pick % files.size()], "", -0.5f * gridW + p.cx, -0.5f * gridH + p.cy,
+                                 0.0f, f->fScale / kUnitsPerPlot, CityRenderer::Bake::Afloat, ground);
+                }
+                CityRenderer::upload(bake, c.mesh);
+            }
         }
         mVisible.push_back(&c);
     }
@@ -187,10 +306,97 @@ void PlotRenderer::build(Chunk& c, const PlotList& list, const std::vector<cv4_p
     CityRenderer::upload(bake, c.mesh);
 }
 
+/* What a model carries for good: the "ATTACH:<node>:<ATTACHABLE_X>" lines in its
+ * properties, with the node's place in the art's own units. A plot effect's
+ * model may be nothing else (the flames). */
+namespace {
+struct Hung { std::string type; float x, y, z; };
+const std::vector<Hung>& hungOn(const std::string& nif)
+{
+    using namespace Niflib;
+    static std::map<std::string, std::vector<Hung>> known;
+    auto it = known.find(nif);
+    if (it != known.end()) return it->second;
+    std::vector<Hung>& out = known[nif];
+    try {
+        std::vector<NiObjectRef> blocks = ReadNifList(nif);
+        const NifRelease release(blocks);
+        for (const NiObjectRef& o : blocks) {
+            NiStringExtraDataRef x = DynamicCast<NiStringExtraData>(o);
+            if (!x) continue;
+            std::istringstream lines(x->GetData());
+            for (std::string s; std::getline(lines, s); ) {
+                while (!s.empty() && (unsigned char)s.back() <= ' ') s.pop_back();
+                const size_t b = s.compare(0, 7, "ATTACH:") == 0 ? s.find(':', 7) : std::string::npos;
+                if (b == std::string::npos) continue;
+                const std::string node = s.substr(7, b - 7);
+                Hung h{ s.substr(b + 1), 0, 0, 0 };
+                for (const NiObjectRef& q : blocks) {
+                    NiAVObjectRef av = DynamicCast<NiAVObject>(q);
+                    if (!av || av->GetName() != node) continue;
+                    const Vector3 p = av->GetWorldTransform().GetTranslation();
+                    h.x = p.x; h.y = p.y; h.z = p.z;
+                    break;
+                }
+                out.push_back(h);
+            }
+        }
+    } catch (const std::exception& e) { fprintf(stderr, "[plot] %s: %s\n", nif.c_str(), e.what()); }
+    return out;
+}
+}
+
+void PlotRenderer::holdEffects(Effects& fx, ArtDb& art, const TerrainHeight& ground)
+{
+    /* The original's mark under an enemy on the player's land: two red crescents
+     * turning on the ground (the EXE plays EFFECT_ENEMY_GLOW_UNIT on the unit). */
+    if (!mEnemies.empty())
+        if (const EffectArt* glow = art.effect("EFFECT_ENEMY_GLOW_UNIT")) {
+            static EffectArt onLand, onWater;
+            if (onLand.nif != glow->nif) { onLand = onWater = *glow; onLand.drape = true; }
+            for (const EffectAt& e : mEnemies) {
+                const bool wet = ground.ground(e.x, e.z) < TerrainHeight::kWater;
+                EffectPlace at;
+                at.x = e.x; at.z = e.z; at.y = ground.at(e.x, e.z);
+                fx.hold((wet ? "enemysea" : "enemy") + std::to_string(e.plot), wet ? onWater : onLand, at);
+            }
+        }
+    for (const EffectAt& e : mEffects) {
+        const EffectArt* a = e.art ? e.art : art.plotEffect(*e.type);
+        if (!a) continue;
+        EffectPlace at;
+        at.x = e.x; at.z = e.z;
+        at.y = ground.at(e.x, e.z);                       /* over water: on its surface */
+        /* On land its shapes follow the ground: the mist's sheets lie exactly on it. */
+        static std::map<const EffectArt*, EffectArt> draped;
+        const bool wet = ground.ground(e.x, e.z) < TerrainHeight::kWater;
+        if (!wet) {
+            auto it = draped.find(a);
+            if (it == draped.end() || it->second.nif != a->nif) { EffectArt d = *a; d.drape = true; it = draped.insert_or_assign(a, d).first; }
+            a = &it->second;
+        }
+        const std::string key = (wet ? "plotfxsea" : "plotfx") + std::to_string(e.plot) + (e.type ? *e.type : std::string("feature"));
+        fx.hold(key, *a, at);
+        const std::vector<Hung>& hung = hungOn(a->nif);
+        for (size_t i = 0; i < hung.size(); ++i) {
+            const EffectArt* b = art.attachable(hung[i].type);
+            if (!b) continue;
+            const float k = a->scale / kUnitsPerPlot;
+            EffectPlace p = at;
+            p.x += hung[i].x * k; p.z += hung[i].y * k; p.y += hung[i].z * k;
+            for (int r = 0; r < 3; ++r) p.axis[r][r] = a->scale;      /* the model's size carries over */
+            fx.hold(key + "#" + std::to_string(i), *b, p);
+        }
+    }
+}
+
 void PlotRenderer::release()
 {
     for (auto& kv : mChunks) CityRenderer::destroy(kv.second.mesh);
     mChunks.clear(); mVisible.clear(); mShown.clear(); mList.reset();
+    mEffects.clear(); mEnemies.clear(); mEffectList.reset();
+    for (auto& kv : mTileChunks) CityRenderer::destroy(kv.second.mesh);
+    mTileChunks.clear(); mTileMap = 0;
 }
 
 } // namespace cv4engine

@@ -31,6 +31,7 @@ struct UnitState {
     int alive = 0, action = 0, moves = 0;
     float health = 1, strength = 0.5f;     /* 0..1; strength sets the bar's length */
     bool centre = false, noFlag = false, active = false, patrol = false;
+    int facing = -1;                       /* DirectionTypes the game says it looks, -1 unknown */
     std::string type;
     std::vector<std::string> figures;      /* art tag per figure */
 };
@@ -84,6 +85,18 @@ public:
     struct Burst { std::string type; int x, y; float turn; };
     std::vector<Burst> takeBursts() { std::vector<Burst> b; b.swap(mBursts); return b; }
     bool busy() const { return !mActors.empty(); }
+    /* The way a unit looks since it last walked or fought, as the game rules keep
+     * it too (CvUnit::m_eFacingDirection); false: it has not turned yet, south. */
+    bool facing(int owner, int id, float& dir) const
+    {
+        auto it = mFacing.find(Key(owner, id));
+        if (it == mFacing.end()) return false;
+        dir = it->second;
+        return true;
+    }
+    /* How fast the player's own units walk: 1 as always, n: n times as fast
+     * (PLAYEROPTION_QUICK_MOVES), 0: they are at their goal at once. */
+    void quickMoves(int speed) { mQuick = speed; }
     /* The battle being shown that the camera should look at: 0 = none, 1 = turn
      * to (x, z), 2 = and come close. */
     int battleView(float& x, float& z) const;
@@ -125,6 +138,7 @@ private:
     void park(Actor& a, const Hooks& h);
     bool start(Event& e, const Hooks& h);
     void startMove(Actor& a, const Event& e, const Hooks& h, float pace);
+    void turnTo(const Key& k, int fromX, int fromY, int toX, int toY);
     void startBattle(Actor& a, Actor& d, const Event& e, const Hooks& h);
     void startAction(Actor& a, const Event& e, const Hooks& h);
     bool settle(Actor& a, const UnitState& now, const Hooks& h);
@@ -134,6 +148,8 @@ private:
     std::map<Key, UnitState> mUnits;       /* latest snapshot */
     std::map<Key, UnitState> mSeen;        /* last state that had figures */
     std::map<Key, Actor> mActors;
+    std::map<Key, float> mFacing;
+    int mQuick = 1;
     std::deque<Event> mQueue;
     std::map<std::pair<int, int>, int> mFights;
     std::vector<Shown> mShown;

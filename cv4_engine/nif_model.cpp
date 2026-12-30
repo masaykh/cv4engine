@@ -2394,7 +2394,11 @@ void NifModel::render(const float* worldMtx,
             const uint64_t cover = dst == BGFX_STATE_BLEND_INV_SRC_ALPHA
                 ? BGFX_STATE_BLEND_FUNC_SEPARATE(src, dst, BGFX_STATE_BLEND_ONE, BGFX_STATE_BLEND_INV_SRC_ALPHA)
                 : BGFX_STATE_BLEND_FUNC_SEPARATE(src, dst, BGFX_STATE_BLEND_ZERO, BGFX_STATE_BLEND_ONE);
-            return BGFX_STATE_WRITE_RGB
+            /* The reference value does nothing by itself here (the shader cuts), but bgfx
+             * draws translucent things that carry one after those that do not: after the
+             * sea. Drawn before it, a model's faint rim that writes depth (a whirlpool's
+             * disc) cut the sea away and left the dark sea floor as a "shadow". */
+            return BGFX_STATE_WRITE_RGB | (s_picture ? 0 : BGFX_STATE_ALPHA_REF(1))
                  | (cutout ? BGFX_STATE_WRITE_Z : 0)
                  | BGFX_STATE_DEPTH_TEST_LESS
                  | (s_picture ? cover | BGFX_STATE_WRITE_A : BGFX_STATE_BLEND_FUNC(src, dst))

@@ -112,6 +112,10 @@ public:
     virtual void setSymbolID(int iID, int iValue);
     /* Caveman2Cosmos numbers them itself, by their place in its sheet. */
     static std::vector<int>& symbolIds() { static std::vector<int> v; return v; }
+    /* "Detailed city info" of the graphics options, which the DLL asks about for the
+     * city bars' texts; post_city_snapshot() sets it. The other options: not yet. */
+    static bool& cityDetail() { static bool b = true; return b; }
+    virtual bool getGraphicOption(GraphicOptionTypes eGraphicOption) { return eGraphicOption == GRAPHICOPTION_CITY_DETAIL && cityDetail(); }
 
     /* "Allow cheats" in Game Details; asked for every random number. */
     static int& cheats() { static int n = 0; return n; }

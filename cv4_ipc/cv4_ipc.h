@@ -226,6 +226,9 @@ typedef struct
 #define CV4_UNIT_ACTIVE    0x08   /* belongs to the active player */
 #define CV4_UNIT_PATROL    0x10   /* flies an air patrol; set for the unit shown */
 #define CV4_UNIT_MAX_FIGURES 8
+/* The light by the flag: cv4_unit_snap.moves (0 none left: red, 1 some: yellow, 2 all: green),
+ * or 3 = white for a unit whose group sleeps or is fortified (ACTIVITY_SLEEP = 2). */
+#define CV4_UNIT_LIGHT(u) ((u).activity == 1 + 2 ? 3 : (int)(u).moves)
 typedef struct
 {
     int16_t  x, y;          /* plot coords (CyUnit.getX/getY) */
@@ -244,7 +247,9 @@ typedef struct
     int16_t  figure[CV4_UNIT_MAX_FIGURES];   /* string per figure: ART_DEF_UNIT_... */
     uint8_t  health;        /* percent left */
     uint8_t  strength;      /* percent of twice the best land unit's: health bar length */
-    uint8_t  reserved[2];
+    uint8_t  facing;        /* 1 + DirectionTypes the unit looks (CyUnit.getFacingDirection), 0 unknown */
+    uint8_t  activity;      /* the active player's units: 1 + ActivityTypes of the unit's group
+                             * (CySelectionGroup.getActivityType), 0 unknown or somebody else's */
 } cv4_unit_snap;
 
 typedef struct
@@ -261,13 +266,19 @@ typedef struct
  * record, fields separated by tabs.
  *   B  index  BUILDING_TYPE              names used by the lines below
  *   C  x  y  owner  id  population  flags  growth  era  artstyle  food  production
- *      name  productionText  productionButton  buildingIndex,buildingIndex,...
+ *      name  productionText  productionButton  buildingIndex,buildingIndex,...  icons
  *   W  x  y                              a Great Wall round this city's land
+ *   A  INTERFACE_CITY_BAR_...  path      the bar's pictures, from the mod's art list
+ *   K  player,player,...                 the barbarians: the small map leaves their land plain
  * flags: 1 the player's own team, 2 capital, 4 at war with the player, 8 has a
- * building that raises a Great Wall.
+ * building that raises a Great Wall, 16 its size stands in a star
+ * (CvCity::isStarCity), 32 one of the cities picked on the map (its bar glows).
  * growth: -1 shrinking, 0 stagnant, 1 growing. food and production are three
  * bar shares in thousandths. Fields a player may not know about a foreign city
- * (growth, bars, production) are empty or zero. */
+ * (growth, bars, production) are empty or zero.
+ * name, productionText and icons are what CvGameTextMgr::buildCityBillboard...
+ * String() wrote; icons is the row above the bar (defence, trade, religions,
+ * ...), with the text icons as their character codes. */
 #define CV4_CTRL_METHOD_SNAPSHOT_CITIES    10
 
 /* ── Worked land (CV4_CTRL_METHOD_SNAPSHOT_PLOTS) ───────────────────────────
@@ -279,6 +290,10 @@ typedef struct
  *   R  index  BONUS_TYPE
  *   O  player  ERA_TYPE  ARTSTYLE_TYPE   player -1: unclaimed land
  *   P  plot  improvement  bonus  owner  flags  yield
+ *   E  index  PLOT_EFFECT_TYPE           (mods with plot effects) names used by the X lines
+ *   X  plot  effect                      a revealed plot's effect: flames, mist, ...
+ *   G  plot                              an enemy that can fight stands here, on the player's
+ *                                        own land and in sight: the original's red mark
  * flags: 1 worked, 2 irrigated, 4 the improvement connects the resource.
  * yield is food, production and commerce together. */
 #define CV4_CTRL_METHOD_SNAPSHOT_PLOTS     11
@@ -302,6 +317,10 @@ typedef struct
  *   whenever the keys held differ from the last action.
  * After the first line, about the map:
  *   LOOK count x y        turn the camera there when count changes
+ *   FARVIEW count on      the globe button (CONTROL_GLOBELAYER, CyEngine.toggleGlobeview): when count
+ *                         changes the camera goes up to where the far view begins (on 1) or back to where
+ *                         it was (on 0). The engine answers as for the wheel: "ui farview 1|0" when the far
+ *                         view came or went; the game's script then draws its layer buttons and lists
  *   SIGN x y player text  a name on the map; player -1: a landmark
  *   VIEW mask             how the map is shown: 1 grid, 2 yields, 4 resources, 8 unit icons, 16 bare
  *   ICON b|u index texture    the button of a resource or of a unit type
@@ -309,31 +328,63 @@ typedef struct
  *   CITY x y id           the city screen is open for this city
  *   WORK x y working food production commerce     plots the city can work
  * One of the mod's full-window screens (advisors), written by cv4_screens.py:
- *   SCREEN serial x y w h over   its rows follow, placed relative to x, y; over:
+ *   TURN degrees          a script turned the view about the upright axis (CyCamera.SetBaseTurn);
+ *                         absent = 0, from the south
+ *   SCREEN serial x y w h over escape
+ *                                its rows follow, placed relative to x, y; escape 0: the Escape
+ *                                key leaves it open (setCloseOnEscape), absent or 1: it closes it; over:
  *                                0 nothing behind it, 1 a window over a dimmed map, 2 the map around it
  *                                (over 1: the map stays visible, pop-ups go on top),
  *                                3 the advanced start: map and interface stay in use around its widgets.
+ *                                4 a window with black around it, 6 a window over the map as it is (a talk).
  *                                Then "ui over x y held" when the plot under the mouse changes (-1: none;
  *                                held: the left button is down, to paint) and
  *                                "ui place x y right" for a click on the map.
  *                                The WorldBuilder uses it too; "ui worldbuilder" (Ctrl+W) enters and leaves it
  *   AIM x y               that screen wants this plot marked
+ *   PATH x y turns ...    the route of the move the player aims, plot by plot from the first step to
+ *                         the goal; turns = the turn it is reached in (1 = this turn). The engine asks
+ *                         with "ui aim x y" while the right button is held on the map with units
+ *                         selected, or a go-to mode is on, each time the plot under the mouse changes,
+ *                         and ends it with "ui aim -1 -1"
  *   MARK rrggbb runs      an area outlined in that colour (the WorldBuilder)
  *         E an edit box; what is typed goes as "screen edit ...".
  *         V ... v an area that scrolls; data1 data2 is the size of its content.
  *         R table row, D pull-down (data1 chosen, choices split by byte 2),
- *         l line (extra: its points and colour), P with extra "=STYLE".
+ *         l line from x y to x+w y+h (extra: its colour r,g,b,a). With a text it is all the
+ *           lines of one colour on a canvas at x y w h: "x1 y1 x2 y2" for each, counted from
+ *           the canvas' corner and cut off at its edges.
+ *         H slider: data1 = the stop it is on, 0..data2; extra "v" = upright, the first stop
+ *           on top; widget = only for its help text. Answer: "screen slide name stop", for
+ *           each new stop while it is dragged and where it is let go.
+ *         K graph of filled layers (extra: the axes' names split by byte 2; text: per layer
+ *           "r,g,b,a;" and its values in thousandths, layers split by byte 2).
+ *         C a replay's map. U a model: extra "kind|type|index|tilt|turn|scale|background",
+ *           kind unit, building, improvement, bonus, leader, sel, plot, scene, flag, or
+ *           model = type is the model's file (addModelGraphicGFC).
+ *         P with extra "=STYLE".
  *         flag 8: tell the script when the pointer enters and leaves.
  *         Y a film (text: its file), data1 its number, data2 1: over the whole
  *         window. "screen film number" when it is over or was ended.
  *   Actions: "screen close", "screen click|rclick|on|off name widget data1 data2",
- *   "screen row name row x", "screen pick name choice", "screen link target".
+ *   "screen row name row x", "screen pick name choice", "screen link target",
+ *   "screen slide name stop", "screen edit name hex enter".
  * After the widgets, if there is one, the open pop-up window and a help text:
  *   QUIT                                 the player chose to exit
- *   POPUP serial has-OK-button item-for-Escape(-1 none)
+ *   POPUP serial has-OK-button item-for-Escape(-1 none) [state type]
+ *         state, type: the DLL's PopupStates and PopupEventTypes (a script's own
+ *         pop-up sends neither). State 2 (minimized) is the list at the side.
  *   PART  index kind widget data1 data2 on justify texture text
  *         kind: t title, x text, b button, s separator, i picture (data1 x
- *         data2 pixels), e edit box, c check box
+ *         data2 pixels), e edit box, c check box, r radio button,
+ *         T a tab (those that follow one another make a strip), K the parts up to the
+ *         next K stand in columns (justify = columns + 100 * rows in a column; 1 ends them),
+ *         v a slider from left to right and V an upright one (data1 of data2; V with on 0 is
+ *         greyed; the answer's index carries the place clicked: 1000 * (1 + value) + index),
+ *         Z the window is at least data1 x data2 pixels (so it keeps its size from tab to
+ *         tab); what is left over goes to the last block of columns, whose V sliders grow.
+ *         A button with justify 5 is as wide as its text; such buttons that follow one
+ *         another stand side by side in the middle (Restore Defaults, Exit)
  *   HELP  seq x y width text          grows upward from y
  * The engine answers with "ui popup serial index" (index -1: OK) and asks with
  * "ui help widget data1 data2 seq" or "ui plothelp x y seq".               */

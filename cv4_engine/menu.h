@@ -24,5 +24,7 @@ std::string menuRender(float W, float H, float wheel, bool hostReady, const std:
 bool menuStatus(float W, float H, bool error, const std::string& message, std::string& sound, const std::string& button = "Back to Menu");
 /* Esc: one level up. False on the first page. */
 bool menuEscape();
+/* Back to the first page, for the next time the menu shows. */
+void menuHome();
 
 } // namespace cv4engine

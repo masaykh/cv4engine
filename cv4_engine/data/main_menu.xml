@@ -102,9 +102,11 @@
         </Tab>
         <Tab label="Other">
             <Heading label="CLOCK"/>
-            <Check  label="Clock On"      key="CLOCK_ON" default="1"/>
+            <Check  label="Clock On"      key="CLOCK_ON" default="0"/>
             <Check  label="24 Hour Clock" key="CLOCK_24" default="1"/>
             <Check  label="Alarm On"      key="ALARM_ON"/>
+            <Check  label="Mouse at the Edge Scrolls in a Window" key="MOUSE_SCROLLING"/>
+            <Choice label="Quick Moves Speed" key="QUICK_MOVES_SPEED" values="2x as fast=2|3x as fast=3|5x as fast=5|Jump there=0" default="3"/>
             <Choice label="Alarm Hours"   key="ALARM_HOUR" values="@0-23" default="0"/>
             <Choice label="Alarm Mins"    key="ALARM_MINUTE" values="@0-59" default="0"/>
             <Heading label="NETWORK"/>

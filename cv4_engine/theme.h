@@ -47,8 +47,11 @@ private:
 
 Theme& theme();
 
-/* Draws a skin over x,y,w,h (layout pixels; k: window pixels per layout pixel). */
-void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, float w, float h, float solid = 1);
+/* Draws a skin over x,y,w,h (layout pixels; k: window pixels per layout pixel).
+ * only: just this layer of it, -1 = all. tint: a colour (IM_COL32) in place of
+ * the layers' own, 0 = their own; a progress bar's fill gets its colour so. */
+void drawSkin(ImDrawList* dl, float k, const ThemeSkin* skin, float x, float y, float w, float h, float solid = 1,
+              int only = -1, uint32_t tint = 0);
 /* A picture's size, once interfaceTexture() has loaded it. */
 bool interfaceTextureSize(const std::string& ref, float& w, float& h);
 

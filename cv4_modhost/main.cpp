@@ -646,7 +646,7 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
     DeleteFileA(errPath);
     std::string script =
         "import CvPythonExtensions as C\n"
-        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing()\n"
+        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing() or C.CyGame().isDebugMode()\n"
         "except: CV4_ALL = 0\n"
         "CV4_COMMON = hasattr(C.CyUnit, 'isCommunalProperty')\n"
         "def cv4_center(us, act, team):\n"
@@ -698,7 +698,7 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
         "\t\tcid = None\n"
         "\t\tif c is not None: cid = (c.getOwner(), c.getID())\n"
         "\t\tfor un in us:\n"
-        "\t\t\tfl = 0; ty = '-'; al = 0; ar = []; ac = 0\n"
+        "\t\t\tfl = 0; ty = '-'; al = 0; ar = []; ac = 0; gv = 0\n"
         "\t\t\tif (un.getOwner(), un.getID()) == cid: fl = 1\n"
         "\t\t\tif fl or un.getOwner() == act:\n"
         "\t\t\t\tty, al, ar = cv4_figures(gc, un)\n"
@@ -706,13 +706,17 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
         "\t\t\t\texcept: pass\n"
         "\t\t\tif CV4_COMMON and un.isCommunalProperty(): fl |= 2\n"
         "\t\t\tif un.getFortifyTurns() > 0: fl |= 4\n"
-        "\t\t\tif un.getOwner() == act: fl |= 8\n"
+        "\t\t\tif un.getOwner() == act:\n"
+        "\t\t\t\tfl |= 8\n"
+        /* What its group does (ActivityTypes): asleep or fortified shows the white light. */
+        "\t\t\t\ttry: gv = 1 + int(un.getGroup().getActivityType())\n"
+        "\t\t\t\texcept: pass\n"
         "\t\t\tif fl & 1 and un.getGroup().getActivityType() == C.ActivityTypes.ACTIVITY_INTERCEPT: fl |= 16\n"
         "\t\t\tmv = 0\n"
         "\t\t\tif un.canMove():\n"
         "\t\t\t\tmv = 1\n"
         "\t\t\t\tif un.movesLeft() >= un.maxMoves(): mv = 2\n"
-        "\t\t\tf.write('%d %d %d %d %d %d %d %d %d %d %d %s %d %s\\n' % (un.getX(), un.getY(), un.getUnitType(), un.getVisualOwner(), un.getID(), fl, al, mv, ac, max(1, min(100, 100 - un.getDamage())), max(0, min(100, 50 * un.baseCombatStr() / best)), ty, len(ar), ' '.join(ar)))\n"
+        "\t\t\tf.write('%d %d %d %d %d %d %d %d %d %d %d %d %d %s %d %s\\n' % (un.getX(), un.getY(), un.getUnitType(), un.getVisualOwner(), un.getID(), fl, al, mv, ac, max(1, min(100, 100 - un.getDamage())), max(0, min(100, 50 * un.baseCombatStr() / best)), un.getFacingDirection(), gv, ty, len(ar), ' '.join(ar)))\n"
         "\tf.close()\n"
         "except Exception, e:\n"
         "\tg = open(r'@ERR@', 'w'); g.write(repr(e)); g.close()\n";
@@ -745,10 +749,10 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
     };
     FILE* uf = fopen(unitsPath, "r");
     if (uf) {
-        int ux, uy, ut, uo, uid, fl, al, mv, ac, nf, hp, sg;
+        int ux, uy, ut, uo, uid, fl, al, mv, ac, nf, hp, sg, fc, gv;
         char tag[256];
-        while (fscanf(uf, "%d %d %d %d %d %d %d %d %d %d %d %255s %d", &ux, &uy, &ut, &uo, &uid,
-                      &fl, &al, &mv, &ac, &hp, &sg, tag, &nf) == 13) {
+        while (fscanf(uf, "%d %d %d %d %d %d %d %d %d %d %d %d %d %255s %d", &ux, &uy, &ut, &uo, &uid,
+                      &fl, &al, &mv, &ac, &hp, &sg, &fc, &gv, tag, &nf) == 15) {
             cv4_unit_snap us;
             memset(&us, 0, sizeof us);
             us.x = (int16_t)ux; us.y = (int16_t)uy;
@@ -757,6 +761,8 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
             us.flags = (uint8_t)fl; us.alive = (uint8_t)al; us.moves = (uint8_t)mv;
             us.action = (int16_t)ac;
             us.health = (uint8_t)hp; us.strength = (uint8_t)sg;
+            us.facing = (uint8_t)(fc >= 0 && fc < 8 ? 1 + fc : 0);
+            us.activity = (uint8_t)(gv > 0 && gv < 256 ? gv : 0);
             us.typeName = Intern::get(tag, strings, stringIdx);
             for (int k = 0; k < CV4_UNIT_MAX_FIGURES; ++k) us.figure[k] = -1;
             for (int k = 0; k < nf && fscanf(uf, "%255s", tag) == 1; ++k)
@@ -789,8 +795,108 @@ static void graphics_ready(HMODULE h, void* globals)
     fprintf(stderr, "[start] SetGraphicsInitialized%s\n", set ? "(true)" : " missing: units will not walk");
 }
 
+/* What the DLL writes on a city's bar: the EXE asks CvGameTextMgr for the name,
+ * the production and the row of icons above (defence, trade, religions...), and
+ * the city whether it wears the capital's star. */
+struct CityBarFns
+{
+    typedef void (__thiscall *Build)(void*, void* /*CvWStringBuffer&*/, void* /*CvCity**/);
+    typedef bool (__thiscall *Star)(const void*);
+    Build name, production, icons;
+    Star star;
+};
+static const CityBarFns& city_bar_fns()
+{
+    static CityBarFns f;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
+        f.name       = (CityBarFns::Build)cv4::proc(m, "?buildCityBillboardCityNameString@CvGameTextMgr@@QAEXAAVCvWStringBuffer@@PAVCvCity@@@Z");
+        f.production = (CityBarFns::Build)cv4::proc(m, "?buildCityBillboardProductionString@CvGameTextMgr@@QAEXAAVCvWStringBuffer@@PAVCvCity@@@Z");
+        f.icons      = (CityBarFns::Build)cv4::proc(m, "?buildCityBillboardIconString@CvGameTextMgr@@QAEXAAVCvWStringBuffer@@PAVCvCity@@@Z");
+        f.star       = (CityBarFns::Star)cv4::proc(m, "?isStarCity@CvCity@@QBE_NXZ");
+        if (!f.name || !f.production || !f.icons || !f.star) fprintf(stderr, "[cities] the DLL lacks city bar texts: the bars show less\n");
+    }
+    return f;
+}
+/* 1 with a star, 0 without, -1 if the city could not be asked. */
+static int city_bar_raw(const CityBarFns* f, int owner, int id, cv4live::RawBuffer* name,
+                        cv4live::RawBuffer* production, cv4live::RawBuffer* icons)
+{
+    __try {
+        cv4live::Dll& d = cv4live::dll();
+        if (!d.ok || owner < 0) return -1;
+        void* city = d.city(d.player(owner), id);
+        if (!city) return -1;
+        void* tm = d.textMgr();
+        if (f->name) f->name(tm, name, city);
+        if (f->production) f->production(tm, production, city);
+        if (f->icons) f->icons(tm, icons, city);
+        return f->star ? (f->star(city) ? 1 : 0) : -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        static int told = 0;
+        if (told++ < 5) fprintf(stderr, "[cities] bar of city %d/%d RAISED 0x%08lx\n", owner, id, GetExceptionCode());
+        return -1;
+    }
+}
+/* The buffer's text as UTF-8 on one line; frees it. */
+static std::string city_bar_utf8(cv4live::RawBuffer& b)
+{
+    std::string s;
+    if (b.p && b.len > 0) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, b.p, b.len, 0, 0, 0, 0);
+        if (n > 0) { s.resize((size_t)n); WideCharToMultiByte(CP_UTF8, 0, b.p, b.len, &s[0], n, 0, 0); }
+    }
+    free(b.p);               /* allocated through our own newMemArray() */
+    b.p = 0; b.len = b.cap = 0;
+    for (size_t i = 0; i < s.size(); ++i) if (s[i] == '\t' || s[i] == '\n' || s[i] == '\r') s[i] = ' ';
+    return s;
+}
+/* A "C" line with the DLL's own name and production text, the star in its flags
+ * and the icon row added at the end. */
+static std::string city_bar_line(const std::string& line)
+{
+    std::vector<std::string> f(1);
+    for (size_t i = 0; i < line.size(); ++i) if (line[i] == '\t') f.push_back(std::string()); else f.back() += line[i];
+    if (f.size() != 16) return line;
+    cv4live::RawBuffer name = { 0, 0, 0 }, production = { 0, 0, 0 }, icons = { 0, 0, 0 };
+    /* A mod may shift the codes of the text icons for the bars' own font sheet
+     * (Ashes of Erebus takes off its bonus count less 75), and ours has one
+     * numbering for both sheets. So for these calls each icon gets a code far
+     * from the next one's, in the private use area, and whatever comes back near
+     * such a code is that icon. */
+    enum { MARKS = 66, MARK_FIRST = 0xE000, MARK_STEP = 96 };
+    std::vector<int>& ids = Cv4UtilityFacade::symbolIds();
+    const std::vector<int> kept = ids;
+    ids.assign(MARKS, 0);
+    for (int i = 0; i < MARKS; ++i) ids[i] = MARK_FIRST + i * MARK_STEP;
+    const int star = city_bar_raw(&city_bar_fns(), atoi(f[3].c_str()), atoi(f[4].c_str()), &name, &production, &icons);
+    ids = kept;
+    cv4live::RawBuffer* got[3] = { &name, &production, &icons };
+    for (int b = 0; b < 3; ++b)
+        for (int i = 0; got[b]->p && i < got[b]->len; ++i) {
+            const int ch = (int)(unsigned short)got[b]->p[i] - (MARK_FIRST - MARK_STEP / 2);
+            if (ch >= 0 && ch < MARKS * MARK_STEP && cv4live::iface())
+                got[b]->p[i] = (wchar_t)cv4live::iface()->getSymbolID(ch / MARK_STEP);
+        }
+    const std::string n = city_bar_utf8(name), p = city_bar_utf8(production), ic = city_bar_utf8(icons);
+    int fl = atoi(f[6].c_str());
+    if (star >= 0) {
+        if (!n.empty()) f[12] = n;
+        if (!f[13].empty()) f[13] = p;      /* only where the player may know it */
+        if (star == 1) fl |= 16;
+    } else if (fl & 2) fl |= 16;            /* a capital, for want of better */
+    char num[16]; _snprintf(num, sizeof num - 1, "%d", fl); num[sizeof num - 1] = 0;
+    f[6] = num;
+    f.push_back(star >= 0 ? ic : std::string());
+    std::string out;
+    for (size_t i = 0; i < f.size(); ++i) { if (i) out += '\t'; out += f[i]; }
+    return out;
+}
+
 /* Every discovered city, gathered through Python like the units. The script
- * writes the message itself (see cv4_ipc.h), so this only passes it on. */
+ * writes the message itself (see cv4_ipc.h); the bars' texts are the DLL's. */
 static void post_city_snapshot(cv4_ipc_conn* c, bool verbose)
 {
     char tmpDir[MAX_PATH] = {0};
@@ -800,7 +906,7 @@ static void post_city_snapshot(cv4_ipc_conn* c, bool verbose)
     DeleteFileA(errPath.c_str());
     std::string script =
         "import CvPythonExtensions as C\n"
-        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing()\n"
+        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing() or C.CyGame().isDebugMode()\n"
         "except: CV4_ALL = 0\n"
         "def cv4_buildings(gc, c, turn):\n"
         "\tglobal cv4_bcache\n"
@@ -819,6 +925,8 @@ static void post_city_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tif own: fl |= 1\n"
         "\tif c.isCapital(): fl |= 2\n"
         "\tif gc.getTeam(c.getTeam()).isAtWar(team): fl |= 4\n"
+        "\ttry:\n\t\tif C.CyInterface().isCitySelected(c): fl |= 32\n"      /* picked on the map: its bar glows */
+        "\texcept: pass\n"
         "\tfor b in cv4_buildings(gc, c, turn):\n"
         "\t\tif gc.getBuildingInfo(b).isAreaBorderObstacle(): fl |= 8\n"
         "\tname = c.getName()\n"
@@ -867,6 +975,15 @@ static void post_city_snapshot(cv4_ipc_conn* c, bool verbose)
         "\t\t\texcept Exception, e: bad = e\n"
         "\t\t\t(c, it) = p.nextCity(it, False)\n"
         "\tf = open(r'@OUT@', 'wb')\n"
+        "\tdetail = 1\n"                    /* "Detailed city info" of the graphics options */
+        "\ttry:\n\t\timport cv4_options\n\t\tdetail = int(cv4_options.graphic(int(C.GraphicOptionTypes.GRAPHICOPTION_CITY_DETAIL)))\n"
+        "\texcept: pass\n"
+        "\tf.write('G\\t%d\\n' % detail)\n"
+        "\tf.write('K\\t%s\\n' % ','.join([str(i) for i in range(gc.getMAX_PLAYERS()) if gc.getPlayer(i) is not None and gc.getPlayer(i).isBarbarian()]))\n"
+        "\tfor k in ('INTERFACE_CITY_BAR_REGULAR_GLOW', 'INTERFACE_CITY_BAR_CAPITAL_GLOW', 'INTERFACE_CITY_BAR_REGULAR_TEXTURE',\n"
+        "\t\t'INTERFACE_CITY_BAR_CAPITAL_TEXTURE', 'INTERFACE_CITY_BAR_PRODUCTION_ICON_BEVEL', 'INTERFACE_BUTTONS_NOPRODUCTION'):\n"
+        "\t\ttry: f.write('A\\t%s\\t%s\\n' % (k, C.CyArtFileMgr().getInterfaceArtInfo(k).getPath()))\n"
+        "\t\texcept: pass\n"
         "\tfor b in used.keys(): f.write('B\\t%d\\t%s\\n' % (b, gc.getBuildingInfo(b).getType()))\n"
         "\tfor r in rows: f.write(r.encode('utf-8') + '\\n')\n"
         "\tf.close()\n"
@@ -889,6 +1006,21 @@ static void post_city_snapshot(cv4_ipc_conn* c, bool verbose)
     char buf[4096]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) body.append(buf, n);
     fclose(f);
+    {   /* The DLL asks the options whether to write turns and the good news; tell it first. */
+        std::string all;
+        for (size_t at = 0; at < body.size(); ) {
+            size_t end = body.find('\n', at);
+            if (end == std::string::npos) end = body.size();
+            const std::string line = body.substr(at, end - at);
+            at = end + 1;
+            if (line.compare(0, 2, "G\t") == 0) { Cv4UtilityFacade::cityDetail() = atoi(line.c_str() + 2) != 0; continue; }
+            const size_t from = all.size();
+            all += line.compare(0, 2, "C\t") == 0 ? city_bar_line(line) : line;
+            if (verbose && line.compare(0, 2, "B\t") != 0) fprintf(stderr, "[cities] %s\n", all.c_str() + from);
+            all += '\n';
+        }
+        body.swap(all);
+    }
     for (size_t i = 0; i < Cv4EngineLocal::walls().size(); ++i) {
         char w[48];
         _snprintf(w, sizeof w - 1, "W\t%d\t%d\n", Cv4EngineLocal::walls()[i].first, Cv4EngineLocal::walls()[i].second);
@@ -911,7 +1043,7 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
     DeleteFileA(errPath.c_str());
     std::string script =
         "import CvPythonExtensions as C\n"
-        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing()\n"
+        "try:\n\timport _cv4ui\n\tCV4_ALL = _cv4ui.editing() or C.CyGame().isDebugMode()\n"
         "except: CV4_ALL = 0\n"
         "def cv4_plots():\n"
         "\tgc = C.CyGlobalContext(); m = gc.getMap(); g = gc.getGame()\n"
@@ -920,9 +1052,20 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tland = gc.getInfoTypeForString('IMPROVEMENT_LAND_WORKED')\n"
         "\tsea = gc.getInfoTypeForString('IMPROVEMENT_WATER_WORKED')\n"
         "\timps = {}; bons = {}; own = {}; rows = []\n"
+        "\tfxs = {}; fxOf = hasattr(C.CyPlot, 'getPlotEffectType')\n"      /* a mod's plot effects (AoE) */
+        "\thostile = hasattr(C.CyUnit, 'isAlwaysHostile')\n"
         "\tfor n in xrange(m.numPlots()):\n"
         "\t\tp = m.plotByIndex(n)\n"
         "\t\tif not CV4_ALL and not p.isRevealed(t, False): continue\n"
+        "\t\tif fxOf:\n"
+        "\t\t\te = p.getPlotEffectType()\n"
+        "\t\t\tif e >= 0: fxs[e] = 1; rows.append('X %d %d\\n' % (n, e))\n"
+        /* CvUnit::shouldShowEnemyGlow: an enemy that can fight, on the player's land. */
+        "\t\tif p.getTeam() == t and p.isVisible(t, False):\n"
+        "\t\t\tfor k in xrange(p.getNumUnits()):\n"
+        "\t\t\t\tu = p.getUnit(k)\n"
+        "\t\t\t\tif u.getTeam() != t and u.canFight() and u.getDomainType() != C.DomainTypes.DOMAIN_AIR and not u.isDelayedDeath() and not u.isInvisible(t, False) and (gc.getTeam(t).isAtWar(u.getTeam()) or (hostile and u.isAlwaysHostile(p))):\n"
+        "\t\t\t\t\trows.append('G %d\\n' % n); break\n"
         "\t\ti = p.getRevealedImprovementType(t, False); b = p.getBonusType(t); fl = 0\n"
         "\t\tif CV4_ALL: i = p.getImprovementType(); b = p.getBonusType(-1)\n"
         "\t\tif p.isVisible(t, False) and p.isBeingWorked() and not p.isCity():\n"
@@ -943,6 +1086,7 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tf = open(r'@OUT@', 'wb')\n"
         "\tfor i in imps.keys(): f.write('I %d %s\\n' % (i, gc.getImprovementInfo(i).getType()))\n"
         "\tfor b in bons.keys(): f.write('R %d %s\\n' % (b, gc.getBonusInfo(b).getType()))\n"
+        "\tfor e in fxs.keys(): f.write('E %d %s\\n' % (e, gc.getPlotEffectInfo(e).getType()))\n"
         "\town[-1] = 1\n"
         "\tfor o in own.keys():\n"
         "\t\tq = o\n"
@@ -997,7 +1141,7 @@ static bool fetch_plot_vis(int numPlots, std::vector<PlotKnown>& out)
     _snprintf(errPath,  sizeof errPath,  "%s.err", visPath);
     DeleteFileA(visPath);
     DeleteFileA(errPath);
-    char script[2048];
+    char script[4096];
     _snprintf(script, sizeof script,
         "import CvPythonExtensions as C\n"
         "try:\n"
@@ -1005,7 +1149,7 @@ static bool fetch_plot_vis(int numPlots, std::vector<PlotKnown>& out)
         "\tm = gc.getMap()\n"
         "\tt = gc.getGame().getActiveTeam()\n"
         "\ta = 0\n"
-        "\ttry:\n\t\timport _cv4ui\n\t\ta = _cv4ui.editing()\n"
+        "\ttry:\n\t\timport _cv4ui\n\t\ta = _cv4ui.editing() or gc.getGame().isDebugMode()\n"
         "\texcept: pass\n"
         "\tf = open(r'%s', 'w')\n"
         "\tfor i in range(m.numPlots()):\n"
@@ -1792,6 +1936,7 @@ int main(int argc, char** argv)
     std::string options = home_file("cv4_options.txt");
     for (int i = 1; i + 1 < argc; ++i) if (strcmp(argv[i], "--options") == 0) options = argv[i + 1];
     cv4bridge::optionsPath() = options;
+    if (cv4saves::cheatCode()) { Cv4UtilityFacade::cheats() = 1; fprintf(stderr, "[modhost] cheat code set: testing keys on\n"); }
     {
         std::string d = cv4saves::folder();
         const size_t cut = d.find_last_of("\\/");

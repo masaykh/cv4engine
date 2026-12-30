@@ -24,15 +24,20 @@ struct CityInfo
 {
     int  x = 0, y = 0, owner = -1, id = 0, pop = 1;
     bool own = false, capital = false, atWar = false;
+    bool star = false;                    /* its size stands in a star, not a circle */
+    bool selected = false;                /* one of the cities picked on the map: its bar glows */
     bool greatWall = false;               /* round its owner's land on this landmass */
     int  growth = 0;                      /* -1 shrinking, 0 stagnant, 1 growing */
     std::string era, style;
     float food[3] = {0, 0, 0};            /* bar shares: stored, coming, being lost */
     float prod[3] = {0, 0, 0};            /* bar shares: stored, coming, from food */
     std::string name, production, button; /* UTF-8 */
+    std::string icons;                    /* the row above the bar; text icons as character codes */
     std::vector<std::string> buildings;   /* BUILDING_... */
 };
 std::vector<CityInfo> parseCities(const char* text, size_t len);
+/* From the last snapshot read: is this player one of the barbarians? */
+bool cityBarbarian(int player);
 
 class CityRenderer
 {
@@ -54,7 +59,8 @@ public:
         enum How { Paving,       /* flat, under everything */
                    Upright,      /* stands level; its shadow follows the ground */
                    Bend,         /* follows the ground, hides what is behind it */
-                   Flat };       /* follows the ground, painted on it */
+                   Flat,         /* follows the ground, painted on it */
+                   Afloat };     /* level at the map's height 0, whatever the ground does (ice) */
         struct V { float x, y, z, nx, ny, nz; uint32_t abgr; float u, v; };
         struct Group { std::vector<V> v; std::vector<uint32_t> i; float ref = 0; };
         std::map<std::pair<int, std::string>, Group> groups;      /* 0 paving, 1 shadow, 2 solid */
@@ -69,6 +75,7 @@ public:
     static void destroy(CityMesh& m);
 
     bool init(ArtDb& art);
+    ArtDb* art() const { return mArt; }
     /* How well the plot this far from the city feeds an aqueduct, 0..1
      * (CvPlot::getAqueductSourceWeight). */
     typedef std::function<float(int dx, int dy)> SourceWeight;

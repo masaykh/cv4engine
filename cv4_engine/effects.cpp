@@ -193,6 +193,10 @@ struct Paint {
     int   src = 6, dst = 7;
     float alphaRef = 0;
     Color4 colour = Color4(1, 1, 1, 1);
+    /* The vertex colours stand in for the material's ambient and diffuse (and
+     * its alpha): only its glow still counts. */
+    bool   vertexLit = false;
+    Color3 glow = Color3(0, 0, 0);
     Channel<float> alpha; Channel<Vector3> tint;
     Channel<float> uv[2][5];           /* base, over: move u, move v, turn, scale u, scale v */
     std::vector<bgfx::TextureHandle> film; Channel<float> frame; float perFrame = 0;   /* flip-book */
@@ -584,6 +588,11 @@ struct EffectModel {
         auto vc = props.find("NiVertexColorProperty");
         const bool ignore = vc != props.end() && ((NiVertexColorProperty*)vc->second)->GetVertexMode() == 0;
         if (!ignore) m.col = d->GetColors();
+        if (vc != props.end() && ((NiVertexColorProperty*)vc->second)->GetVertexMode() == 2 && !m.col.empty()) {
+            m.paint.vertexLit = true;
+            auto mp = props.find("NiMaterialProperty");
+            if (mp != props.end()) m.paint.glow = ((NiMaterialProperty*)mp->second)->GetEmissiveColor();
+        }
         for (const Triangle& t : d->GetTriangles()) { m.idx.push_back(t.v1); m.idx.push_back(t.v2); m.idx.push_back(t.v3); }
         for (NiTimeControllerRef c = g->controller; c; c = c->nextController) {
             if (NiUVController* u = dynamic_cast<NiUVController*>((NiTimeController*)c)) {
@@ -855,8 +864,11 @@ struct EffectModel {
             if (b.billboard >= 0) {
                 const float k = scaleOf(w);
                 if (b.billboard == ROTATE_ABOUT_UP || b.billboard == ROTATE_ABOUT_UP2) {
-                    /* Upright, its face turned to the camera (which looks north). */
-                    const float m[3][3] = { {1,0,0}, {0,0,1}, {0,-1,0} };
+                    /* Upright, its face turned to the camera (looking north: right is east). */
+                    float rx = face[0][0], ry = face[0][1];
+                    const float rl = sqrtf(rx * rx + ry * ry);
+                    if (rl > 1e-4f) { rx /= rl; ry /= rl; } else { rx = 1.0f; ry = 0.0f; }
+                    const float m[3][3] = { {rx,ry,0}, {0,0,1}, {ry,-rx,0} };
                     for (int a = 0; a < 3; ++a) for (int c = 0; c < 3; ++c) w[a][c] = m[a][c] * k;
                 } else for (int a = 0; a < 3; ++a) for (int c = 0; c < 3; ++c) w[a][c] = face[a][c] * k;
             }
@@ -922,6 +934,13 @@ EffectModel* Effects::model(const EffectArt& a)
     try { ok = m->load(a, mTexture); } catch (const std::exception& e) { why = e.what(); }
     if (!a.own || ok || !why.empty()) fprintf(stderr, "[fx] %s: %s%s, %zu meshes, %zu particle systems, %.2f s\n", a.nif.c_str(), ok ? "loaded" : "FAILED",
             why.c_str(), m->meshes.size(), m->systems.size(), m->length);
+    /* CV4_FX_AUDIT=1: what each shape of a loaded effect is drawn with. */
+    static const bool audit = getenv("CV4_FX_AUDIT") != nullptr;
+    if (audit && ok) for (const Mesh& q : m->meshes)
+        fprintf(stderr, "[fx-audit]   %zu verts, %zu colours, blend %d (%d>%d), ref %.3f, colour %.2f %.2f %.2f %.2f, texture %d, over %d, vertex-lit %d, alpha keys %d\n",
+                q.pos.size(), q.col.size(), (int)q.paint.blend, q.paint.src, q.paint.dst, q.paint.alphaRef,
+                q.paint.colour.r, q.paint.colour.g, q.paint.colour.b, q.paint.colour.a,
+                (int)bgfx::isValid(q.paint.texture), (int)bgfx::isValid(q.paint.over), (int)q.paint.vertexLit, (int)q.paint.alpha.on());
     if (!ok) m.reset();
     return (mModels[name] = std::move(m)).get();
 }
@@ -1140,7 +1159,34 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
     std::vector<GV> v; std::vector<uint32_t> ix;
     auto put = [&](const Vector3& p, const Color4& c, float tu, float tv) {
         v.push_back({ p.x / kPlot, p.z / kPlot, p.y / kPlot, 0, 1, 0, packed(c), tu, tv }); };
-    auto flush = [&](const Paint& p, float t) {
+    /* Each triangle into four, so that a shape laid on the land can follow it. */
+    auto finer = [&]() {
+        std::vector<uint32_t> out;
+        out.reserve(ix.size() * 4);
+        auto mid = [&](uint32_t a, uint32_t b) {
+            const GV p = v[a], q = v[b];
+            GV m = p;
+            m.x = 0.5f * (p.x + q.x); m.y = 0.5f * (p.y + q.y); m.z = 0.5f * (p.z + q.z);
+            m.nx = 0.5f * (p.nx + q.nx); m.ny = 0.5f * (p.ny + q.ny); m.u = 0.5f * (p.u + q.u); m.v = 0.5f * (p.v + q.v);
+            m.abgr = 0;
+            for (int s = 0; s < 32; s += 8) m.abgr |= ((((p.abgr >> s) & 255) + ((q.abgr >> s) & 255)) / 2) << s;
+            v.push_back(m);
+            return (uint32_t)v.size() - 1;
+        };
+        for (size_t i = 0; i + 2 < ix.size(); i += 3) {
+            const uint32_t a = ix[i], b = ix[i + 1], c = ix[i + 2], ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
+            const uint32_t t[12] = { a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca };
+            out.insert(out.end(), t, t + 12);
+        }
+        ix.swap(out);
+    };
+    auto flush = [&](const Paint& p, float t, bool drape = false, float base = 0.0f) {
+        /* The shader adds the ground under each vertex. Large flat shapes need
+         * more points to follow it. */
+        if (drape) {
+            for (int i = ix.size() <= 3 * 32 ? 3 : ix.size() <= 3 * 200 ? 1 : 0; i > 0; --i) finer();
+            for (GV& g : v) g.y -= base;
+        }
         const uint32_t nv = (uint32_t)v.size(), ni = (uint32_t)ix.size();
         const bgfx::VertexLayout& nl = NifModel::vertexLayout();
         if (nv && ni && bgfx::getAvailTransientVertexBuffer(nv, nl) == nv && bgfx::getAvailTransientIndexBuffer(ni, true) == ni) {
@@ -1158,6 +1204,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
             if (p.writeZ) st |= BGFX_STATE_WRITE_Z;
             bgfx::setState(st);
             NifModel::Ground g; g.light = NifModel::LightNone; g.fog = false; g.pull = 0.03f; g.alphaRef = p.alphaRef; g.over = p.over;
+            if (drape) { g.conform = true; g.pull = 0.05f; }
             NifModel::bindGround(g);
             bgfx::submit(NifModel::view(), prog);
         }
@@ -1190,7 +1237,12 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
                 Vector3 p = me.pos[i];
                 for (size_t k = 0; k < weights.size(); ++k) p = p + me.morphs[k].add[i] * weights[k];
                 Color4 q = c;
-                if (i < me.col.size()) { q.r *= me.col[i].r; q.g *= me.col[i].g; q.b *= me.col[i].b; q.a *= me.col[i].a; }
+                if (me.paint.vertexLit && i < me.col.size()) {
+                    const Color4& k = me.col[i];
+                    const Color3 e = me.paint.tint.on() ? Color3(c.r, c.g, c.b) : me.paint.glow;
+                    q = Color4(std::min(1.f, e.r + 0.9f * k.r), std::min(1.f, e.g + 0.9f * k.g), std::min(1.f, e.b + 0.9f * k.b), k.a);
+                }
+                else if (i < me.col.size()) { q.r *= me.col[i].r; q.g *= me.col[i].g; q.b *= me.col[i].b; q.a *= me.col[i].a; }
                 float tu = i < me.uv.size() ? me.uv[i].u : 0, tv = i < me.uv.size() ? me.uv[i].v : 0;
                 moved(uv[0], tu, tv);
                 put(placed(w, p), q, tu, tv);
@@ -1201,7 +1253,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
                 }
             }
             for (uint16_t i : me.idx) ix.push_back(i);
-            flush(me.paint, l.t);
+            flush(me.paint, l.t, l.art->drape && !NifModel::picture(), l.root[3][2] / kPlot);
         }
         for (size_t i = 0; i < l.runs.size(); ++i) {
             const System& s = m.systems[i];

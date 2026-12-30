@@ -34,7 +34,7 @@ def _film_open():
 def tick():
     """A wonder's window counts the time until its film starts; the first page
     of a game may show how far the game has come."""
-    dawn(); editor_page()
+    dawn(); editor_page(); _camera()
     if not OPEN or OPEN[-1].enum != WONDER_FILM: return
     m = OPEN[-1]; now = time.time(); dt = now - m.clock; m.clock = now
     if "~film" not in m.W: U.dirty()                    # look again soon
@@ -130,8 +130,12 @@ class Model(object):
         self.over = 0           # 1: a window over the map; pop-ups may cover it
         self.alone = 0          # the script wants no map behind it
         self.escape = None      # called for Escape instead of closing
+        self.esc = 1            # 0: Escape does not close it (setCloseOnEscape)
+        self.sound = ""         # heard when it is shown (setSound)
+        self.canvas = {}        # canvas -> the names of its lines' widgets
     def clear(self):
         self.W.clear(); del self.ORDER[:]; self.rev += 1
+        self.canvas.clear()
 
 def _beside():
     """The advanced start's screen: the map and the interface stay in use around it."""
@@ -176,6 +180,7 @@ class Screen(L.MainScreen):
             # whose scripts measure the window themselves.
             if cv4_worldbuilder.ON[0] or 'ScreenResolution' in sys.modules: m.dim = [0, 0, L.RES[0], L.RES[1]]
         OPEN.append(m); BITS.clear(); U.dirty(); U.film_open(_film_open())
+        self._sound(); _camera()
     def hideScreen(self, *a):
         m = self.m
         if m not in OPEN: return
@@ -216,10 +221,16 @@ class Screen(L.MainScreen):
         w.x = num(x); w.y = num(y); self.m.touched = 1
     def deleteWidget(self, name):
         w = self.W.get(name)
-        if w is None: return
+        if w is None: return            # (a line is no widget: it goes with its canvas or by removeLineGFC)
         del self.W[name]; self.ORDER.remove(name)
         if w.kind == 'P':
             for k in [n for n in self.ORDER if self.W[n].parent == name]: self.deleteWidget(k)
+        elif w.kind == 'I' and name in self.m.canvas:           # a canvas takes its lines along
+            for k in self.m.canvas.pop(name).keys():
+                if k in self.W: self.deleteWidget(k)
+        elif w.kind == 'l':
+            c = self.m.canvas.get(w.parent)
+            if c is not None and name in c: del c[name]
 
     # panels. extra = [style, colour, vertical, scrolls, attached]
     def _panel(self, name, parent, title, bV, bS, x, y, w, h, style, flow=0):
@@ -230,7 +241,9 @@ class Screen(L.MainScreen):
     def addPanel(self, name, title, helpt, bV, bS, x, y, w, h, style=0, *r):
         self._panel(name, "", title, bV, bS, x, y, w, h, style)
     def addScrollPanel(self, name, title, x, y, w, h, style=0, *r):
-        self._panel(name, "", title, True, True, x, y, w, h, style)
+        # Its second word is a title the original never shows: mods pass the name of
+        # another widget there (AoE's trait screen: its background picture).
+        self._panel(name, "", u"", True, True, x, y, w, h, style)
     def attachPanel(self, parent, name, title, helpt, bV, bS, style=0, *r):
         self._panel(name, parent, title, bV, bS, 0, 0, 0, 0, style, 1)
     def attachPanelAt(self, parent, name, title, helpt, bV, bS, style, x, y, w, h, wt=-1, d1=-1, d2=-1, *r):
@@ -241,6 +254,11 @@ class Screen(L.MainScreen):
 
     # texts. Labels are never clicked.
     def setText(self, name, parent, text, just, x, y, z=0, font=0, wt=-1, d1=-1, d2=-1, *r):
+        # The name a text is "attached to" only groups it in the original; its place is
+        # the window's. A picture is no container: a text attached to the background
+        # picture must not be drawn with it, under the panels that come later.
+        p = self.W.get(_name(parent))
+        if p is not None and p.kind == 'I': parent = ""
         t = self._put(Widget('T', name, parent, x, y, 0, 0).act(wt, d1, d2))
         t.text = L._uni(text); t.just = num(just, 1); t.font = num(font)
         return t
@@ -403,19 +421,82 @@ class Screen(L.MainScreen):
         g = self._graph(name)
         if g is not None: g['range'] = (flt(a), flt(b))
 
-    # a slider: d1 of d2 stops, extra = the value of the first
-    def addSlider(self, name, x, y, w, h, value, low, high, *r):
+    # a slider: d1 of d2 stops, extra = the value of the first, style "v" = upright.
+    # Its widget type is only for the help text (wt); the stops take the place of the data.
+    def addSlider(self, name, x, y, w, h, value, low, high, wt=-1, d1=-1, d2=-1, upright=False, *r):
         s = self._put(Widget('H', name, "", x, y, w, h))
-        s.d1 = num(value) - num(low); s.d2 = max(1, num(high) - num(low)); s.extra = num(low)
+        s.d2 = max(1, num(high) - num(low)); s.d1 = max(0, min(num(value) - num(low), s.d2))
+        s.extra = num(low); s.wt = num(wt, -1)
+        if upright: s.style = "v"
 
-    # drawings
+    # drawings: a canvas and the lines on it, placed from its corner
     def addDrawControl(self, name, tex, x, y, w, h, wt=-1, d1=-1, d2=-1, *r):
         self._put(Widget('I', name, "", x, y, w, h).act(wt, d1, d2)).tex = tex or ""
     def addLineGFC(self, canvas, name, x1, y1, x2, y2, color=-1, *r):
         # Two canvases may each have a line of the same name.
-        l = self._put(Widget('l', str(canvas) + '/' + str(name), canvas, x1, y1, num(x2) - num(x1), num(y2) - num(y1)))
+        canvas = str(canvas); name = str(name); full = canvas + '/' + name
+        if (num(x1), num(y1), num(x2), num(y2)) == (-1, -1, -1, -1):       # how scripts hide one
+            self.deleteWidget(full); return
+        l = self._put(Widget('l', full, canvas, x1, y1, num(x2) - num(x1), num(y2) - num(y1)))
         l.style = L.colour(num(color, -1)); l.hit = False
+        self.m.canvas.setdefault(canvas, {})[full] = 1
     def removeLineGFC(self, canvas, name, *r): self.deleteWidget(str(canvas) + '/' + str(name))
+
+    # A model from its file, as the unit and building boxes: turned and tilted as asked.
+    def addModelGraphicGFC(self, name, path, x, y, w, h, wt=-1, d1=-1, d2=-1, tilt=-20, turn=30, scale=1.0, *r):
+        if not path: return
+        self._model(name, "model", str(path).replace("\\", "/"), -1, x, y, w, h, wt, d1, d2, tilt, turn, scale)
+
+    # A row of a table as high as asked (GameFontDisplay: rows with a button).
+    def setTableRowHeight(self, name, row, h, *r):
+        t = self._table(name)
+        if t is not None and num(h) > 0: t.setdefault('high', {})[num(row)] = num(h)
+
+    # The screen's own sound (a technology's quote, the top five's fanfare) starts with it.
+    def setSound(self, script, *r):
+        self.m.sound = str(script or "")
+        if self.m in OPEN: self._sound()
+    def _sound(self):
+        s = self.m.sound; self.m.sound = ""
+        if s: L.play(s)
+    # Escape leaves such a screen open: the engine is told in the SCREEN line.
+    def setCloseOnEscape(self, b=True, *r): self.m.esc = int(bool(b))
+    # The replay's map: nothing flashes any more.
+    def minimapClearAllFlashingTiles(self, *r):
+        w = self.W.get("~replay")
+        if w is not None: del w.extra['flash'][:]
+    def bringMinimapToFront(self, *r): self.moveToFront("minimap")
+
+    # ---- calls that need nothing here; each says why -------------------------------
+    # Lists are laid out anew for every picture sent: nothing to refresh.
+    def updateListBox(self, *a): pass
+    # The EXE's own frame behind a screen. Every screen that asks for it (wonder
+    # film, traits, civilization choice) also brings its own panel in the same place.
+    def showWindowBackground(self, *a): pass
+    # Would silence the map's sounds while the screen is up; the engine has no such switch yet.
+    def enableWorldSounds(self, *a): pass
+    # Ties a sound already playing to the screen so that it ends with it; sounds are not stopped yet.
+    def setSoundId(self, *a): pass
+    # Keeps a screen when the interface is hidden (Alt+I); screens are never hidden with it here.
+    def setAlwaysShown(self, *a): pass
+    # Closes the screen after so many milliseconds; the mod only ever passes 0 = never.
+    def setShowFor(self, *a): pass
+    # Screens of a group replace each other; the last one shown is the one drawn here anyway.
+    def setScreenGroup(self, *a): pass
+    # Which widget follows its parent's keyboard focus: there is no keyboard focus among widgets.
+    def setActivation(self, *a): pass
+    # Keyboard focus on a scrolling area (arrow keys scroll it); the wheel and the bars do that here.
+    def setFocus(self, *a): pass
+    # The least size of a scrolling area's content; it is as large as what stands in it.
+    def setViewMin(self, *a): pass
+    # Marks a screen to be thrown away when closed; models are small and kept.
+    def setDying(self, *a): pass
+    # The domestic advisor: makes the cities of the chosen rows the interface's chosen
+    # cities (their names stand in the given column). NOT DONE: choosing a city here opens
+    # its screen; the rows themselves are chosen and the script reads them with isRowSelected.
+    def updateAppropriateCitySelection(self, *a): pass
+    # Which part of the map the small map shows; it always shows all of it.
+    def setMinimapSectionOverride(self, *a): pass
 
 # Every call that can change something marks the model as changed.
 def _counted(f):
@@ -633,7 +714,7 @@ class Writer(object):
                 if d and high > low: out.append(c + ";" + " ".join(["%d" % (1000 * (d.get(v, low) - low) / (high - low)) for v in some]))
             self.row('K', n, x, y, w, h, "", -1, -1, -1, 0, 1, 3, L._utf(g['x'] + u"\x02" + g['y']), "\x02".join(out))
         elif k == 'E': self.row('E', n, x, y, w, h, "", -1, q.d1, -1, fl, 1, 3, "", L._utf(q.text))
-        elif k == 'H': self.row('H', n, x, y, w, h, "", -1, q.d1, q.d2, fl)
+        elif k == 'H': self.row('H', n, x, y, w, h, "", q.wt, q.d1, q.d2, fl, 1, 3, q.style)
         elif k == 'l': self.row('l', n, x, y, w, h, "", -1, -1, -1, 0, 1, 3, q.style)
         else:
             if k == 'T' and not q.text: return
@@ -645,8 +726,17 @@ class Writer(object):
                 self.row(k, n, x, y, w, h, L.texture(q.tex, q.style), q.wt, q.d1, q.d2, fl, q.just, q.font, ex); return
             if k == 'B' and q.text: self.row('P', n, x, y, w, h, "", -1, -1, -1, 0, 1, 3, "=BUTTON")
             self.row(k, n, x, y, w, h, L.texture(q.tex, q.style), q.wt, q.d1, q.d2, fl, q.just, q.font, ex, L._utf(q.text))
+        if k not in ('I', 'B'): return
+        # A canvas' lines: one row for each colour, "x1 y1 x2 y2" for each line.
+        # (A graph has thousands of them.)
+        runs = {}; order = []
         for c in self.kids.get(n, []):
-            if k in ('I', 'B'): self.one(c, x, y)
+            l = self.W[c]
+            if l.kind != 'l': self.one(c, x, y); continue
+            r = runs.get(l.style)
+            if r is None or len(r) >= 500: r = runs[l.style] = []; order.append((l.style, r))
+            r.append("%d %d %d %d" % (l.x, l.y, l.x + l.w, l.y + l.h))
+        for style, r in order: self.row('l', n, x, y, w, h, "", -1, -1, -1, 0, 1, 3, style, " ".join(r))
 
     def panel(self, n, q, x, y, w, h, fl):
         style = _style(q.extra[0]); kids = self.kids.get(n, [])
@@ -731,13 +821,13 @@ class Writer(object):
         for c in cols:
             if c[1] > 0: widths.append(c[1])
             else: widths.append(max(0, w - 4 - known) / free)
-        heights = []
+        heights = []; high = t.get('high', {})
         for r in t['rows']:
             b = line
             if not known and 0 in r and not t.get('fixed'):       # (tooltips come broken into lines)
                 b = max(line, measure(r[0][0])[1])
                 if long_line(r[0], w): b = max(b, lines_high(r[0][0], w - 24))
-            heights.append(b)
+            heights.append(high.get(len(heights), b))
         total = sum(heights); fit = h - head - 2; full = sum(widths)
         wide = full > w + 24
         view = (total > fit or wide) and not thin
@@ -806,6 +896,51 @@ class Writer(object):
             cy += (i + per - 1) / per * bh
         if view: self.row('v', n, 0, 0, 0, 0)
 
+# ---- the camera ---------------------------------------------------------------------
+
+TURN = [0.0]            # degrees the script turned the view about the upright axis
+def _turn():
+    if not TURN[0]: return ""
+    return "TURN\t%g\n" % TURN[0]
+
+class CyCamera(object):
+    """The EXE's camera as far as scripts use it. Looking at a place is the
+    host's look_plot; the turn is kept and told to the engine (TURN, cv4_ipc.h)."""
+    def _at(self, o):
+        try:
+            if o is not None and not o.isNone(): U.look_plot(o.getX(), o.getY())
+        except: L.oops('camera')
+    def JustLookAtPlot(self, plot): self._at(plot)
+    def LookAtUnit(self, unit): self._at(unit)
+    def GetBaseTurn(self): return TURN[0]
+    def SetBaseTurn(self, a):
+        a = flt(a)
+        if a != TURN[0]: TURN[0] = a; U.dirty()
+    def MoveBaseTurnLeft(self, a=45.0): self.SetBaseTurn(TURN[0] - flt(a))
+    def MoveBaseTurnRight(self, a=45.0): self.SetBaseTurn(TURN[0] + flt(a))
+    def isMoving(self): return False
+    def __getattr__(self, n):
+        if n[:2] == '__': raise AttributeError(n)
+        return lambda *a: 0
+
+def _stand_in(c):
+    return c is not None and c is not CyCamera and (getattr(c, 'STAND_IN', 0) == 1 or getattr(c, '__module__', "") == 'cv4_advstart')
+
+def _camera():
+    """Puts CyCamera in the place of the stand-ins (the one that swallows every
+    call, and cv4_advstart's, which only looks at a plot), also in the scripts
+    that took one with their "import *". Again after each start of a game,
+    which brings the stand-ins back."""
+    C = L.GC[1]
+    if C is None or not _stand_in(getattr(C, 'CyCamera', None)): return
+    import __builtin__
+    C.CyCamera = __builtin__.CyCamera = CyCamera
+    for mod in sys.modules.values():
+        try:
+            if mod is not None and _stand_in(mod.__dict__.get('CyCamera')): mod.CyCamera = CyCamera
+        except: pass
+    L.log("camera: the scripts' CyCamera is the host's now")
+
 PART = [None, ""]
 def part():
     """Caveman2Cosmos puts scrolling panels, pull-downs and sliders into the main
@@ -838,13 +973,13 @@ def part():
     return names
 
 def lines():
-    if not OPEN: return PART[1]
+    if not OPEN: return _turn() + PART[1]
     m = OPEN[-1]
     if m.sent != m.rev:
         m.sent = m.rev
-        m.text = "SCREEN\t%d\t%d\t%d\t%d\t%d\t%d\n%s\n" % (
-            m.serial, m.dim[0], m.dim[1], m.dim[2], m.dim[3], m.over or 2 * (not m.alone), "\n".join(Writer(m).all()))
-    return m.text
+        m.text = "SCREEN\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n%s\n" % (
+            m.serial, m.dim[0], m.dim[1], m.dim[2], m.dim[3], m.over or 2 * (not m.alone), m.esc, "\n".join(Writer(m).all()))
+    return _turn() + m.text
 
 # ---- input --------------------------------------------------------------------------
 
@@ -944,7 +1079,9 @@ def act(line, log):
         if not OPEN:
             if verb in ('on', 'off', 'rclick'): _main(verb, f)
             if verb not in ('click', 'row', 'pick', 'slide', 'edit') or PART[0] is None: return
-        if verb == 'close': close(); return
+        if verb == 'close':
+            if OPEN[-1].esc or OPEN[-1].escape is not None: close()
+            return
         if verb == 'link':
             import CvScreensInterface as SI
             SI.linkToPedia([f[1].decode('utf-8', 'replace')])

@@ -25,6 +25,9 @@ struct EffectArt {
     float speed = 0.0f, arc = 0.0f;
     bool  own = false;             /* a unit's model: only what NifModel leaves out */
     bool  particles = false;       /* with own: not the flat glows either (selection marks on resources) */
+    bool  drape = false;           /* stands on the land point by point: every vertex of its shapes is as
+                                    * high above the ground under it as the art has it above its origin
+                                    * (mists, the red mark under an enemy). Particles keep to the origin. */
 };
 
 /* Where a note's node is. Axes are the node's own in world space, in the art's

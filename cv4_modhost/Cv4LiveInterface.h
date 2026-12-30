@@ -30,6 +30,7 @@
 #include "CvPopupReturn.h"
 #include "CvPopupInfo.h"
 #include "cv4_gamesetup.h"
+#include "FAStarNode.h"
 
 extern "C" bool cv4_util_find_map_script(const char* name, char* out, unsigned outsz);
 
@@ -166,9 +167,10 @@ struct Cv4Popup
     };
     CvPopupInfo* info; int serial, escape;   /* escape: the item the Escape key stands for */
     bool ok, launched, cancelled;
+    int state, type;             /* PopupStates and PopupEventTypes of the DLL: where the original puts it */
     std::vector<Item> items;
 
-    explicit Cv4Popup(CvPopupInfo* i) : info(i), serial(0), escape(-1), ok(false), launched(false), cancelled(false) {}
+    explicit Cv4Popup(CvPopupInfo* i) : info(i), serial(0), escape(-1), ok(false), launched(false), cancelled(false), state(0), type(0) {}
     Item& add(char kind)
     {
         Item it; it.kind = kind; it.id = it.widget = it.d1 = it.d2 = -1; it.just = 1; it.on = true;
@@ -525,6 +527,9 @@ public:
         changed();
         m_mode = INTERFACEMODE_SELECTION;
     }
+    /* Slot of the first unit in the list of the plot's units: cv4_hud_live.py lays the list out. */
+    virtual int getPlotListOffset() { return m_plotOffset; }
+    void setPlotListOffset(int n)   { m_plotOffset = n; }
     virtual void makeSelectionListDirty()  { m_dirty = true; }
     virtual void selectionListPreChange()  {}
     virtual void selectionListPostChange() { m_dirty = true; }
@@ -543,10 +548,40 @@ public:
      * stands in for it: same plot and owner. When only part of a group is
      * selected the list of possible commands can then be slightly too long;
      * the DLL still splits the group before it acts. */
+    /* All selected units as one group, as the original's program keeps it: a group of
+     * its own that belongs to no player, filled through the DLL's addUnit. With it the
+     * DLL offers what any of the selected units can do (a worker picked after a warrior).
+     * Without the DLL's functions for it: the first unit's own group, as before. */
     virtual CvSelectionGroup* getSelectionList()
     {
         CvUnit* u = head();
-        return u ? cv4live::dll().unitGroup(u) : 0;
+        if (!u) return 0;
+        typedef void* (__thiscall *CtorFn)(void*);
+        typedef void  (__thiscall *InitFn)(void*, int, int);
+        typedef void  (__thiscall *ClearFn)(void*);
+        typedef bool  (__thiscall *AddFn)(void*, CvUnit*, bool);
+        static bool looked = false; static ClearFn clear; static AddFn add;
+        if (!looked) {
+            looked = true;
+            HMODULE m = GetModuleHandleA("CvGameCoreDLL.dll");
+            CtorFn ctor = (CtorFn)cv4::proc(m, "??0CvSelectionGroupAI@@QAE@XZ");
+            InitFn init = (InitFn)cv4::proc(m, "?init@CvSelectionGroup@@QAEXHW4PlayerTypes@@@Z");
+            clear = (ClearFn)cv4::proc(m, "?clearUnits@CvSelectionGroup@@QAEXXZ");
+            add   = (AddFn)cv4::proc(m, "?addUnit@CvSelectionGroup@@QAE_NPAVCvUnit@@_N@Z");
+            if (ctor && init && clear && add) {
+                void* p = calloc(1, 4096);          /* far more than the class needs */
+                if (p) { ctor(p); init(p, 0, -1 /* NO_PLAYER */); m_list = (CvSelectionGroup*)p; }
+            }
+        }
+        if (!m_list) return cv4live::dll().unitGroup(u);
+        /* Also when a unit of it has died since: the list must not name the dead. */
+        std::vector<CvUnit*> v = units();
+        if (m_listStale || v.size() != m_listCount) {
+            m_listStale = false; m_listCount = v.size();
+            clear(m_list);
+            for (size_t i = 0; i < v.size(); ++i) add(m_list, v[i], true);
+        }
+        return m_list;
     }
 
     virtual CLLNode<IDInfo>* headSelectionListNode()
@@ -706,9 +741,9 @@ public:
     { Cv4Popup::Item& i = Cv4Popup::of(p).add('t'); i.text = s.c_str(); i.just = (int)f; }
     virtual void popupSetBodyString(CvPopup* p, CvWString s, uint f, char*, CvWString)
     { Cv4Popup::Item& i = Cv4Popup::of(p).add('x'); i.text = s.c_str(); i.just = (int)f; }
-    virtual void popupLaunch(CvPopup* p, bool bOk, PopupStates, int)
-    { Cv4Popup::of(p).ok = bOk; Cv4Popup::of(p).launched = true; }
-    virtual void popupSetPopupType(CvPopup*, PopupEventTypes, LPCTSTR) {}
+    virtual void popupLaunch(CvPopup* p, bool bOk, PopupStates s, int)
+    { Cv4Popup::of(p).ok = bOk; Cv4Popup::of(p).launched = true; Cv4Popup::of(p).state = (int)s; }
+    virtual void popupSetPopupType(CvPopup* p, PopupEventTypes t, LPCTSTR) { Cv4Popup::of(p).type = (int)t; }
     virtual void popupSetStyle(CvPopup*, const char*) {}
     virtual void popupAddDDS(CvPopup* p, const char* icon, int w, int h, CvWString)
     { Cv4Popup::Item& i = Cv4Popup::of(p).add('i'); i.icon = icon ? icon : ""; i.d1 = w; i.d2 = h; }
@@ -747,6 +782,12 @@ public:
     { cv4sound::play(cv4sound::name(id, at.x == -1.0f && at.y == -1.0f ? AUDIOTAG_2DSCRIPT : AUDIOTAG_3DSCRIPT), at); }
     virtual void addQuestMessage(PlayerTypes ePlayer, CvWString szString, int)
     { say((int)ePlayer, 10, -1, szString.c_str()); }
+    /* How a fight went: for the event log only, not shown over the map (seconds -1). */
+    virtual void addCombatMessage(PlayerTypes ePlayer, CvWString szString) { say((int)ePlayer, -1, -1, szString.c_str()); }
+    /* The event log (CONTROL_TURN_LOG): cv4_hud_live.py keeps and shows it. */
+    virtual void toggleTurnLog()            { m_turnLog = true; m_dirty = true; }
+    virtual void showTurnLog(ChatTargetTypes) { m_turnLog = true; m_dirty = true; }
+    bool takeTurnLog() { const bool b = m_turnLog; m_turnLog = false; return b; }
     void say(int player, int seconds, int color, const wchar_t* text)
     {
         cv4live::Dll& d = cv4live::dll();
@@ -822,6 +863,7 @@ private:
         m_nodes.clear();
         m_oldNodes.insert(m_oldNodes.end(), m_cityNodes.begin(), m_cityNodes.end());
         m_cityNodes.clear();
+        m_listStale = true;
         m_dirty = true;
     }
 
@@ -835,6 +877,11 @@ private:
 
     std::vector<Id> m_sel;
     std::vector<Message> m_messages;
+    bool m_turnLog = false;
+    int  m_plotOffset = 0;
+    CvSelectionGroup* m_list = 0;       /* see getSelectionList() */
+    bool m_listStale = true;
+    size_t m_listCount = 0;
     std::vector<CLLNode<IDInfo>*> m_nodes, m_oldNodes;
     InterfaceModeTypes m_mode;
     unsigned __int64 m_bits = 0;
@@ -1269,6 +1316,45 @@ inline PyObject* __cdecl py_plot_help(PyObject*, PyObject* args)
     free(b.p);
     return r;
 }
+/* path(fromX, fromY, toX, toY, mode) -> "x y turns x y turns ...": the route of the selected
+ * units from the first step to the goal, '' when there is none or the interface mode
+ * (0: none) is not one that goes to a plot (<bGotoPlot>). Worked out as the DLL
+ * does it for its own move texts (CvGame::getPlotUnits... in CvGameInterface.cpp: the
+ * interface pathfinder, MOVE_DECLARE_WAR); the pathfinder itself is ours, so the nodes
+ * are read through FAStarNode.h. The head unit's group stands for the selection. */
+inline PyObject* __cdecl py_path(PyObject*, PyObject* args)
+{
+    long fx, fy, tx, ty, mode;
+    cv4shim::argLong(args, 4, &mode, 0);
+    cv4shim::argLong(args, 0, &fx, -1);
+    cv4shim::argLong(args, 1, &fy, -1);
+    cv4shim::argLong(args, 2, &tx, -1);
+    cv4shim::argLong(args, 3, &ty, -1);
+    typedef FAStar* (__thiscall *FinderFn)(void*);
+    static FinderFn finder = (FinderFn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getInterfacePathFinder@CvGlobals@@QAEAAVFAStar@@XZ");
+    typedef void* (__thiscall *ModeInfoFn)(void*, int);
+    typedef bool  (__thiscall *GotoFn)(const void*);
+    static ModeInfoFn modeInfo = (ModeInfoFn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getInterfaceModeInfo@CvGlobals@@QAEAAVCvInterfaceModeInfo@@W4InterfaceModeTypes@@@Z");
+    static GotoFn isGoto = (GotoFn)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?getGotoPlot@CvInterfaceModeInfo@@QBE_NXZ");
+    CvDLLFAStarIFaceBase* f = cv4_create_fastar_iface();
+    CvUnit* u = iface() ? iface()->head() : 0;
+    std::string s;
+    if (dll().ok && mode > 0 && !(modeInfo && isGoto && isGoto(modeInfo(dll().globals, (int)mode)))) u = 0;
+    if (dll().ok && u && finder && f && fx >= 0 && fy >= 0 && tx >= 0 && ty >= 0 && (fx != tx || fy != ty)) {
+        FAStar* p = finder(dll().globals);
+        f->SetData(p, dll().unitGroup(u));
+        if (p && f->GeneratePath(p, (int)fx, (int)fy, (int)tx, (int)ty, false, MOVE_DECLARE_WAR, false)) {
+            std::vector<const FAStarNode*> v;
+            for (const FAStarNode* n = f->GetLastNode(p); n && n->m_pParent && v.size() < 4096; n = n->m_pParent) v.push_back(n);
+            for (size_t i = v.size(); i-- > 0; ) {
+                char b[48];
+                sprintf(b, "%s%d %d %d", s.empty() ? "" : " ", v[i]->m_iX, v[i]->m_iY, v[i]->m_iData2);
+                s += b;
+            }
+        }
+    }
+    return cv4py::api()->StringFromString(s.c_str());
+}
 /* The open pop-up: "serial 3 ok" 2 then per part "kind 3 widget 3 data1 3 data2
  * 3 on 3 just 3 icon 3 text" 2 ..., with the characters 2 and 3 as separators. */
 inline PyObject* __cdecl py_popup(PyObject*, PyObject*)
@@ -1276,7 +1362,7 @@ inline PyObject* __cdecl py_popup(PyObject*, PyObject*)
     std::wstring s;
     if (const Cv4Popup* p = iface() ? iface()->popup() : 0) {
         wchar_t b[160];
-        _snwprintf(b, 160, L"%d\x3%d\x3%d", p->serial, p->ok ? 1 : 0, p->escape);
+        _snwprintf(b, 160, L"%d\x3%d\x3%d\x3%d\x3%d", p->serial, p->ok ? 1 : 0, p->escape, p->state, p->type);
         s = b;
         for (size_t i = 0; i < p->items.size(); ++i) {
             const Cv4Popup::Item& it = p->items[i];
@@ -1349,6 +1435,7 @@ inline PyObject* __cdecl py_restart(PyObject*, PyObject* args)
 { cv4saves::restart().load = argStr(args, 0); cv4saves::restart().action = argStr(args, 1); cv4saves::restart().want = true; return cv4shim::retNone(); }
 inline PyObject* __cdecl py_setting(PyObject*, PyObject* args)
 { long n; cv4shim::argLong(args, 1, &n, 0); return cv4shim::retLong(cv4saves::setting(argStr(args, 0).c_str(), (int)n)); }
+inline PyObject* __cdecl py_cheats(PyObject*, PyObject*) { return cv4shim::retLong(Cv4UtilityFacade::cheats() > 0 ? 1 : 0); }
 inline PyObject* __cdecl py_save_dir(PyObject*, PyObject*) { return cv4py::api()->StringFromString(cv4saves::folder().c_str()); }
 inline PyObject* __cdecl py_map_script(PyObject*, PyObject* args)
 {
@@ -1442,6 +1529,59 @@ inline PyObject* __cdecl py_messages(PyObject*, PyObject*)
     }
     return cv4py::api()->UnicodeFromWideChar(s.c_str(), (int)s.size());
 }
+/* stat(what, player, index): the DLL's own count of what a player built, killed and lost
+ * (CvStatistics, kept inside its CvEventReporter); the EXE's CyStatistics read the same.
+ * what: 0 cities built, 1 cities razed, 2 units built, 3 units killed, 4 units lost,
+ * 5 buildings built, 6 religion founded, 7 golden ages. */
+inline PyObject* __cdecl py_stat(PyObject*, PyObject* args)
+{
+    long what, player, index;
+    cv4shim::argLong(args, 0, &what, -1);
+    cv4shim::argLong(args, 1, &player, -1);
+    cv4shim::argLong(args, 2, &index, 0);
+    typedef void* (__cdecl    *GetFn)();
+    typedef void* (__thiscall *RecFn)(void*, int);
+    typedef int   (__thiscall *IntFn)(void*);
+    typedef int   (__thiscall *IntAtFn)(void*, int);
+    typedef bool  (__thiscall *BoolAtFn)(void*, int);
+    static HMODULE h = 0;
+    static GetFn reporter; static RecFn record; static IntFn plain[2], ages; static IntAtFn counted[4]; static BoolAtFn founded;
+    if (!h) {
+        h = GetModuleHandleA("CvGameCoreDLL.dll");
+        reporter   = (GetFn)cv4::proc(h, "?getInstance@CvEventReporter@@SAAAV1@XZ");
+        record     = (RecFn)cv4::proc(h, "?getPlayerRecord@CvStatistics@@QAEPAVCvPlayerRecord@@H@Z");
+        plain[0]   = (IntFn)cv4::proc(h, "?getNumCitiesBuilt@CvPlayerRecord@@QBEHXZ");
+        plain[1]   = (IntFn)cv4::proc(h, "?getNumCitiesRazed@CvPlayerRecord@@QBEHXZ");
+        ages       = (IntFn)cv4::proc(h, "?getNumGoldenAges@CvPlayerRecord@@QBEHXZ");
+        counted[0] = (IntAtFn)cv4::proc(h, "?getNumUnitsBuilt@CvPlayerRecord@@QBEHH@Z");
+        counted[1] = (IntAtFn)cv4::proc(h, "?getNumUnitsKilled@CvPlayerRecord@@QBEHH@Z");
+        counted[2] = (IntAtFn)cv4::proc(h, "?getNumUnitsWasKilled@CvPlayerRecord@@QBEHH@Z");
+        counted[3] = (IntAtFn)cv4::proc(h, "?getNumBuildingsBuilt@CvPlayerRecord@@QBEHW4BuildingTypes@@@Z");
+        founded    = (BoolAtFn)cv4::proc(h, "?getReligionFounded@CvPlayerRecord@@QBE_NW4ReligionTypes@@@Z");
+    }
+    if (!dll().ok || !h || !reporter || !record || player < 0 || player >= 64 || index < 0) return cv4shim::retLong(0);
+    /* CvEventReporter is { CvDllPythonEvents (no data); CvStatistics (has virtuals) }: the
+     * statistics start at the first word that points into the DLL (their table of virtuals). */
+    char* rep = (char*)reporter();
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)((char*)h + ((const IMAGE_DOS_HEADER*)h)->e_lfanew);
+    const char* lo = (const char*)h; const char* hi = lo + nt->OptionalHeader.SizeOfImage;
+    void* stats = 0;
+    for (int off = 0; rep && off <= 8 && !stats; off += 4) {
+        const char* v = *(const char**)(rep + off);
+        if (v >= lo && v < hi) stats = rep + off;
+    }
+    void* r = stats ? record(stats, (int)player) : 0;
+    if (!r) return cv4shim::retLong(0);
+    long n = 0;
+    if (what >= 0 && what <= 1 && plain[what]) n = plain[what](r);
+    else if (what >= 2 && what <= 5 && counted[what - 2]) n = counted[what - 2](r, (int)index);
+    else if (what == 6 && founded) n = founded(r, (int)index) ? 1 : 0;
+    else if (what == 7 && ages) n = ages(r);
+    return cv4shim::retLong(n);
+}
+inline PyObject* __cdecl py_plot_offset(PyObject*, PyObject* args)
+{ long n; cv4shim::argLong(args, 0, &n, 0); if (iface()) iface()->setPlotListOffset((int)n); return cv4shim::retNone(); }
+inline PyObject* __cdecl py_turn_log(PyObject*, PyObject*) { return cv4shim::retLong(iface() && iface()->takeTurnLog() ? 1 : 0); }
 inline PyObject* __cdecl py_effect(PyObject*, PyObject* args)
 {
     long effect, x, y;
@@ -1529,6 +1669,7 @@ inline bool installPython(Cv4LiveInterface* live)
         { "film_open",  py_film_open,  cv4shim::kMethVarargs, "film_open(flag): hold back pop-ups" },
         { "look_city",  py_look_city,  cv4shim::kMethVarargs, "look_city(id): turn the camera there" },
         { "plot_help",  py_plot_help,  cv4shim::kMethVarargs, "plot_help(x, y) -> text" },
+        { "path",       py_path,       cv4shim::kMethVarargs, "path(fromX, fromY, toX, toY, mode) -> 'x y turns ...' of the selection's route" },
         { "popup",      py_popup,      cv4shim::kMethVarargs, "the open pop-up, '' if none" },
         { "popup_click",py_popup_click,cv4shim::kMethVarargs, "popup_click(serial, item); item -1 = OK" },
         { "popup_edit", py_popup_edit, cv4shim::kMethVarargs, "popup_edit(serial, item, utf8)" },
@@ -1536,6 +1677,7 @@ inline bool installPython(Cv4LiveInterface* live)
         { "save",       py_save,       cv4shim::kMethVarargs, "save(path): write it when the game allows" },
         { "restart",    py_restart,    cv4shim::kMethVarargs, "restart(path): load that save; '' = main menu" },
         { "setting",    py_setting,    cv4shim::kMethVarargs, "setting(key, preset) from CivilizationIV.ini" },
+        { "cheats",     py_cheats,     cv4shim::kMethVarargs, "cheats(): the testing keys are on" },
         { "editing",    py_editing,    cv4shim::kMethVarargs, "editing(): the WorldBuilder is open" },
         { "edit_mode",  py_edit_mode,  cv4shim::kMethVarargs, "edit_mode(on): opens or leaves the WorldBuilder" },
         { "map_script", py_map_script, cv4shim::kMethVarargs, "map_script(name): what the loaded game's map was made with" },
@@ -1554,6 +1696,9 @@ inline bool installPython(Cv4LiveInterface* live)
         { "sound",      py_sound,      cv4shim::kMethVarargs, "sound(line) for the engine: 'P AS2D_X', 'P AS3D_X x y', 'VOL ...'" },
         { "diplo",      py_diplo,      cv4shim::kMethVarargs, "diplo(verb, a, b, c) -> text: the talk with a leader" },
         { "messages",   py_messages,   cv4shim::kMethVarargs, "take the new messages to the player" },
+        { "stat",       py_stat,       cv4shim::kMethVarargs, "stat(what, player, index): the DLL's statistics of a player" },
+        { "plot_offset", py_plot_offset, cv4shim::kMethVarargs, "plot_offset(n): slot of the first unit in the plot's unit list" },
+        { "turn_log",   py_turn_log,   cv4shim::kMethVarargs, "turn_log(): the event log was asked for (once)" },
         { "done",       py_done,       cv4shim::kMethVarargs, "has the game been told to close" },
         { "hud",        py_hud,        cv4shim::kMethVarargs, "hand the finished HUD to the host" },
         { 0, 0, 0, 0 }

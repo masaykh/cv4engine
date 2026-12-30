@@ -19,7 +19,8 @@ void main()
 {
     vec4 tex = texture2D(s_texColor, v_texcoord0);
     if (u_material.w > 1.5) {
-        tex *= texture2D(s_team, v_normal.xy);
+        /* A dark map changes the colour only; how solid it is comes from the base. */
+        tex.rgb *= texture2D(s_team, v_normal.xy).rgb;
     } else if (u_material.w > 0.5) {
         vec4 emblem = texture2D(s_team, v_texcoord0);
         tex.rgb *= mix(emblem.rgb * u_colour1.rgb, u_colour2.rgb, emblem.a);

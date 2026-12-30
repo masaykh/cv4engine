@@ -149,6 +149,11 @@ if _os is not None:
              if ('python27' not in p.lower()) and (p not in _front)]
     sys.path[:] = _front + _rest
     _note('sys.path: %d entries (%d map dirs)' % (len(sys.path), len(_mapdirs)))
+    try:
+        import cv4_import
+        cv4_import.install()
+        _note('import index installed')
+    except Exception, _e: _note('no import index: %s' % _e)
 
 # ── Step 3: the allowDefaultImpl flag module ─────────────────────────────
 # Cv4PythonFacade reads `Cv4PyMgr.defaultImpl` after every dispatched call

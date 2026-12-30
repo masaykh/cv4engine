@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
@@ -25,6 +27,59 @@ extern bgfx::TextureHandle load_texture_crop(const char* path, int cols, int row
 namespace {
 std::unordered_map<std::string, bgfx::TextureHandle> g_texCache;
 std::unordered_map<std::string, std::pair<float, float>> g_texSizes;
+
+std::string lowered(std::string s)
+{
+    for (char& c : s) c = c == '\\' ? '/' : (char)tolower((unsigned char)c);
+    return s;
+}
+bool isPicture(const std::string& lowerName)
+{
+    const size_t dot = lowerName.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    const std::string e = lowerName.substr(dot);
+    return e == ".dds" || e == ".tga" || e == ".png" || e == ".bmp" || e == ".jpg";
+}
+
+/* The art's pictures by bare file name, for a button whose folder is wrong in the
+ * rules (the original finds those too). Where: a loose file's path, or the root
+ * and the name of an archive's entry. The first root wins, in it a loose file,
+ * among several the first by path. Made when first asked for. */
+struct Elsewhere { std::string file, root, entry; };
+const Elsewhere* sameNameElsewhere(const std::string& path)
+{
+    static std::unordered_map<std::string, Elsewhere> index;
+    static bool made = false;
+    if (!made) {
+        made = true;
+        namespace fs = std::filesystem;
+        for (const std::string& root : cv4engine::defaultAssetRoots()) {
+            std::vector<std::pair<std::string, std::string>> found;      /* lower-case path, path */
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(fs::path(root + "/Assets/Art"), fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                try {
+                    if (!it->is_regular_file(ec)) continue;
+                    const std::string full = it->path().generic_string(), low = lowered(full);
+                    if (isPicture(low)) found.push_back({low, full});
+                } catch (...) {}                 /* a name this code page can't spell */
+            }
+            std::sort(found.begin(), found.end());
+            for (const auto& f : found) index.emplace(f.first.substr(f.first.find_last_of('/') + 1), Elsewhere{f.second, "", ""});
+            for (const cv4engine::FpkArchive* a : cv4engine::archivesOf(root)) {
+                std::vector<std::pair<std::string, std::string>> in;
+                for (const auto& kv : a->entries()) { const std::string low = lowered(kv.first); if (isPicture(low)) in.push_back({low, kv.first}); }
+                std::sort(in.begin(), in.end());
+                for (const auto& f : in) index.emplace(f.first.substr(f.first.find_last_of('/') + 1), Elsewhere{"", root, f.second});
+            }
+        }
+        fprintf(stderr, "[hud] pictures by name: %zu\n", index.size());
+    }
+    const std::string low = lowered(path);
+    if (low.compare(0, 4, "art/") != 0 || !isPicture(low)) return nullptr;
+    const auto i = index.find(low.substr(low.find_last_of('/') + 1));
+    return i == index.end() ? nullptr : &i->second;
+}
 } // namespace
 
 namespace cv4engine {
@@ -49,7 +104,7 @@ bgfx::TextureHandle interfaceTexture(const std::string& ref)
                  : load_texture_from_file(p.c_str(), &tw, &th);
         return bgfx::isValid(h);
     };
-    auto tryArchives = [&](const std::string& root) {
+    auto tryArchives = [&](const std::string& root, const std::string& path) {
         for (const FpkArchive* a : archivesOf(root)) {
             const FpkArchive::Entry* e = a->find(path);
             std::vector<uint8_t> bytes;
@@ -63,7 +118,12 @@ bgfx::TextureHandle interfaceTexture(const std::string& ref)
     if (!path.empty() && !tryFile(path)) {
         bool found = false;
         for (const std::string& root : defaultAssetRoots())
-            if (tryFile(root + "/" + path) || tryFile(root + "/Assets/" + path) || tryArchives(root)) { found = true; break; }
+            if (tryFile(root + "/" + path) || tryFile(root + "/Assets/" + path) || tryArchives(root, path)) { found = true; break; }
+        /* Not where the rules say: a picture of that name somewhere else in the art. */
+        if (!found) if (const Elsewhere* e = sameNameElsewhere(path)) {
+            found = e->file.empty() ? tryArchives(e->root, e->entry) : tryFile(e->file);
+            if (found) fprintf(stderr, "[hud] picture %s is not there: using %s\n", path.c_str(), (e->file.empty() ? e->entry : e->file).c_str());
+        }
         if (!found) fprintf(stderr, "[hud] no picture %s\n", path.c_str());
     }
     g_texSizes[ref] = { (float)tw, (float)th };

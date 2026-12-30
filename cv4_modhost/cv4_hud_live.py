@@ -17,12 +17,12 @@ import cv4_popup
 
 import Cv4Env
 HERE = Cv4Env.host_dir + '/'
-LOG  = HERE + 'hud_live.log'
+LOGFILE = HERE + 'hud_live.log'       # (LOG, below, is the game's event log)
 _logged = {}
 
 def log(s):
     try:
-        f = open(LOG, 'a'); f.write(s + "\n"); f.close()
+        f = open(LOGFILE, 'a'); f.write(s + "\n"); f.close()
     except: pass
 
 def oops(where):
@@ -256,7 +256,7 @@ class MainScreen(object):
         l = self._list(name); row = num(row)
         if l is None or _tab.get(name) == row: return
         _tab[name] = row
-        per = max(1, self.W[name].w / max(1, l['bw'])); line = 0
+        per = _per_line(self.W[name], l)[0]; line = 0
         for k in range(row): line += (len(l['rows'].get(k, [])) + per - 1) / per
         SCROLL[name] = line
     def disableMultiListButton(self, name, row, i, tex=""):
@@ -448,7 +448,9 @@ class Iface(object):
         s = U.plot_units()
         if not s: return 0
         return s.count(',') + 1
-    def cacheInterfacePlotUnits(self, plot): self._cache = self._units(U.plot_units())
+    def cacheInterfacePlotUnits(self, plot):
+        self._cache = self._units(U.plot_units())
+        self.getPlotListOffset()        # the DLL asks for the same number when a slot is clicked
     def getNumCachedInterfacePlotUnits(self): return len(self._cache)
     def getCachedInterfacePlotUnit(self, i):
         if 0 <= i < len(self._cache): return self._cache[i]
@@ -458,7 +460,20 @@ class Iface(object):
         if 0 <= i < len(l): return l[i]
         return None
     def getPlotListColumn(self): return 0
-    def getPlotListOffset(self): return 0
+    def getPlotListOffset(self):
+        """The slot of the first unit. The list's rows fill from the bottom, as in the
+        original: the rows that stay empty are the upper ones (in a city only the
+        lowest row is used). The script adds this to its slot numbers and the DLL
+        takes it off again (CvDLLWidgetData, WIDGET_PLOT_LIST)."""
+        off = 0
+        try:
+            per = HUD[0].numPlotListButtons(); rows = GC[0].getMAX_PLOT_LIST_ROWS()
+            need = 1
+            if not self.isCityScreenUp(): need = max(1, min(rows, (self.getNumVisibleUnits() + per - 1) / per))
+            off = (rows - need) * per
+        except: off = 0
+        U.plot_offset(off)
+        return off
 
     def canHandleAction(self, i, vis): return _real(int(i)) and bool(U.can(int(i), int(bool(vis))))
     def getActionsToShow(self):
@@ -481,6 +496,19 @@ class Iface(object):
         if not str(text.encode('ascii', 'replace')).startswith("DEBUG"):
             say(8, -1, text); U.dirty()
     def addQuestMessage(self, player, text, *a): self.addMessage(player, True, 10, text)
+    def addCombatMessage(self, player, text, *a):
+        if num(player) == GC[2].getActivePlayer(): say(-1, -1, text)
+    def toggleTurnLog(self, *a): show_log()
+    showTurnLog = toggleTurnLog
+    def setShowInterface(self, v):
+        self._show = v; U.dirty()
+    def lookAtCityOffset(self, i):
+        try: U.look_city(num(i))
+        except: oops('lookAtCityOffset')
+    def isOneCitySelected(self): return len(self._cities()) == 1
+    def getHelpString(self): return u""
+    def getGotoPlot(self): return None
+    def exitingToMainMenu(self, *a): U.restart("", "")
     # cities
     def _cities(self):
         s = U.cities()
@@ -661,6 +689,21 @@ def _find(rel, roots):
         if os.path.isfile(r + "\\" + t): return (r + "\\" + t).replace("\\", "/")
     return ""
 
+_packs = {}
+def _find_first(rel, roots):
+    """As _find, but a folder further down is not asked while one before it has
+    .fpk archives that may hold the file: a mod's packed picture goes before the
+    game's loose one. Then '': the engine, which reads the archives, looks in the
+    same order of folders."""
+    t = rel.replace("/", "\\").strip().lstrip("\\")
+    for r in roots:
+        if os.path.isfile(r + "\\" + t): return (r + "\\" + t).replace("\\", "/")
+        if r not in _packs:
+            try: _packs[r] = bool([n for n in os.listdir(r) if n.lower().endswith('.fpk')])
+            except: _packs[r] = False
+        if _packs[r]: return ""
+    return ""
+
 def texture(tex, style):
     """'path' or 'path|cols|rows|col|row'. Files that are not loose keep their
     relative name; the engine looks those up in the .fpk archives."""
@@ -672,7 +715,7 @@ def texture(tex, style):
     if t:
         parts = [p.strip() for p in t.split(",")]
         if len(parts) >= 2 and not parts[0]: parts = parts[1:]
-        r = _find(parts[0], _roots[0]) or parts[0]
+        r = _find_first(parts[0], _roots[0]) or parts[0]
         # ",picture,sheet,column,row": the sheet's cell counts. The picture is
         # often only a stand-in (Aesthetics names Corporation.dds).
         f = ""; c = 8; n = 16
@@ -764,13 +807,12 @@ def snapshot():
         k = w.kind
         if k == 'L':
             l = w.extra; bw = l['bw']; bh = l['bh']; cy = y
-            per = max(1, w.w / max(1, bw))
+            per, lines = _per_line(w, l)
             rows = l['rows'].keys(); rows.sort()
-            lines = 0
-            for r in rows: lines += (len(l['rows'][r]) + per - 1) / per
-            skip = _scroll(n, lines, max(1, (w.h + 2) / max(1, bh)))
-            if skip or lines > max(1, (w.h + 2) / max(1, bh)):
-                row('Z', w, x, y, w.w, w.h, "", -1, ORDER.index(n), -1, True, "", "")
+            shown = max(1, (w.h + 2) / max(1, bh))
+            skip = _scroll(n, lines, shown)
+            if skip or lines > shown:
+                row('Z', w, x, y, w.w, w.h, "", -1, ORDER.index(n), -1, True, "list:%d:%d:%d" % (skip, shown, lines), "")
             cy -= skip * bh
             for r in rows:
                 i = 0
@@ -848,7 +890,8 @@ def popup_lines():
     if not s or getattr(p, "first", 0): return script_popup()
     parts = s.split(u"\x02")
     head = parts[0].split(u"\x03")
-    out = ["POPUP\t%d\t%d\t%d" % (int(head[0]), int(head[1]), int(head[2]))]
+    while len(head) < 5: head.append(u"0")
+    out = ["POPUP\t%d\t%d\t%d\t%d\t%d" % (int(head[0]), int(head[1]), int(head[2]), int(head[3]), int(head[4]))]
     i = 0
     for p in parts[1:]:
         kind, wt, d1, d2, on, just, icon, text = p.split(u"\x03", 7)
@@ -884,7 +927,7 @@ def script_popup():
         a, b = -1, -1
         if q.kind == 'i': a, b = picture_size(tex, q.w, q.h)
         if q.kind == 'e': a = q.w
-        if q.kind == 'v': a, b = q.w, q.h
+        if q.kind in 'vVZ': a, b = q.w, q.h
         if q.wt >= 0: a, b = p.serial, i
         out.append("PART\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s" % (
             i, q.kind, q.wt, a, b, q.on, q.just, tex, _utf(q.t)))
@@ -915,6 +958,18 @@ class CyAudioGame(object):
     def Play2DSound(self, s): play(s)
     def Play3DSound(self, s, x, y, z): play(s, x, y)
 
+class CyStatistics(object):
+    """What a player built, killed and lost. The DLL counts; the EXE only handed it on."""
+    def getPlayerNumCitiesBuilt(self, p): return U.stat(0, num(p), 0)
+    def getPlayerNumCitiesRazed(self, p): return U.stat(1, num(p), 0)
+    def getPlayerNumUnitsBuilt(self, p, i): return U.stat(2, num(p), num(i))
+    def getPlayerNumUnitsKilled(self, p, i): return U.stat(3, num(p), num(i))
+    def getPlayerNumUnitsLost(self, p, i): return U.stat(4, num(p), num(i))
+    def getPlayerNumBuildingsBuilt(self, p, i): return U.stat(5, num(p), num(i))
+    def getPlayerReligionFounded(self, p, i): return bool(U.stat(6, num(p), num(i)))
+    def getPlayerNumGoldenAges(self, p): return U.stat(7, num(p), 0)
+    def getPlayerTimePlayed(self, p): return 0
+
 MSGS = []          # [seq, gone after, line]
 _mseq = [0]
 
@@ -926,12 +981,49 @@ def say(seconds, color, text):
             c = GC[0].getColorInfo(num(color)).getColor()
             rgb = "%d,%d,%d" % (c.r * 255, c.g * 255, c.b * 255)
     except: pass
+    try: turn = GC[2].getGameTurn()
+    except: turn = 0
+    LOG.append((turn, rgb, _uni(text))); del LOG[:-300]
+    if num(seconds) < 0: return             # a fight's report: only the log has it
     seconds = max(4, min(30, num(seconds)))
     _mseq[0] += 1
     MSGS.append([_mseq[0], time.time() + seconds, "MSG\t%d\t%d\t%s\t%s" % (_mseq[0], seconds, rgb, _utf(text))])
     del MSGS[:-12]
 
+def _per_line(w, l):
+    """Buttons a line and lines of a list of buttons. A list too long for its box
+    keeps 12 px at the right free for the scroll bar."""
+    bw = max(1, l['bw']); bh = max(1, l['bh'])
+    for room in (w.w, w.w - 12):
+        per = max(1, room / bw); lines = 0
+        for r in l['rows'].values(): lines += (len(r) + per - 1) / per
+        if lines <= max(1, (w.h + 2) / bh): break
+    return per, lines
+
+LOG = []           # (turn, "r,g,b", text): all that was said, for the event log
+
+def show_log():
+    """The event log, as CONTROL_TURN_LOG opens it; asked again, it closes."""
+    try:
+        import cv4_popup
+        for p in cv4_popup.QUEUE:
+            if getattr(p, 'log', 0):
+                cv4_popup.QUEUE.remove(p); U.dirty(); return
+        p = cv4_popup.CyPopup(); p.log = 1
+        p.setHeaderString(GC[1].CyTranslator().getText("TXT_KEY_EVENT_LOG", ()))
+        lines = []; last = None
+        for turn, rgb, t in LOG[-40:]:
+            if turn != last:
+                last = turn
+                lines.append(u"<color=255,255,0,255>%s</color>" % _uni(GC[1].CyGameTextMgr().getTimeStr(turn, False)))
+            if rgb != "255,255,255": t = u"<color=%s,255>%s</color>" % (rgb, t)
+            lines.append(t)
+        p.setBodyString(u"\n".join(lines), 1)
+        p.launch(True)
+    except: oops('event log')
+
 def message_lines():
+    if U.turn_log(): show_log()
     s = U.messages()
     if s:
         for m in s.split(u"\x02"):
@@ -982,7 +1074,7 @@ def publish():
     except: oops('signs'); g = ""
     try: g += view_lines()
     except: oops('map view')
-    s = _state['base'] + g + w + p + m + _state['help']
+    s = _state['base'] + _state.get('path', "") + _state.get('far', "") + g + w + p + m + _state['help']
     if U.done(): s += "QUIT\n"
     if _asked[0]: s += "MOUSE\n"
     if 'ScreenResolution' in sys.modules: s += "HOVER\n"
@@ -1043,6 +1135,7 @@ def install(C, MI, themes, assets, resources):
     iface = Iface(show)
     C.CyInterface = lambda: iface
     C.CyAudioGame = CyAudioGame
+    C.CyStatistics = CyStatistics
     C.CyMessageControl.sendModNetMessage = _mod_message
     # The mod's modules did "from CvPythonExtensions import *", so each holds
     # its own copy of the old name.
@@ -1052,6 +1145,9 @@ def install(C, MI, themes, assets, resources):
             except: pass
         if m is not None and hasattr(m, 'CyAudioGame'):
             try: m.CyAudioGame = CyAudioGame
+            except: pass
+        if m is not None and hasattr(m, 'CyStatistics') and m is not sys.modules[__name__]:
+            try: m.CyStatistics = CyStatistics
             except: pass
     import cv4_compat
     log("renewed: %d" % cv4_compat.renew(C))
@@ -1206,13 +1302,26 @@ def view_action(wt, d1):
         if ct != int(getattr(C.ControlTypes, _CONTROLS[b], -2)): continue
         if b == 'GlobeToggle':
             import cv4_saves
-            cv4_saves.say("The globe view is not available yet.", "COLOR_RED")
+            far_view(not cv4_saves.FAR[0])
+            return True
+        if b in ('ResourceIcons', 'UnitIcons'):
+            # These two are globe layers that also show in the near view.
+            import cv4_globe
+            cv4_globe.toggle(cv4_globe.find({'ResourceIcons': 'RESOURCES', 'UnitIcons': 'UNITS'}[b]))
             return True
         VIEW[b] = not VIEW[b]; _view['at'] = -99.0
         if b == 'ScoresVisible': C.CyInterface().setDirty(C.InterfaceDirtyBits.Score_DIRTY_BIT, True)
         U.dirty()
         return True
     return False
+
+_far = [0]             # the count of the last request for the far view or the near one
+def far_view(on):
+    """Ask the engine to go up to the far view (the original's globe view) or back.
+    The count is never one an earlier game of this engine used."""
+    _far[0] = max(_far[0] + 1, int(time.time() * 10) % 1000000000)
+    _state['far'] = "FARVIEW\t%d\t%d\n" % (_far[0], int(bool(on)))
+    publish()
 
 def _yields():
     """Food, production and commerce of every plot the player knows, as three
@@ -1248,7 +1357,9 @@ def view_lines():
     if VIEW['ResourceIcons']:
         if _view['bonus'] is None:
             g = GC[0]
-            _view['bonus'] = "".join(["ICON\tb\t%d\t%s\n" % (i, texture(g.getBonusInfo(i).getButton(), "")) for i in xrange(g.getNumBonusInfos())])
+            import cv4_globe
+            _view['bonus'] = "".join(["ICON\tb\t%d\t%s\n" % (i, texture(g.getBonusInfo(i).getButton(), ""))
+                                      for i in xrange(g.getNumBonusInfos()) if cv4_globe.shows_bonus(i)])
         s += _view['bonus']
     if VIEW['Yields'] or VIEW['UnitIcons']:
         # Worked out anew now and then, not with every change of the interface.
@@ -1263,6 +1374,8 @@ def view_lines():
 def widget(wt, d1, d2):
     """Do what the DLL does for a click on this widget. True when it acted."""
     if view_action(int(wt), int(d1)): return True
+    import cv4_globe
+    if cv4_globe.widget(int(wt), int(d1)): return True
     return U.execute(int(wt), int(d1), int(d2)) == 1
 
 def _wb_page():
@@ -1294,6 +1407,8 @@ def command(verb, a, b, c, d):
         elif verb == 'key':
             import cv4_screens
             if cv4_screens.main_key(a): return
+            if a == int(C.InputTypes.KB_Z) and U.keys() == 2 and U.cheats():        # Ctrl+Z, as in the original: the whole map
+                GC[2].toggleDebugMode(); U.dirty(); return
             i = U.hotkey(a, b, c)
             if i >= 0: widget(int(C.WidgetTypes.WIDGET_ACTION), i, -1)
             elif not U.keys(): _numpad(C, a)
@@ -1319,7 +1434,11 @@ def command(verb, a, b, c, d):
             elif a == cv4_advstart.HELP: help_text(d, cv4_advstart.help(b, c))
             elif a == cv4_worldbuilder.HELP: help_text(d, cv4_worldbuilder.help(b, c))
             elif a == cv4_options.HELP: help_text(d, cv4_options.help(b, c))
-            else: help_text(d, U.help(a, b, c))
+            else:
+                import cv4_globe
+                t = cv4_globe.help(a, b)
+                if t is None: t = U.help(a, b, c)
+                help_text(d, t)
         elif verb == 'menu' and _wb_page(): pass
         elif verb == 'menu': U.execute(int(C.WidgetTypes.WIDGET_MENU_ICON), -1, -1)
         elif verb in ('save', 'load', 'quicksave', 'quickload'):
@@ -1334,13 +1453,34 @@ def command(verb, a, b, c, d):
             import CvScreensInterface
             CvScreensInterface.showOptionsScreen()
         elif verb == 'plothelp': help_text(c, U.plot_help(a, b))
+        elif verb == 'farview':
+            # The engine's far view came on (1) or went (0): the scripts' globe view.
+            import cv4_saves
+            if cv4_saves.FAR[0] != (a > 0):
+                cv4_saves.FAR[0] = a > 0
+                import cv4_globe
+                cv4_globe.far(a > 0)
+                C.CyInterface().setDirty(C.InterfaceDirtyBits.GlobeInfo_DIRTY_BIT, True)
+                U.dirty()
+        elif verb == 'aim':
+            # The move the player aims (right button held, or a mode that goes to a
+            # plot): its route for the engine to show; -1 -1 ends it.
+            u = C.CyInterface().getHeadSelectedUnit(); r = ""
+            if a >= 0 and b >= 0 and u is not None and not u.isNone() and u.getDomainType() != int(C.DomainTypes.DOMAIN_AIR):
+                r = U.path(u.getX(), u.getY(), a, b, U.mode())
+            _state['path'] = r and "PATH\t%s\n" % "\t".join(r.split()) or ""
+            publish()
         elif verb == 'target':
             # A map click with the selection: the current mode's mission, or a
             # plain move. The DLL checks whether it is allowed.
             m = U.mode()
             mission = int(C.MissionTypes.MISSION_MOVE_TO)
-            if m != 0 and not c:
-                mission = int(GC[0].getInterfaceModeInfo(m).getMissionType())
+            if m != 0 and c <= 0:           # c is 1 for the right button, absent (-1) for a click in a mode
+                # The mode's own mission: every mode of the game's XML is either
+                # MISSION_<its name> or a plain move (go to, air strike, rebase).
+                name = str(C.InterfaceModeTypes.values[m])[len('INTERFACEMODE_'):]
+                mission = GC[0].getInfoTypeForString('MISSION_' + name)
+                if mission < 0: mission = int(C.MissionTypes.MISSION_MOVE_TO)
             U.mode(0)
             if mission == int(C.MissionTypes.MISSION_MOVE_TO) and U.selection():
                 # Asks before a move that would mean war.

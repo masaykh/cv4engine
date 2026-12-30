@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "imgui/imgui.h"
+#include <SDL3/SDL.h>
 #include <bgfx/bgfx.h>
 #include <bx/math.h>
 #include "asset_roots.h"
@@ -72,6 +73,7 @@ struct Hud {
     bool part = false;                           /* the "screen" is the main interface's own lists that scroll */
     int popupEsc = -1;                          /* the item Escape stands for */
     int popup = 0; bool popupOk = false;         /* serial, 0 = none */
+    int popupState = 0, popupType = 0;           /* PopupStates (2: at the side), PopupEventTypes (2: research) */
     std::vector<Part> parts;
     int helpSeq = 0; float helpX = 0, helpY = 0, helpW = 350;
     std::string help;
@@ -85,11 +87,16 @@ struct Hud {
     std::vector<MapSign> signs;
     MapView view;
     int look = 0, lookX = 0, lookY = 0;
+    int far_ = 0; bool farOn = false;            /* FARVIEW: its count, and the view asked for */
+    float turn = 0;                              /* degrees a script turned the view (CyCamera.SetBaseTurn) */
+    bool noEscape = false;                       /* Escape leaves the screen open (setCloseOnEscape) */
     bool over = false;                           /* the screen is a window over the map */
     bool beside = false;                         /* map and interface stay in use around it */
     std::vector<MapMark> marks;
     int aimX = -1, aimY = -1;                    /* the plot such a screen wants marked */
+    std::vector<int> path;                       /* route of the move being aimed: x, y, turns per plot */
     bool world = false;                          /* the map stays in sight around the screen */
+    bool clear = false;                          /* ... and is not dimmed */
     int screen = 0;                              /* serial of the open screen, 0 = none */
     float sx = 0, sy = 0, sw = 0, sh = 0;
     std::vector<Widget> onScreen;
@@ -112,6 +119,10 @@ bool  g_popShown = false;
 int   g_popAnswered = 0;                         /* serial already clicked away */
 int   g_popSerial = 0;
 float g_popScroll = 0, g_popMaxScroll = 0;
+/* The scroll bar the mouse holds: 1 the pop-up's, 2 a list of the main interface. */
+struct Grip { int kind = 0, list = -1; float grab = 0; int told = -1; double when = 0; };
+Grip g_grip;
+std::string g_listScroll;                        /* action that a dragged list bar asks for */
 /* Text boxes of the open pop-up: part index -> text. */
 struct Edit { std::string text; int most; bool fresh; };
 std::map<int, Edit> g_edits;
@@ -130,11 +141,16 @@ std::vector<Area> g_areas;                       /* as drawn; more: how far it c
 struct Bar { std::string name; bool across; float x0, y0, x1, y1, more; };
 std::vector<Bar> g_bars;
 std::string g_dragName; bool g_dragAcross = false, g_dragging = false;
+/* The slider the mouse holds: the stop last told. Until: 0 while held, then how
+ * long its grip stays where it was let go, waiting for the script's answer. */
+std::string g_slideName; int g_slideSent = -1; double g_slideUntil = 0;
+std::deque<std::string> g_slideActs;             /* "screen slide" for each stop passed */
 std::string g_dropOpen; int g_dropFirst = 0;     /* the pull-down that is open */
 struct DropHit { int item; float x0, y0, x1, y1; };
 std::vector<DropHit> g_dropHits;
 std::string g_boxName, g_boxText, g_boxSent;     /* the text box being typed in */
 int g_boxMost = 60;
+bool g_boxAll = false;                           /* all of its text is marked (Ctrl+A) */
 std::string g_overNow, g_overTold;               /* widget the script hears about */
 bgfx::TextureHandle g_filmPicture = BGFX_INVALID_HANDLE;
 float g_filmAspect = 4.f / 3; int g_filmOver = 0;       /* g_filmOver: the serial of the one that ended */
@@ -540,19 +556,36 @@ struct Painter {
         return ImVec4(x0, w.y, x1, y);
     }
 
-    /* extra: "fraction:r,g,b,a;..." from left to right. */
+    /* extra: "fraction:r,g,b,a;..." from left to right. Drawn as the theme's
+     * progress bar: its track, the parts in their colours, its frame on top. */
     void bar(const Widget& w) const
     {
         const bool thin = w.w < 60;              /* health under a unit button */
+        const std::string in = "GFC_CtrlTheme_Bitmap_Control_Progress_Skin_";
+        const ThemeSkin* track = thin ? nullptr : theme().skin("StandardProgress", in + "HInner_Default");
+        const ThemeSkin* fill  = thin ? nullptr : theme().skin("StandardProgress", in + "HFillLeft_Default");
+        const ThemeSkin* edge  = thin ? nullptr : theme().skin("StandardProgress", in + "HBorder_Default");
+        const bool skinned = track && fill && edge;
         const float bh = thin ? 5.f : std::min(w.h - 6, 21.f), y = w.y + (w.h - bh) / 2;
         const float x = w.x + (thin ? 1 : 3), bw = w.w - (thin ? 2 : 6);
-        dl->AddRectFilled(pt(x - 1, y - 1), pt(x + bw + 1, y + bh + 1), IM_COL32(0, 0, 0, 190), thin ? 0 : 3 * k);
+        if (skinned) drawSkin(dl, k, track, w.x + ox, w.y + oy, w.w, w.h);
+        else dl->AddRectFilled(pt(x - 1, y - 1), pt(x + bw + 1, y + bh + 1), IM_COL32(0, 0, 0, 190), thin ? 0 : 3 * k);
         float at = 0;
         for (const std::string& part : split(w.extra, ';')) {
             float f = 0; int c[4] = {0, 0, 0, 0};
             if (sscanf(part.c_str(), "%f:%d,%d,%d,%d", &f, c, c + 1, c + 2, c + 3) != 5) continue;
             f = std::min(std::max(f, 0.f), 1 - at);
             if (f <= 0) continue;
+            if (skinned) {
+                /* The white picture of the fill takes the part's colour; black is "empty": the track. */
+                if (c[0] + c[1] + c[2] > 0) {
+                    dl->PushClipRect(pt(x + at * bw, w.y), pt(x + (at + f) * bw, w.y + w.h), true);
+                    drawSkin(dl, k, fill, w.x + ox, w.y + oy, w.w, w.h, 1, (int)fill->size() - 1, IM_COL32(c[0], c[1], c[2], c[3]));
+                    dl->PopClipRect();
+                }
+                at += f;
+                continue;
+            }
             const ImU32 lit = IM_COL32(c[0], c[1], c[2], c[3] * 9 / 10);
             const ImU32 dim = IM_COL32(c[0] / 2, c[1] / 2, c[2] / 2, c[3] * 9 / 10);
             const float mid = pt(0, y + bh * 0.4f).y;
@@ -561,7 +594,10 @@ struct Painter {
             dl->AddRectFilledMultiColor(ImVec2(a.x, mid), b, lit, lit, dim, dim);
             at += f;
         }
+        if (skinned) drawSkin(dl, k, edge, w.x + ox, w.y + oy, w.w, w.h);
     }
+    /* The middle of a bar's picture, where a text over it belongs. */
+    static float barMiddle(const Widget& w) { return w.y + 3 + (w.h - 3) / 2 - 0.5f; }
 
     void button(const Widget& w, bool hover) const
     {
@@ -671,6 +707,26 @@ struct Painter {
     }
 };
 
+/* An upright scroll bar the theme's way. at, shown, all: in any one unit.
+ * Returns the grip's top and length along it, in layout pixels. */
+ImVec2 scrollBar(const Painter& p, float x, float y, float w, float h, float at, float shown, float all, bool hot)
+{
+    const float len = std::max(16.f, std::min(h, h * shown / std::max(1.f, all)));
+    const float pos = all > shown ? (h - len) * std::min(1.f, std::max(0.f, at / (all - shown))) : 0;
+    const ThemeSkin* shaft = theme().skin("StandardScroll", "GFC_CtrlTheme_Bitmap_Control_Scroll_Skin_VShaft_Default");
+    const std::string in = "GFC_CtrlTheme_Bitmap_Control_Button_Skin_";
+    const ThemeSkin* grip = hot ? theme().skin("Scroll_VGripButton", in + "Rollover") : nullptr;
+    if (!grip) grip = theme().skin("Scroll_VGripButton", in + "Default");
+    if (shaft) drawSkin(p.dl, p.k, shaft, x + p.ox, y + p.oy, w, h);
+    else {
+        p.dl->AddRectFilled(p.pt(x, y), p.pt(x + w, y + h), IM_COL32(20, 14, 8, 200), 3 * p.k);
+        p.dl->AddRect(p.pt(x, y), p.pt(x + w, y + h), IM_COL32(110, 88, 60, 200), 3 * p.k);
+    }
+    if (grip) drawSkin(p.dl, p.k, grip, x + p.ox, y + pos + p.oy, w, len);
+    else p.dl->AddRectFilled(p.pt(x + 1, y + pos), p.pt(x + w - 1, y + pos + len), hot ? IM_COL32(210, 176, 120, 255) : IM_COL32(176, 140, 92, 255), 3 * p.k);
+    return ImVec2(y + pos, len);
+}
+
 /* Text in a box: Civ4 justify 2 right, 4 centre. Returns its height. */
 float boxText(const Painter& p, const std::string& s, float x, float y, float w, int just, int font)
 {
@@ -702,40 +758,134 @@ void drawPopup(const Painter& p, const Hud& h, float W, float H, float mx, float
         }
     }
 
-    const float pad = 18, icon = 32, gap = 4;
-    float inner = 320, widest = 560;
+    /* The production and research questions stand at the side of the window,
+     * as plain lists (the DLL launches them "minimized"). */
+    const bool side = h.popupState == 2;
+    const float pad = side ? 14 : 18, icon = side ? 28 : 32, gap = side ? 1 : 4;
+    float inner = side ? 300 : 320, widest = side ? 340 : 560;
+    /* 'T': a tab; those that follow one another make a strip. 'K': the parts from
+     * here to the next 'K' stand in columns, filled one after the other: just =
+     * columns + 100 * rows in a column (no rows: as many in each; 1: the columns end). */
+    /* 'Z': the window is at least d1 wide and d2 high, whatever it holds (a window with
+     * tabs keeps its size from tab to tab). What is left over goes into the last block
+     * of columns, or above the last row of buttons. 'b' with just 5: a button as wide as
+     * its text; those that follow one another stand side by side in the middle.
+     * 'V': an upright slider, d1 of d2; in a block that grows it grows along. */
+    const float tabH = 30, between = 18, rowH = 28, rowGap = 12;
+    const size_t count = h.parts.size();
+    int columns = 1; float strip = 0, sizeW = 0, sizeH = 0;
     for (const Part& q : h.parts) {
         float w = 0;
         textHeight(q.text, q.kind == 't' ? 22.f : 16.f, 0, &w);
+        if (q.kind == 'Z') { sizeW = (float)q.d1; sizeH = (float)q.d2; continue; }
+        if (q.kind == 'K') { columns = std::max(1, q.just % 100); if (columns > 1) widest = std::max(widest, 760.f); continue; }
+        if (q.kind == 'T') { strip += w + 24; inner = std::max(inner, strip + 4); continue; }
+        strip = 0;
         if (q.kind == 'b') w += q.tex.empty() ? 28 : icon + 28;
         if (q.kind == 'c' || q.kind == 'r') w += 30;
         if (q.kind == 'v') w += 230;
         if (q.kind == 'i') { w = (float)q.d1; widest = std::max(widest, w + 4); }
-        inner = std::max(inner, w + 4);
+        inner = std::max(inner, columns > 1 ? (w + 4) * columns + between * (columns - 1) + 16 : w + 4);
     }
     inner = std::min(inner, std::min(widest, W - 80));
+    if (sizeW > 0) inner = std::max(inner, std::min(sizeW, W - 40) - 2 * pad);
+    auto rowWidth = [](const Part& q) { float w = 0; textHeight(q.text, 16, 0, &w); return std::max(60.f, w + 28); };
 
-    std::vector<float> hs;
-    float total = 0;
-    for (const Part& q : h.parts) {
-        float ph = 0;
+    auto partHeight = [&](const Part& q, float room) {
         switch (q.kind) {
-        case 't': ph = textHeight(q.text, 22, inner) + 8; break;
-        case 'x': ph = textHeight(q.text, 16, inner) + 8; break;
-        case 'b': ph = std::max(textHeight(q.text, 16, inner - (q.tex.empty() ? 24 : icon + 24)) + 8,
-                                q.tex.empty() ? 28.f : icon + 4) + gap; break;
-        case 'c': case 'r': case 'e': case 'v': ph = 26; break;
-        case 's': ph = 10; break;
-        case 'i': ph = q.d2 + 8.f; break;
+        case 'V': return 150.f;
+        case 't': return textHeight(q.text, 22, room) + 8;
+        case 's': return side ? 4.f : 10.f;
+        case 'x': return textHeight(q.text, 16, room) + 8;
+        case 'b': return std::max(textHeight(q.text, 16, room - (q.tex.empty() ? 24 : icon + 24)) + 8,
+                                  q.tex.empty() ? 28.f : icon + 4) + gap;
+        case 'c': case 'r': case 'e': case 'v': return 26.f;
+        case 'i': return q.d2 + (side ? 4.f : 8.f);
         }
-        hs.push_back(ph); total += ph;
+        return 0.f;
+    };
+    /* Each part's place in the window's inside: left, top, width, height. */
+    std::vector<float> hs(count, 0.f), xs(count, 0.f), ys(count, 0.f), ws(count, inner);
+    std::vector<ImVec4> blocks;                  /* the columns' grounds: top, height */
+    float total = 0;
+    size_t lastBlock = count, lastRow = count;   /* where they begin, for what a 'Z' leaves over */
+    auto layout = [&](float grow) {
+    blocks.clear(); total = 0;
+    const size_t growBlock = lastBlock, growRow = lastBlock < count ? count : lastRow;
+    for (size_t i = 0; i < count; ) {
+        const Part& q = h.parts[i];
+        if (q.kind == 'b' && q.just == 5) {              /* a row of buttons */
+            if (i == growRow) total += grow;
+            lastRow = i;
+            size_t end = i; float all = -rowGap;
+            for (; end < count && h.parts[end].kind == 'b' && h.parts[end].just == 5; ++end) all += rowWidth(h.parts[end]) + rowGap;
+            float bx = floorf((inner - all) / 2);
+            for (; i < end; ++i) {
+                xs[i] = bx; ys[i] = total + 4; ws[i] = rowWidth(h.parts[i]); hs[i] = rowH + gap; bx += ws[i] + rowGap;
+            }
+            total += 4 + rowH + gap;
+            continue;
+        }
+        if (q.kind == 'T') {
+            float tx = 0;
+            for (; i < count && h.parts[i].kind == 'T'; ++i) {
+                float w = 0;
+                textHeight(h.parts[i].text, 16, 0, &w);
+                xs[i] = tx; ys[i] = total; ws[i] = w + 22; hs[i] = tabH; tx += w + 24;
+            }
+            total += tabH + 6;
+            continue;
+        }
+        if (q.kind == 'K') {
+            ys[i] = total;
+            size_t end = i + 1;
+            while (end < count && h.parts[end].kind != 'K') ++end;
+            const int n = std::max(1, q.just % 100);
+            const size_t members = end - i - 1, rows = q.just >= 100 ? (size_t)(q.just / 100) : (members + n - 1) / n;
+            if (n > 1 && members) {
+                const float more = i == growBlock ? grow : 0;
+                lastBlock = i;
+                const float cw = floorf((inner - 16 - between * (n - 1)) / n);
+                float deepest = 0, down = 0, plain = 0;
+                for (size_t m = 0; m < members; ++m) {
+                    const size_t at = i + 1 + m;
+                    if (m % rows == 0 && m / rows < (size_t)n) down = plain = 0;
+                    xs[at] = 8 + (float)std::min(m / rows, (size_t)n - 1) * (cw + between); ys[at] = total + 8 + down; ws[at] = cw;
+                    hs[at] = partHeight(h.parts[at], cw);
+                    plain += hs[at];
+                    if (h.parts[at].kind == 'V') hs[at] += std::min(more, 110.f);
+                    down += hs[at]; deepest = std::max(deepest, std::max(down, plain + more));
+                }
+                blocks.push_back(ImVec4(total, deepest + 16, 0, 0));
+                total += deepest + 16 + 4;
+                i = end;
+            } else ++i;
+            continue;
+        }
+        ys[i] = total; hs[i] = partHeight(q, inner); total += hs[i];
+        ++i;
+    }
+    };
+    layout(0);
+    if (sizeH > 0) {
+        const float least = std::min(sizeH - 2 * pad, H - 160) - (h.popupOk ? 36.f : 0.f);
+        if (least > total && (lastBlock < count || lastRow < count)) layout(least - total);
     }
     const float okH = h.popupOk ? 36.f : 0.f;
-    const float view = std::min(total, H - 160 - okH);
+    const float view = std::min(total, (side ? floorf(H * 0.4f) - 2 * pad : H - 160) - okH);
     g_popMaxScroll = std::max(0.f, total - view);
     g_popScroll = std::min(std::max(g_popScroll, 0.f), g_popMaxScroll);
-    const float w = inner + 2 * pad + (g_popMaxScroll > 0 ? 12 : 0), hh = view + okH + 2 * pad;
-    const float x = floorf((W - w) / 2), y = floorf((H - hh) * 0.4f);
+    const float w = inner + 2 * pad + (g_popMaxScroll > 0 ? 16 : 0), hh = view + okH + 2 * pad;
+    float x = floorf((W - w) / 2), y = floorf((H - hh) * 0.4f);
+    if (side) {
+        /* Under the panel in that corner: research on the left, the rest on the right. */
+        const bool left = h.popupType == 2;
+        float under = 0;
+        for (const Widget& q : h.widgets)
+            if ((q.kind == 'I' || q.kind == 'P') && q.y <= 0 && q.h < H / 4 && q.w > 40 && q.w < W / 2
+                && (left ? q.x <= 0 : q.x + q.w >= W - 1)) under = std::max(under, q.y + q.h);
+        x = left ? 11 : W - w - 11; y = under + 14;
+    }
     const float k = p.k;
     g_popRect = ImVec4(x * k, y * k, (x + w) * k, (y + hh) * k);
 
@@ -749,26 +899,63 @@ void drawPopup(const Painter& p, const Hud& h, float W, float H, float mx, float
         if (y1 <= y0) return;
         const bool grey = q && (q->kind == 'b' ? !q->on : q->just == 99);
         const bool hot = !grey && over && mx >= bx * k && mx < (bx + bw) * k && my >= y0 * k && my < y1 * k;
-        if (!keepsOpen)
+        if (side && q) { if (hot) p.dl->AddRectFilled(p.pt(bx, y0), p.pt(bx + bw, y1), IM_COL32(255, 235, 200, 40), 3 * k); }
+        else if (!keepsOpen)
             p.cellSlice("Resource/Civ4/Custom/button_flat.tga", 69, 96, 0, hot ? 24.f : 0.f, 69, 24,
                         {8, 8, 8, 8}, bx, by, bw, bh);
         g_popHits.push_back({item, keepsOpen, bx * k, y0 * k, (bx + bw) * k, y1 * k, q, grey});
     };
     p.dl->PushClipRect(p.pt(x, top), p.pt(x + w, top + view), true);
-    float cy = top - g_popScroll;
-    const float cx = x + pad;
+    for (const ImVec4& b : blocks) {
+        const float y0 = top - g_popScroll + b.x;
+        const ThemeSkin* ground = theme().skin("Panel_Black25", "GFC_CtrlTheme_Bitmap_Control_Panel_Skin_Inner_Default");
+        if (ground) drawSkin(p.dl, k, ground, x + pad + p.ox, y0 + p.oy, inner, b.y);
+        else p.dl->AddRectFilled(p.pt(x + pad, y0), p.pt(x + pad + inner, y0 + b.y), IM_COL32(0, 0, 0, 64), 5 * k);
+    }
+    const float whole = inner;
     for (size_t i = 0; i < h.parts.size(); ++i) {
         const Part& q = h.parts[i];
-        const float ph = hs[i];
+        const float ph = hs[i], cy = top - g_popScroll + ys[i], cx = x + pad + xs[i], inner = ws[i];
         if (cy + ph > top && cy < top + view) switch (q.kind) {
-        case 't': boxText(p, q.text, cx, cy, inner, 4, 0); break;
+        case 'T': {                                      /* a tab of the strip */
+            button(cx, cy, inner, ph, q.index, true, &q);
+            const bool hot = over && mx >= cx * k && mx < (cx + inner) * k && my >= cy * k && my < (cy + ph) * k;
+            const ThemeSkin* s = theme().skin("GFC_Control_StandardTab_Style/GFC_CtrlTheme_Bitmap_Control_Tab_SkinStyle_Top_Begin_BaseLevel_Single",
+                std::string("GFC_CtrlTheme_Bitmap_Control_Tab_Skin_Full_") + (q.on ? "Select" : hot ? "Rollover" : "Default"));
+            if (s) drawSkin(p.dl, k, s, cx + p.ox, cy + p.oy, inner, ph);
+            else p.dl->AddRectFilled(p.pt(cx, cy), p.pt(cx + inner, cy + ph), q.on ? IM_COL32(250, 225, 170, 255) : IM_COL32(185, 170, 145, 255), 4 * k);
+            Widget t;
+            t.kind = 'T'; t.text = q.text; t.x = cx + inner / 2; t.y = cy + 5; t.just = 4; t.font = 3; t.extra = "dark";
+            p.text(t);
+            if (i + 1 >= h.parts.size() || h.parts[i + 1].kind != 'T')
+                p.dl->AddLine(p.pt(x + pad, cy + ph), p.pt(x + pad + whole, cy + ph), IM_COL32(214, 190, 150, 110), k);
+            break;
+        }
+        case 't': boxText(p, q.text, cx, cy, inner, side ? q.just : 4, 0); break;
         case 'x': boxText(p, q.text, cx, cy, inner, q.just, 3); break;
         case 'b': {
-            const float bh = ph - gap, tx = q.tex.empty() ? 12.f : icon + 12, tw = inner - tx - 12;
+            const float bh = ph - gap, tx = q.tex.empty() ? 12.f : icon + (side ? 8 : 12), tw = inner - tx - (side ? 4 : 12);
             button(cx, cy, inner, bh, q.index, false, &q);
             if (!q.tex.empty()) p.image(q.tex, cx + 4, cy + (bh - icon) / 2, icon, icon, IM_COL32_WHITE);
             const float th = textHeight(q.text, 16, tw);
-            boxText(p, q.text, cx + tx, cy + (bh - th) / 2 + 2, tw, q.tex.empty() ? q.just : 1, 3);
+            boxText(p, q.text, cx + tx, cy + (bh - th) / 2 + 2, tw, q.tex.empty() ? (q.just == 5 ? 4 : q.just) : 1, 3);
+            break;
+        }
+        case 'V': {                                      /* an upright slider: d1 of d2; not on: greyed */
+            const float mid = cx + inner / 2, y0 = cy + 12, y1 = cy + ph - 12, len = y1 - y0;
+            const float gy = y0 + len * (1 - (q.d2 > 0 ? std::min(1.f, std::max(0.f, (float)q.d1 / q.d2)) : 0.f));
+            const std::string in = "GFC_CtrlTheme_Bitmap_Control_Slider_Skin_VTrack_";
+            const ThemeSkin* track = theme().skin("StandardSlider", in + (q.on ? "Inner_Default" : "Inner_Disable"));
+            const ThemeSkin* fill = q.on ? theme().skin("StandardSlider", in + "Fill_Default") : nullptr;
+            const ThemeSkin* grip = theme().skin("Slider_VGripButton_Normal",
+                std::string("GFC_CtrlTheme_Bitmap_Control_Button_Skin_") + (q.on ? "Default" : "Disable"));
+            if (track) drawSkin(p.dl, k, track, mid - 6 + p.ox, y0 + p.oy, 12, len);
+            else p.dl->AddRectFilled(p.pt(mid - 2, y0), p.pt(mid + 2, y1), IM_COL32(90, 60, 40, 255));
+            if (fill) drawSkin(p.dl, k, fill, mid - 6 + p.ox, gy + p.oy, 12, y1 - gy);
+            if (grip) drawSkin(p.dl, k, grip, mid - 16 + p.ox, gy - 8 + p.oy, 32, 16);
+            else p.dl->AddRectFilled(p.pt(mid - 11, gy - 5), p.pt(mid + 11, gy + 5), IM_COL32(240, 215, 180, q.on ? 255 : 120), 3 * k);
+            if (q.on && y0 >= top - 1 && y1 <= top + view + 1)
+                g_popHits.push_back({q.index, true, (mid - 18) * k, y0 * k, (mid + 18) * k, y1 * k, &q});
             break;
         }
         case 'c': case 'r': {
@@ -782,9 +969,16 @@ void drawPopup(const Painter& p, const Hud& h, float W, float H, float mx, float
                 boxText(p, q.text, cx + 26, cy + 3, inner - 26, 1, 3);
                 break;
             }
-            p.dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 160));
-            p.dl->AddRect(a, b, IM_COL32(200, 170, 110, 255));
-            if (q.on) p.dl->AddRectFilled(p.pt(cx + 6, cy + 9), p.pt(cx + 14, cy + 17), IM_COL32(255, 220, 120, 255));
+            /* The theme's tick box, as the main menu draws it. */
+            const bool lit = q.just != 99 && over && mx >= cx * k && mx < (cx + inner) * k && my >= cy * k && my < (cy + ph) * k;
+            const ThemeSkin* box = theme().skin("StandardCheckBox", std::string("GFC_CtrlTheme_Bitmap_Control_Button_Skin_Image_")
+                + (q.on ? "Toggle" : "") + (q.just == 99 ? "Disable" : lit ? "Rollover" : q.on ? "" : "Default"));
+            if (box) drawSkin(p.dl, k, box, cx - 2 + p.ox, cy + 1 + p.oy, 24, 24);
+            else {
+                p.dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 160));
+                p.dl->AddRect(a, b, IM_COL32(200, 170, 110, 255));
+                if (q.on) p.dl->AddRectFilled(p.pt(cx + 6, cy + 9), p.pt(cx + 14, cy + 17), IM_COL32(255, 220, 120, 255));
+            }
             boxText(p, q.text, cx + 26, cy + 3, inner - 26, 1, 3);
             break;
         }
@@ -817,20 +1011,27 @@ void drawPopup(const Painter& p, const Hud& h, float W, float H, float mx, float
                 g_popHits.push_back({q.index, true, bx * k, cy * k, (bx + bw) * k, (cy + ph) * k, &q});
             break;
         }
-        case 's': p.dl->AddLine(p.pt(cx, cy + 5), p.pt(cx + inner, cy + 5), IM_COL32(190, 160, 110, 160), k); break;
-        case 'i': p.image(q.tex, cx + (inner - q.d1) / 2, cy, (float)q.d1, (float)q.d2, IM_COL32_WHITE); break;
+        case 's': if (!side) p.dl->AddLine(p.pt(cx, cy + 5), p.pt(cx + inner, cy + 5), IM_COL32(190, 160, 110, 160), k); break;
+        case 'i': p.image(q.tex, side ? cx : cx + (inner - q.d1) / 2, cy + (side ? 2 : 0), (float)q.d1, (float)q.d2, IM_COL32_WHITE); break;
         }
         if (q.kind == 'b' ? !q.on : q.kind == 'c' && q.just == 99)     /* can't be chosen */
             p.dl->AddRectFilled(p.pt(cx, cy), p.pt(cx + inner, cy + ph - (q.kind == 'b' ? gap : 0)), IM_COL32(24, 18, 12, 150));
-        cy += ph;
     }
     p.dl->PopClipRect();
     if (g_popMaxScroll > 0) {
-        const float bx = x + w - pad, bar = std::max(24.f, view * view / total);
-        const float by = top + (view - bar) * g_popScroll / g_popMaxScroll;
-        p.dl->AddRectFilled(p.pt(bx, top), p.pt(bx + 6, top + view), IM_COL32(0, 0, 0, 120), 3 * k);
-        p.dl->AddRectFilled(p.pt(bx, by), p.pt(bx + 6, by + bar), IM_COL32(200, 170, 110, 230), 3 * k);
+        /* The bar: the wheel turns it, and the mouse can take its grip along. */
+        const float bx = x + w - pad - 8, bw = 14;
+        const ImGuiIO& io = ImGui::GetIO();
+        const bool on = mx >= (bx - 2) * k && mx < (bx + bw + 2) * k && my >= top * k && my < (top + view) * k;
+        const ImVec2 g = scrollBar(p, bx, top, bw, view, g_popScroll, view, total, on || g_grip.kind == 1);
+        if (io.MouseClicked[0] && on) {
+            g_grip = Grip(); g_grip.kind = 1;
+            g_grip.grab = my / k >= g.x && my / k < g.x + g.y ? my / k - g.x : g.y / 2;      /* beside the grip: it jumps there */
+        }
+        if (g_grip.kind == 1 && io.MouseDown[0] && view > g.y)
+            g_popScroll = std::min(std::max((my / k - g_grip.grab - top) / (view - g.y), 0.f), 1.f) * g_popMaxScroll;
     }
+    if (g_grip.kind == 1 && !ImGui::GetIO().MouseDown[0]) g_grip.kind = 0;
     if (h.popupOk) {
         const float bw = 110, bx = x + (w - bw) / 2, by = y + hh - pad - 28;
         button(bx, by, bw, 28, -1, false, nullptr);
@@ -838,7 +1039,9 @@ void drawPopup(const Painter& p, const Hud& h, float W, float H, float mx, float
     }
 }
 
-/* Newest at the bottom, under the bar at the top of the screen. */
+/* Newest at the bottom, under the bar at the top of the screen: one below the
+ * other from the left, each behind a dot, as the original lists them. They
+ * begin where the panel in the top left corner ends. */
 void drawMessages(const Painter& p, const Hud& h, float W)
 {
     const double now = ImGui::GetTime();
@@ -851,10 +1054,24 @@ void drawMessages(const Painter& p, const Hud& h, float W)
     while (g_msgSince.size() > 200) g_msgSince.erase(g_msgSince.begin());
     if (shown.size() > 8) shown.erase(shown.begin(), shown.end() - 8);
     float y = h.city ? 126 : 58;
+    float x0 = 0;
+    for (const Widget& w : h.widgets)
+        if ((w.kind == 'I' || w.kind == 'P') && w.x <= 0 && w.w > 40 && w.w < W / 2 && w.y <= y && w.y + w.h > y - 60)
+            x0 = std::max(x0, w.x + w.w);
+    if (x0 <= 0) x0 = floorf(W * 0.2f);
+    x0 += 8;
+    const float dot = 14;
     for (const auto& [m, a] : shown) {
         const ImU32 dim = IM_COL32(255, 255, 255, (int)(255 * a));
-        for (Line& l : layoutText(m->text, 16, W * 0.6f)) {
-            float x = floorf((W - l.w) / 2);
+        bool first = true;
+        for (Line& l : layoutText(m->text, 16, std::max(200.f, W - x0 - 300))) {
+            float x = x0 + dot;
+            if (first) {
+                const ImVec2 c = p.pt(x0 + 5, y + l.h * 0.5f + 1);
+                p.dl->AddCircleFilled(ImVec2(c.x + p.k, c.y + p.k), 2.6f * p.k, IM_COL32(0, 0, 0, (int)(230 * a)));
+                p.dl->AddCircleFilled(c, 2.6f * p.k, (m->color & 0x00ffffffu) | (dim & 0xff000000u));
+                first = false;
+            }
             for (const Run& r : l.runs) {
                 if (r.row < 0) {
                     const ImU32 c = r.color == IM_COL32_WHITE ? m->color : r.color;
@@ -966,6 +1183,51 @@ static void graph(const Painter& p, const Widget& w, ImVec2 a, ImVec2 b)
     }
 }
 
+/* A slider's stop under the mouse; x0..y1: where it is drawn, k: window pixels
+ * per layout pixel. The grip's middle runs from half a grip inside one end to
+ * half a grip inside the other (the theme's grip is 14 long). Upright: the
+ * first stop is at the top. */
+static int sliderStop(const Widget& w, float x0, float y0, float x1, float y1, float k, float mx, float my)
+{
+    const bool up = w.extra == "v";
+    const float g = 7 * k, len = std::max(1.f, (up ? y1 - y0 : x1 - x0) - 2 * g);
+    const float f = up ? (my - y0 - g) / len : (mx - x0 - g) / len;
+    return std::clamp((int)lroundf(f * w.d2), 0, std::max(0, w.d2));
+}
+
+/* The theme's slider (Civ4Theme_Slider.thm): a track 12 thick through the
+ * middle and a grip of 14 x 28 on the stop. */
+static void slider(const Painter& p, const Widget& w, int stop, bool hot, bool held)
+{
+    const bool up = w.extra == "v";
+    const float k = p.k, along = up ? w.h : w.w, across = up ? w.w : w.h;
+    const float thick = std::min(12.f, across), gl = 14, gt = std::min(28.f, across);
+    const float at = 7 + (along - 14) * std::clamp(stop, 0, std::max(1, w.d2)) / std::max(1, w.d2);
+    const std::string in = "GFC_CtrlTheme_Bitmap_Control_Slider_Skin_";
+    const ThemeSkin* track = theme().skin("StandardSlider", in + (up ? "VTrack_Inner_" : "HTrack_Inner_") + (w.enabled ? "Default" : "Disable"));
+    const float tx = up ? w.x + (w.w - thick) / 2 : w.x, ty = up ? w.y : w.y + (w.h - thick) / 2;
+    const float tw = up ? thick : w.w, th = up ? w.h : thick;
+    if (track) drawSkin(p.dl, k, track, tx + p.ox, ty + p.oy, tw, th);
+    else {
+        p.dl->AddRectFilled(p.pt(tx, ty + (up ? 0 : thick / 2 - 2)), p.pt(tx + tw, ty + (up ? th : thick / 2 + 2)), IM_COL32(36, 26, 15, 255), 2 * k);
+        p.dl->AddRect(p.pt(tx, ty + (up ? 0 : thick / 2 - 2)), p.pt(tx + tw, ty + (up ? th : thick / 2 + 2)), IM_COL32(200, 170, 110, 220), 2 * k);
+    }
+    const float gx = up ? w.x + (w.w - gt) / 2 : w.x + at - gl / 2, gy = up ? w.y + at - gl / 2 : w.y + (w.h - gt) / 2;
+    const float gw = up ? gt : gl, gh = up ? gl : gt;
+    const char* style = up ? "Slider_VGripButton_Normal" : "Slider_HGripButton_Normal";
+    const std::string b = "GFC_CtrlTheme_Bitmap_Control_Button_Skin_";
+    const ThemeSkin* grip = theme().skin(style, b + "Default");
+    const ThemeSkin* lit = !w.enabled ? theme().skin(style, b + "Disable") : held ? theme().skin(style, b + "Press") : hot ? theme().skin(style, b + "Rollover") : nullptr;
+    if (grip) {
+        /* The second layer of the plain grip is its look with the keyboard's focus. */
+        if (lit && lit->size() > 1 && w.enabled) { drawSkin(p.dl, k, lit, gx + p.ox, gy + p.oy, gw, gh, 1, 0); drawSkin(p.dl, k, lit, gx + p.ox, gy + p.oy, gw, gh, 1, 1); }
+        else drawSkin(p.dl, k, lit ? lit : grip, gx + p.ox, gy + p.oy, gw, gh, 1, 0);
+    } else {
+        p.dl->AddRectFilled(p.pt(gx, gy), p.pt(gx + gw, gy + gh), !w.enabled ? IM_COL32(120, 112, 100, 255) : hot || held ? IM_COL32(250, 224, 170, 255) : IM_COL32(230, 200, 140, 255), 3 * k);
+        p.dl->AddRect(p.pt(gx, gy), p.pt(gx + gw, gy + gh), IM_COL32(60, 44, 24, 255), 3 * k);
+    }
+}
+
 /* The open screen: its widgets in order, areas that scroll clipped to their place. */
 void drawScreen(const Painter& base, const Hud& h, float mx, float my)
 {
@@ -974,6 +1236,7 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
     g_scrHits.clear(); g_scrPanels.clear(); g_areas.clear(); g_bars.clear(); g_dropHits.clear();
     if (g_scrSerial != h.screen) {
         g_scrSerial = h.screen; g_scrScroll.clear(); g_dropOpen.clear(); g_dragging = false;
+        g_slideName.clear(); g_slideActs.clear();
         g_overTold.clear(); g_overNow.clear();
     }
     Painter p = base;
@@ -1057,7 +1320,17 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
             || b.y + (w.kind == 'T' ? 60 * k : loose ? slack : 0) < clip.y) continue;
         switch (w.kind) {
         case 'P': p.panel(w); g_scrPanels.push_back(ImVec4(a.x, a.y, b.x, b.y)); if (w.widget >= 0) put(w, a.x, a.y, b.x, b.y); break;
-        case 'I': p.image(w.tex, w.x, w.y, w.w, w.h, IM_COL32_WHITE); put(w, a.x, a.y, b.x, b.y); break;
+        case 'I': {
+            /* A small mark from one of the theme's sheets, a tree's box: in its own
+             * size at the left, not as large as the row. */
+            float iw = 0, ih = 0;
+            if (w.tex.compare(0, 9, "Resource/") == 0 && w.tex.find('|') != std::string::npos
+                && bgfx::isValid(interfaceTexture(w.tex)) && interfaceTextureSize(w.tex, iw, ih) && iw < w.w && ih < w.h)
+                p.image(w.tex, w.x, floorf(w.y + (w.h - ih) / 2), iw, ih, IM_COL32_WHITE);
+            else p.image(w.tex, w.x, w.y, w.w, w.h, IM_COL32_WHITE);
+            put(w, a.x, a.y, b.x, b.y);
+            break;
+        }
         case 'Y':
             if (w.d2 == 1) break;                /* over everything, below */
             p.dl->AddRectFilled(a, b, IM_COL32(0, 0, 0, 255));
@@ -1092,7 +1365,17 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
         case 'l': {
             int c[4] = {255, 255, 255, 255};
             sscanf(w.extra.c_str(), "%d,%d,%d,%d", c, c + 1, c + 2, c + 3);
-            p.dl->AddLine(a, b, IM_COL32(c[0], c[1], c[2], c[3]), 1.5f * k);
+            const ImU32 col = IM_COL32(c[0], c[1], c[2], c[3]);
+            if (w.text.empty()) { p.dl->AddLine(a, b, col, 1.5f * k); break; }
+            /* A canvas' lines of one colour: "x1 y1 x2 y2" each, from its corner. */
+            p.dl->PushClipRect(ImVec2(std::max(a.x, clip.x), std::max(a.y, clip.y)), ImVec2(std::min(b.x, clip.z) + k, std::min(b.y, clip.w) + k), false);
+            for (const char* s = w.text.c_str(); *s; ) {
+                long v[4]; int n = 0;
+                for (; n < 4; ++n) { char* e = nullptr; v[n] = strtol(s, &e, 10); if (e == s) break; s = *e == ' ' ? e + 1 : e; }
+                if (n < 4) break;
+                p.dl->AddLine(p.pt(w.x + v[0], w.y + v[1]), p.pt(w.x + v[2], w.y + v[3]), col, 1.5f * k);
+            }
+            p.dl->PopClipRect();
             break;
         }
         case 'D': {
@@ -1118,6 +1401,8 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
             const std::string& s = here ? g_boxText : w.text;
             const float tw = liveHudTextWidth(s, 16), over = std::max(0.f, tw - (w.w - 16));
             p.dl->PushClipRect(ImVec2(a.x + 3 * k, a.y), ImVec2(b.x - 3 * k, b.y), true);
+            if (here && g_boxAll && tw > 0)      /* marked: the colour of a chosen row */
+                p.dl->AddRectFilled(p.pt(w.x + 6 - over, w.y + 4), p.pt(w.x + 8 - over + tw, w.y + w.h - 4), IM_COL32(98, 96, 109, 255));
             boxText(p, s, w.x + 7 - over, w.y + (w.h - 20) / 2, 0, 1, 3);
             if (here && fmod(ImGui::GetTime(), 1.0) < 0.6)
                 p.dl->AddLine(p.pt(w.x + 8 - over + tw, w.y + 5), p.pt(w.x + 8 - over + tw, w.y + w.h - 5), IM_COL32(255, 235, 200, 255), 1.5f * k);
@@ -1130,15 +1415,23 @@ void drawScreen(const Painter& base, const Hud& h, float mx, float my)
         case 'C': replayMap(p, w, a, b); break;
         case 'K': graph(p, w, a, b); break;
         case 'H': {                              /* a slider: stop d1 of d2 */
-            put(w, a.x, a.y, b.x, b.y);
-            const float cy = (a.y + b.y) / 2, r = (b.y - a.y) / 2;
-            p.dl->AddRectFilled(ImVec2(a.x, cy - 2 * k), ImVec2(b.x, cy + 2 * k), IM_COL32(36, 26, 15, 255), 2 * k);
-            p.dl->AddRect(ImVec2(a.x, cy - 2 * k), ImVec2(b.x, cy + 2 * k), IM_COL32(200, 170, 110, 220), 2 * k);
-            for (int i = 0; i <= w.d2; ++i) {
-                const float x = a.x + r + (b.x - a.x - 2 * r) * i / std::max(1, w.d2);
-                if (i == w.d1) p.dl->AddCircleFilled(ImVec2(x, cy), r, IM_COL32(230, 200, 140, 255));
-                else if (w.d2 <= 40) p.dl->AddCircleFilled(ImVec2(x, cy), 2 * k, IM_COL32(200, 170, 110, 220));
+            const bool hot = put(w, a.x, a.y, b.x, b.y);
+            int stop = w.d1; bool held = false;
+            if (g_slideName == w.name) {
+                if (down && g_slideUntil == 0) {         /* dragged: every new stop is told */
+                    held = true;
+                    stop = sliderStop(w, a.x, a.y, b.x, b.y, k, mx, my);
+                    if (stop != g_slideSent) {
+                        g_slideSent = stop;
+                        g_slideActs.push_back("screen\tslide\t" + w.name + "\t" + std::to_string(stop));
+                    }
+                } else {
+                    if (g_slideUntil == 0) g_slideUntil = ImGui::GetTime() + 1.0;
+                    if (w.d1 == g_slideSent || ImGui::GetTime() > g_slideUntil) g_slideName.clear();
+                    else stop = g_slideSent;
+                }
             }
+            slider(p, w, stop, hot, held);
             break;
         }
         default: break;
@@ -1234,6 +1527,8 @@ void liveHudIngest(const char* text, size_t n)
             h->look = atoi(f[1].c_str()); h->lookX = atoi(f[2].c_str()); h->lookY = atoi(f[3].c_str());
             continue;
         }
+        if (f[0] == "FARVIEW" && f.size() >= 3) { h->far_ = atoi(f[1].c_str()); h->farOn = f[2] == "1"; continue; }
+        if (f[0] == "TURN" && f.size() >= 2) { h->turn = (float)atof(f[1].c_str()); continue; }
         if (f[0] == "QUIT") { h->quit = true; continue; }
         if (f[0] == "MOUSE") { h->mouse = true; continue; }
         if (f[0] == "HOVER") { h->hover = true; continue; }
@@ -1241,10 +1536,12 @@ void liveHudIngest(const char* text, size_t n)
             h->screen = atoi(f[1].c_str());
             h->sx = (float)atof(f[2].c_str()); h->sy = (float)atof(f[3].c_str());
             h->sw = (float)atof(f[4].c_str()); h->sh = (float)atof(f[5].c_str());
-            h->over = f.size() > 6 && (f[6] == "1" || f[6] == "4");   /* 4: over black */
+            h->over = f.size() > 6 && (f[6] == "1" || f[6] == "4" || f[6] == "6");   /* 4: over black */
+            h->clear = f.size() > 6 && f[6] == "6";                   /* 6: over the map as it is */
             h->world = f.size() > 6 && f[6] != "0" && f[6] != "4";
             h->part = f.size() > 6 && f[6] == "5";
             h->beside = h->part || (f.size() > 6 && f[6] == "3");
+            h->noEscape = f.size() > 7 && f[7] == "0";
             continue;
         }
         if (f[0] == "MARK" && f.size() >= 3) {
@@ -1259,6 +1556,7 @@ void liveHudIngest(const char* text, size_t n)
             continue;
         }
         if (f[0] == "AIM" && f.size() >= 3) { h->aimX = atoi(f[1].c_str()); h->aimY = atoi(f[2].c_str()); continue; }
+        if (f[0] == "PATH") { for (size_t i = 1; i + 2 < f.size(); i += 3) for (int k = 0; k < 3; ++k) h->path.push_back(atoi(f[i + k].c_str())); continue; }
         if (f[0] == "MSG" && f.size() >= 5) {
             int r = 255, g = 255, b = 255;
             sscanf(f[3].c_str(), "%d,%d,%d", &r, &g, &b);
@@ -1268,6 +1566,8 @@ void liveHudIngest(const char* text, size_t n)
         if (f[0] == "POPUP" && f.size() >= 3) {
             h->popup = atoi(f[1].c_str()); h->popupOk = f[2] == "1";
             if (f.size() > 3) h->popupEsc = atoi(f[3].c_str());
+            if (f.size() > 4) h->popupState = atoi(f[4].c_str());
+            if (f.size() > 5) h->popupType = atoi(f[5].c_str());
             continue;
         }
         if (f[0] == "PART" && f.size() >= 10 && f[2].size() == 1) {
@@ -1355,8 +1655,73 @@ void liveHudModelPicture(const std::string& key, bgfx::TextureHandle picture)
 }
 void liveHudModelProgram(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler) { g_modelProg = prog; g_modelSampler = sampler; }
 
+static bool readWhole(const std::string& path, std::string& out);
+
+/* The game's own mouse pointer: CURSOR_DEFAULT of CIV4CursorInfo.xml. The file
+ * is an animated cursor (.ani) or a plain one (.cur); its first picture is
+ * taken: 24 or 32 bits a pixel, with a mask of what is see-through. */
+static void gamePointer()
+{
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    std::string file, bytes;
+    for (const std::string& root : defaultAssetRoots()) {
+        std::string xml;
+        if (!readWhole(root + "/Assets/XML/GameInfo/CIV4CursorInfo.xml", xml)) continue;
+        const size_t t = xml.find("CURSOR_DEFAULT"), a = t == std::string::npos ? t : xml.find("<CursorPath>", t);
+        const size_t e = a == std::string::npos ? a : xml.find('<', a + 12);
+        if (e != std::string::npos) file = xml.substr(a + 12, e - a - 12);
+        if (!file.empty()) break;
+    }
+    if (file.empty()) return;
+    for (const std::string& root : defaultAssetRoots()) if (readWhole(root + "/Assets/" + file, bytes)) break;
+    size_t at = 0;
+    if (bytes.compare(0, 4, "RIFF") == 0) {
+        const size_t frames = bytes.find("fram"), icon = frames == std::string::npos ? frames : bytes.find("icon", frames);
+        if (icon == std::string::npos) bytes.clear(); else at = icon + 8;
+    }
+    SDL_Cursor* made = nullptr;
+    const uint8_t* d = (const uint8_t*)bytes.data() + at;
+    const size_t n = bytes.size() > at ? bytes.size() - at : 0;
+    auto u16 = [&](size_t o) { return (uint32_t)(d[o] | d[o + 1] << 8); };
+    auto u32 = [&](size_t o) { return (uint32_t)d[o] | (uint32_t)d[o + 1] << 8 | (uint32_t)d[o + 2] << 16 | (uint32_t)d[o + 3] << 24; };
+    if (n >= 62 && u16(0) == 0 && (u16(2) == 2 || u16(2) == 1) && u16(4) >= 1) {
+        const int hotX = u16(2) == 2 ? (int)u16(10) : 0, hotY = u16(2) == 2 ? (int)u16(12) : 0;
+        const size_t off = u32(18);
+        if (off + 40 <= n && u32(off) == 40 && u32(off + 16) == 0) {
+            const int w = (int)u32(off + 4), h = (int)u32(off + 8) / 2, bits = (int)u16(off + 14);
+            const size_t line = (((size_t)w * bits + 31) / 32) * 4, maskLine = (((size_t)w + 31) / 32) * 4;
+            const size_t px = off + 40, mask = px + line * h;
+            if (w > 0 && w <= 256 && h > 0 && h <= 256 && (bits == 24 || bits == 32) && mask + maskLine * h <= n) {
+                std::vector<uint8_t> rgba((size_t)w * h * 4);
+                bool anyAlpha = false;
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                    const uint8_t* s = d + px + (size_t)(h - 1 - y) * line + (size_t)x * (bits / 8);
+                    uint8_t* o = &rgba[((size_t)y * w + x) * 4];
+                    o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = bits == 32 ? s[3] : 255;
+                    anyAlpha = anyAlpha || (bits == 32 && s[3] != 0);
+                }
+                for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                    uint8_t* o = &rgba[((size_t)y * w + x) * 4];
+                    const bool clear = (d[mask + (size_t)(h - 1 - y) * maskLine + x / 8] >> (7 - x % 8)) & 1;
+                    if (bits == 32 && !anyAlpha) o[3] = 255;
+                    if (clear) o[3] = 0;
+                }
+                if (SDL_Surface* s = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, rgba.data(), w * 4)) {
+                    made = SDL_CreateColorCursor(s, std::min(hotX, w - 1), std::min(hotY, h - 1));
+                    SDL_DestroySurface(s);
+                }
+            }
+        }
+    }
+    if (made) SDL_SetCursor(made);
+    fprintf(stderr, "[hud] mouse pointer %s: %s\n", file.c_str(), made ? "set" : "not usable, the system's stays");
+}
+
 void liveHudAdopt()
 {
+    gamePointer();
     if (g_reset.exchange(false)) {
         g_popShown = false; g_popAnswered = g_popSerial = 0; g_editing = -1;
         g_edits.clear(); g_msgSince.clear(); g_helpKey.clear();
@@ -1382,6 +1747,10 @@ void liveHudRender(int W, int H, float mx, float my)
     for (const Widget& w : g_drawn->widgets)
         if (w.kind == 'B' && mx >= w.x * k && mx < (w.x + w.w) * k && my >= w.y * k && my < (w.y + w.h) * k) hover = &w;
 
+    std::vector<const Widget*> bars;             /* texts over them go in their middle */
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool free = !screen && !(g_drawn->popup != 0 && g_drawn->popup != g_popAnswered);
+    bool held = false;
     for (const Widget& w : g_drawn->widgets) {
         if (screen && g_drawn->over && !g_drawn->world) break;     /* only black around a talk */
         ImVec4 r(w.x, w.y, w.x + w.w, w.y + w.h);
@@ -1389,15 +1758,46 @@ void liveHudRender(int W, int H, float mx, float my)
         case 'P': if (!visiblePanel(w)) continue; p.panel(w); break;
         case 'I': p.image(w.tex, w.x, w.y, w.w, w.h, IM_COL32_WHITE); break;
         case 'B': p.button(w, &w == hover); break;
-        case 'S': p.bar(w); break;
-        case 'T': case 'M': r = p.text(w); break;
-        case 'Z': {                              /* a list that scrolls */
+        case 'S': p.bar(w); if (w.w >= 60) bars.push_back(&w); break;
+        case 'T': {
+            /* The original's text over a bar stands in the bar's middle. */
+            const Widget* over = nullptr;
+            if (w.just == 4 && w.extra.empty())
+                for (const Widget* b : bars)
+                    if (w.x > b->x && w.x < b->x + b->w && w.y + 8 > b->y && w.y + 8 < b->y + b->h) over = b;
+            if (!over) { r = p.text(w); break; }
+            Widget t = w;
+            const float px = w.font == 0 ? 22.f : w.font == 2 ? 14.f : 16.f;
+            t.y = floorf(Painter::barMiddle(*over) - layoutText(w.text, px, 0)[0].h * 0.36f + 0.5f);
+            r = p.text(t);
+            break;
+        }
+        case 'M': r = p.text(w); break;
+        case 'Z': {                              /* a list that scrolls: "table" or "list", first line, lines in sight, lines */
             int at, shown, all;
-            if (sscanf(w.extra.c_str(), "table:%d:%d:%d", &at, &shown, &all) == 3 && all > shown && shown > 0) {
-                const float x1 = w.x + w.w - 2, x0 = x1 - 5, span = w.h - 4;
-                p.dl->AddRectFilled(p.pt(x0, w.y + 2), p.pt(x1, w.y + 2 + span), IM_COL32(0, 0, 0, 110), 2);
-                p.dl->AddRectFilled(p.pt(x0, w.y + 2 + span * at / all), p.pt(x1, w.y + 2 + span * (at + shown) / all),
-                                    IM_COL32(190, 160, 110, 220), 2);
+            const size_t colon = w.extra.find(':');
+            if (colon != std::string::npos && sscanf(w.extra.c_str() + colon, ":%d:%d:%d", &at, &shown, &all) == 3 && all > shown && shown > 0) {
+                const float bw = 10, bx = w.x + w.w - bw, by = w.y + 1, bh = w.h - 2;
+                const bool on = free && mx >= (bx - 2) * k && mx < (bx + bw) * k && my >= by * k && my < (by + bh) * k;
+                const bool mine = g_grip.kind == 2 && g_grip.list == w.d1;
+                const ImVec2 g = scrollBar(p, bx, by, bw, bh, (float)at, (float)shown, (float)all, on || mine);
+                if (io.MouseClicked[0] && on) {
+                    g_grip = Grip(); g_grip.kind = 2; g_grip.list = w.d1;
+                    g_grip.grab = my / k >= g.x && my / k < g.x + g.y ? my / k - g.x : g.y / 2;
+                }
+                if (g_grip.kind == 2 && g_grip.list == w.d1 && io.MouseDown[0] && free) {
+                    held = true;
+                    /* The host owns the list's place: ask it for the line the grip is held at. */
+                    const float f = bh > g.y ? std::min(std::max((my / k - g_grip.grab - by) / (bh - g.y), 0.f), 1.f) : 0;
+                    const int want = (int)lroundf(f * (all - shown));
+                    const double now = ImGui::GetTime();
+                    if (want != at && (g_grip.told != at || now - g_grip.when > 0.4)) {
+                        g_listScroll = "ui\tscroll\t" + std::to_string(w.d1) + "\t" + std::to_string(want - at);
+                        g_grip.told = at; g_grip.when = now;
+                        static const bool told = (getenv("CV4_ENGINE_INPUT") != nullptr || getenv("CV4_ENGINE_CONTROL") != nullptr);      /* tests read it from the log */
+                        if (told) fprintf(stderr, "[test] list bar asks: %s\n", g_listScroll.c_str());
+                    }
+                }
             }
             break;
         }
@@ -1408,12 +1808,13 @@ void liveHudRender(int W, int H, float mx, float my)
         }
         g_hits.push_back({&w, r.x * k, r.y * k, r.z * k, r.w * k});
     }
+    if (g_grip.kind == 2 && !held) g_grip.kind = 0;
     if (screen) {
         mx -= away;
         if (g_drawn->beside) drawMessages(p, *g_drawn, W / k);
         g_popShown = false;                      /* waits until the screen is closed */
         g_linkHits.clear(); g_linksOn = true;
-        const bool dim = g_drawn->over;
+        const bool dim = g_drawn->over && !g_drawn->clear;
         if (dim) p.dl->AddRectFilled(ImVec2(0, 0), ImVec2((float)W, (float)H), IM_COL32(0, 0, 0, 120));
         drawScreen(p, *g_drawn, mx, my);
         for (const Widget& w : g_drawn->onScreen) if (w.kind == 'Y' && w.d2 == 1) {
@@ -1443,6 +1844,7 @@ bool liveHudAim(int& x, int& y)
     x = g_drawn->aimX; y = g_drawn->aimY;
     return true;
 }
+std::vector<int> liveHudPath() { return current()->path; }
 static bool onBeside(float mx, float my)
 {
     if (!shownBeside() || g_popShown) return false;
@@ -1458,6 +1860,42 @@ static std::string screenAction(const char* verb, const Widget& w)
 {
     return std::string("screen\t") + verb + "\t" + w.name + "\t" + std::to_string(w.widget) + "\t" +
            std::to_string(w.d1) + "\t" + std::to_string(w.d2);
+}
+
+std::string liveHudHitsText()
+{
+    std::string out; char b[160];
+    auto add = [&](const char* where, const std::string& name, float x0, float y0, float x1, float y1, std::string text) {
+        for (char& c : text) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        snprintf(b, sizeof b, "\t%.0f\t%.0f\t%.0f\t%.0f\t", x0, y0, x1, y1);
+        out += where; out += '\t'; out += name; out += b; out += text.substr(0, 80); out += '\n';
+    };
+    for (const Hit& h : g_hits) if (h.w) add("hud", h.w->name, h.x0, h.y0, h.x1, h.y1, h.w->text);
+    /* A closed screen leaves its boxes behind, pointing at what is gone. */
+    if (g_drawn && (screenShown(*g_drawn) || g_drawn->beside))
+        for (const Hit& h : g_scrHits) if (h.w) add("screen", h.w->name, h.x0, h.y0, h.x1, h.y1, h.w->text);
+    if (g_popShown) for (const PopHit& h : g_popHits)
+        add("popup", h.item < 0 ? "OK" : std::to_string(h.item), h.x0, h.y0, h.x1, h.y1, h.p ? h.p->text : std::string("OK"));
+    return out;
+}
+
+/* A button goes down over a screen: only a scroll bar acts already. */
+bool liveHudScreenPress(float mx, float my, bool left)
+{
+    if (!liveHudScreen() && !onBeside(mx, my)) return false;
+    if (left && g_dropOpen.empty()) for (size_t i = g_scrHits.size(); i-- > 0; ) {
+        const Hit& h = g_scrHits[i];
+        if (mx < h.x0 || mx >= h.x1 || my < h.y0 || my >= h.y1) continue;
+        /* A slider's grip goes with the mouse from here on (drawScreen). */
+        if (h.w->kind == 'H' && h.w->enabled) { g_slideName = h.w->name; g_slideSent = h.w->d1; g_slideUntil = 0; }
+        break;
+    }
+    if (left && g_dropOpen.empty()) for (const Bar& b : g_bars)
+        if (mx >= b.x0 && mx < b.x1 && my >= b.y0 && my < b.y1) {
+            g_dragging = true; g_dragName = b.name; g_dragAcross = b.across;
+            break;
+        }
+    return true;
 }
 
 bool liveHudScreenClick(float mx, float my, bool left, std::string& action)
@@ -1490,11 +1928,13 @@ bool liveHudScreenClick(float mx, float my, bool left, std::string& action)
         const Widget& w = *h.w;
         const bool does = w.widget >= 0 && w.widget != general;
         if (w.kind == 'D') { if (left) { g_dropOpen = w.name; g_dropFirst = 0; } return true; }
-        if (w.kind == 'E') { if (left) { g_boxName = w.name; g_boxText = g_boxSent = w.text; g_boxMost = std::max(1, w.d1); } return true; }
-        if (w.kind == 'H') {
-            const float r = (h.y1 - h.y0) / 2, len = std::max(1.f, h.x1 - h.x0 - 2 * r);
-            const int stop = std::clamp((int)lroundf((mx - h.x0 - r) / len * w.d2), 0, std::max(0, w.d2));
-            if (left) action = "screen\tslide\t" + w.name + "\t" + std::to_string(stop);
+        if (w.kind == 'E') { if (left) { g_boxName = w.name; g_boxText = g_boxSent = w.text; g_boxMost = std::max(1, w.d1); g_boxAll = false; } return true; }
+        if (w.kind == 'H') {                     /* let go: the stop it is on, unless told while it was dragged */
+            if (!left || !w.enabled) return true;
+            const int stop = sliderStop(w, h.x0, h.y0, h.x1, h.y1, h.k, mx, my);
+            if (g_slideName != w.name ? stop != w.d1 : stop != g_slideSent)
+                action = "screen\tslide\t" + w.name + "\t" + std::to_string(stop);
+            g_slideName = w.name; g_slideSent = stop; g_slideUntil = ImGui::GetTime() + 1.0;
             return true;
         }
         if (w.kind == 'R') {
@@ -1522,6 +1962,7 @@ void liveHudScreenClose(std::string& action)
     if (!liveHudScreen()) return;
     if (FilmBox f; liveHudFilm(f) && f.full) { action = liveHudFilmOver(f.serial); return; }
     if (!g_dropOpen.empty()) { g_dropOpen.clear(); return; }
+    if (g_drawn->noEscape) return;               /* the script wants its own way out only */
     g_scrClosed = g_drawn->screen;
     action = "screen\tclose";
 }
@@ -1539,6 +1980,7 @@ void liveHudScreenScroll(float dx, float dy)
 bool liveHudScreenHover(std::string& action)
 {
     action.clear();
+    if (!g_slideActs.empty()) { action = g_slideActs.front(); g_slideActs.pop_front(); return true; }
     if (!liveHudScreen()) {                      /* the main interface, for scripts that want to know */
         if (!g_drawn || !g_drawn->hover) return false;
         const ImVec2 at = ImGui::GetIO().MousePos;
@@ -1562,6 +2004,7 @@ bool liveHudPopupClick(float mx, float my, bool left, std::string& action)
 {
     action.clear();
     if (!g_popShown) return false;
+    if (g_grip.kind == 1) { g_grip.kind = 0; return true; }     /* its scroll bar was let go */
     if (left) for (const PopHit& h : g_popHits) {
         if (mx < h.x0 || mx >= h.x1 || my < h.y0 || my >= h.y1) continue;
         if (h.grey) break;
@@ -1574,6 +2017,7 @@ bool liveHudPopupClick(float mx, float my, bool left, std::string& action)
         int item = h.item;
         /* A slider's answer carries where it was clicked. */
         if (h.p && h.p->kind == 'v') item += 1000 * (1 + (int)lroundf(h.p->d2 * (mx - h.x0) / (h.x1 - h.x0)));
+        if (h.p && h.p->kind == 'V') item += 1000 * (1 + (int)lroundf(h.p->d2 * (h.y1 - my) / (h.y1 - h.y0)));
         action = "ui\tpopup\t" + std::to_string(g_popSerial) + "\t" + std::to_string(item);
         if (!h.keepsOpen) g_popAnswered = g_popSerial;
         break;
@@ -1639,6 +2083,7 @@ bool liveHudMouse(float mx, float my, int buttons, float wheel, float W, float H
 }
 bool liveHudBoxTold(std::string& action)
 {
+    if (!g_listScroll.empty()) { action = g_listScroll; g_listScroll.clear(); return true; }
     if (!boxTyping() || g_boxSent == g_boxText) return false;
     action = boxAction(false);
     return true;
@@ -1647,8 +2092,9 @@ std::vector<MapMark> liveHudMarks() { return liveHudBeside() ? g_drawn->marks : 
 void liveHudType(const char* utf8)
 {
     if (!liveHudTyping()) return;
-    Edit box{g_boxText, g_boxMost, false};
+    Edit box{g_boxText, g_boxMost, g_boxAll};
     Edit& e = boxTyping() ? box : g_edits[g_editing];
+    g_boxAll = false;
     if (e.fresh) { e.text.clear(); e.fresh = false; }
     int letters = 0;
     for (char c : e.text) letters += (c & 0xC0) != 0x80;
@@ -1671,12 +2117,40 @@ void liveHudBackspace()
         Edit& e = g_edits[g_editing];
         if (e.fresh) { e.text.clear(); e.fresh = false; return; }
         t = &e.text;
-    }
+    } else if (g_boxAll) { g_boxText.clear(); g_boxAll = false; return; }
     while (!t->empty()) {
         const char c = t->back();
         t->pop_back();
         if ((c & 0xC0) != 0x80) break;
     }
+}
+/* The text being typed is marked as a whole or not at all, and the caret stays
+ * at its end: Ctrl+A marks it; what is typed or pasted then takes its place. */
+bool liveHudEditKey(unsigned key, bool ctrl)
+{
+    if (!liveHudTyping()) return false;
+    const bool box = boxTyping();
+    bool& all = box ? g_boxAll : g_edits[g_editing].fresh;
+    std::string& text = box ? g_boxText : g_edits[g_editing].text;
+    if (key == SDLK_BACKSPACE) { liveHudBackspace(); return true; }
+    if (key == SDLK_DELETE) {                    /* nothing stands behind the caret */
+        if (all) { text.clear(); all = false; }
+        return true;
+    }
+    if (!ctrl) return false;
+    switch (key) {
+    case SDLK_A: all = !text.empty(); return true;
+    case SDLK_C: case SDLK_X:
+        if (all) {
+            SDL_SetClipboardText(text.c_str());
+            if (key == SDLK_X) { text.clear(); all = false; }
+        }
+        return true;
+    case SDLK_V:
+        if (char* s = SDL_GetClipboardText()) { liveHudType(s); SDL_free(s); }
+        return true;
+    }
+    return false;
 }
 std::vector<std::string> liveHudPopupEdits()
 {
@@ -1706,7 +2180,7 @@ bool liveHudWheel(float dy, float mx, float my, std::string& action)
     if (!g_popShown) {
         for (const Hit& h : g_hits)
             if (h.w->kind == 'Z' && mx >= h.x0 && mx < h.x1 && my >= h.y0 && my < h.y1) {
-                const int lines = (dy > 0 ? -1 : 1) * (h.w->extra.empty() ? 1 : 3);
+                const int lines = (dy > 0 ? -1 : 1) * (h.w->extra.compare(0, 5, "table") == 0 ? 3 : 1);     /* text lines; rows of buttons one at a time */
                 action = "ui\tscroll\t" + std::to_string(h.w->d1) + "\t" + std::to_string(lines);
                 return true;
             }
@@ -1762,6 +2236,7 @@ bool liveHudHelp(const std::string& key, double now, std::string& action)
 bool liveHudClick(float mx, float my, std::string& action)
 {
     action.clear();
+    if (g_grip.kind == 2) return true;           /* a list's scroll bar is held or was just let go */
     for (size_t i = g_hits.size(); i-- > 0; ) {
         const Hit& h = g_hits[i];
         if (mx < h.x0 || mx >= h.x1 || my < h.y0 || my >= h.y1) continue;
@@ -1851,13 +2326,82 @@ bool liveHudCityStep(int dir, std::string& action)
     return false;
 }
 
+static bool readWhole(const std::string& path, std::string& out)
+{
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    char buf[16384]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    fclose(f);
+    return !out.empty();
+}
+
+/* CIV4YieldInfos.xml: for each yield the signs for one, two ... of it; the last
+ * (the fifth) is one big sign: a loaf, an anvil, a bag. The models named there
+ * are squares that show the picture of the same name. */
+static const std::vector<std::vector<std::string>>& yieldSigns()
+{
+    static std::vector<std::vector<std::string>> all;
+    static bool tried = false;
+    if (tried) return all;
+    tried = true;
+    for (const std::string& root : defaultAssetRoots()) {
+        std::string xml;
+        if (!readWhole(root + "/Assets/XML/Terrain/CIV4YieldInfos.xml", xml)) continue;
+        for (size_t at = xml.find("<YieldInfo>"); at != std::string::npos; at = xml.find("<YieldInfo>", at + 1)) {
+            const size_t end = xml.find("</YieldInfo>", at);
+            all.emplace_back();
+            for (size_t s = xml.find("<SymbolPath>", at); s != std::string::npos && s < end; s = xml.find("<SymbolPath>", s + 1)) {
+                const size_t e = xml.find('<', s + 12);
+                if (e == std::string::npos) break;
+                std::string path = xml.substr(s + 12, e - s - 12);
+                const size_t dot = path.rfind('.');
+                if (dot != std::string::npos) path = path.substr(0, dot) + ".dds";
+                all.back().push_back(path);
+            }
+        }
+        if (!all.empty()) break;
+    }
+    fprintf(stderr, "[hud] yield signs: %zu kinds\n", all.size());
+    return all;
+}
+
 void liveHudDrawYield(const CityPlot& p, float sx, float sy, float size)
 {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImU32 tint = p.worked ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 170);
+    /* The original's signs, side by side: food, production, commerce. As many
+     * as the biggest sign stands for go into one sign, the rest into the next. */
+    const std::vector<std::vector<std::string>>& signs = yieldSigns();
+    std::vector<bgfx::TextureHandle> row;
+    bool ok = signs.size() >= 3;
+    for (int i = 0; i < 3 && ok; ++i) {
+        const int most = (int)signs[i].size();
+        for (int n = p.yield[i]; n > 0 && ok; ) {
+            const int take = std::min(n, most);
+            ok = take > 0;
+            if (!ok) break;
+            row.push_back(interfaceTexture(signs[i][take - 1]));
+            ok = bgfx::isValid(row.back());
+            n -= take;
+        }
+    }
+    if (ok) {
+        /* Art/Interface/Symbols/symbols_2.nif, _3.nif: squares 50 wide, 35 apart,
+         * standing on the plot's middle. Their size against a plot's width was
+         * measured on a picture of the original. */
+        const float w = std::max(14.f, size * 0.213f), step = w * 0.7f;
+        float x = sx - (w + step * ((float)row.size() - 1)) * 0.5f;
+        for (const bgfx::TextureHandle t : row) {
+            dl->AddImage(texId(t), ImVec2(x, sy - w), ImVec2(x + w, sy), ImVec2(0, 0), ImVec2(1, 1), tint);
+            x += step;
+        }
+        return;
+    }
     const IconSheet& s = iconSheet(size < 60);
     if (!s.ok) return;
     const float h = std::min(std::max(size * 0.20f, 10.f), 24.f), step = h * 0.62f;
-    const ImU32 tint = p.worked ? IM_COL32_WHITE : IM_COL32(255, 255, 255, 170);
     int rows = 0;
     for (int n : p.yield) rows += n > 0;
     float y = sy - rows * h * 0.5f;
@@ -1883,12 +2427,27 @@ void liveHudDrawYield(const CityPlot& p, float sx, float sy, float size)
     }
 }
 
+float liveHudBaseTurn() { return current()->turn; }
+
 bool liveHudLook(int& x, int& y)
 {
     static int seen = 0;
     const auto h = current();
     if (h->look == 0 || h->look == seen) return false;
     seen = h->look; x = h->lookX; y = h->lookY;
+    return true;
+}
+
+bool liveHudFarView(float& distance, float farAt, float usual)
+{
+    static int seen = 0;
+    static float before = 0;                     /* where the camera was when it went up */
+    const auto h = current();
+    if (h->far_ == 0 || h->far_ == seen) return false;
+    seen = h->far_;
+    if (h->farOn == (distance >= farAt)) return false;
+    if (h->farOn) { before = distance; distance = farAt; }
+    else { distance = before > 0 && before < farAt ? before : std::min(usual, farAt * 0.5f); before = 0; }
     return true;
 }
 

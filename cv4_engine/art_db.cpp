@@ -6,6 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
+#include "nif_release.h"
+#include <niflib.h>
+#include <obj/NiBillboardNode.h>
+#include <obj/NiTriBasedGeom.h>
+#include <obj/NiAlphaProperty.h>
 #include <functional>
 #include <map>
 #if defined(_WIN32)
@@ -309,6 +315,8 @@ struct RawArt
     bool        alphaShader = false;
     uint8_t     blend[16]   = {0};
     std::vector<uint8_t> variants[16];
+    std::vector<std::string> tiles[16];     /* features that tile on plot corners */
+    bool played = false;                    /* features: <bAnimated> and no tile art */
 };
 
 static std::map<std::string, RawArt> readBonusArtDefs(const pugi::xml_document& doc)
@@ -350,6 +358,22 @@ static std::map<std::string, RawArt> readFeatureArtDefs(const pugi::xml_document
         pugi::xml_node first   = pieces.child("FeatureArtPiece");
         if (first) a.nif = first.child_value("ModelFile");
         if (a.nif.empty()) a.nif = n.child_value("Model");
+        a.played = atoi(n.child_value("bAnimated")) != 0 && !strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_NONE");
+        /* Ice: a piece for every set of plots round a corner that have it. */
+        if (!strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_HALF_TILING")) {
+            for (pugi::xml_node p : pieces.children("FeatureArtPiece")) {
+                int mask = 0;
+                std::istringstream words(p.child_value("Connections"));
+                for (std::string w; words >> w; )
+                    mask |= w == "NW" ? 1 : w == "NE" ? 2 : w == "SE" ? 4 : w == "SW" ? 8 : 0;
+                if (!mask) continue;
+                for (pugi::xml_node f : p.children("ModelFile"))
+                    if (*f.child_value()) a.tiles[mask].push_back(f.child_value());
+            }
+            bool any = false;
+            for (const auto& t : a.tiles) any |= !t.empty();
+            if (any) a.nif.clear();
+        }
         if (!type.empty()) out[type] = a;
     }
     return out;
@@ -420,6 +444,18 @@ const EffectArt* ArtDb::effect(const std::string& type)
         if (a.nif.empty()) fprintf(stderr, "[fx] %s: no file %s\n", type.c_str(), rel.c_str());
     }
     return a.nif.empty() ? nullptr : &a;
+}
+
+const EffectArt* ArtDb::featureEffect(int index) const
+{
+    auto it = mFeatureEffects.find(index);
+    return it == mFeatureEffects.end() ? nullptr : &it->second;
+}
+
+const EffectArt* ArtDb::plotEffect(const std::string& type) const
+{
+    auto it = mPlotEffects.find(type);
+    return it == mPlotEffects.end() ? nullptr : &it->second;
 }
 
 const EffectArt* ArtDb::attachable(const std::string& type)
@@ -587,6 +623,7 @@ bool ArtDb::load()
                 ai.shaderNif   = resolve(r.shaderNif);
                 ai.kfm         = resolve(r.kfm);
                 ai.fScale      = r.fScale;
+                for (int k = 0; k < 16; ++k) ai.tiles[k] = r.tiles[k];
                 ai.shadowNif   = resolve(r.shadowNif);
                 ai.shadowScale = r.shadowScale;
                 ai.detail      = resolve(r.detail);
@@ -599,6 +636,53 @@ bool ArtDb::load()
         }
     };
     merge(featInfos,   featArt,   mFeatures);
+    /* Animated features the plain model drawing cannot show: shapes that turn to
+     * the camera, or no shapes at all. The effect player takes them. */
+    mFeatureEffects.clear();
+    for (size_t i = 0; i < featInfos.size() && i < mFeatures.size(); ++i) {
+        auto raw = featArt.find(featInfos[i].artDefTag);
+        ArtInfo& f = mFeatures[i];
+        if (raw == featArt.end() || !raw->second.played || f.nif.empty() || !f.shaderNif.empty()) continue;
+        /* A solid body (a ruin with smoke over it) stays a lit model. */
+        bool turns = false, shapes = false, solid = false;
+        try {
+            std::vector<Niflib::NiObjectRef> blocks = Niflib::ReadNifList(f.nif);
+            const NifRelease release(blocks);
+            for (const Niflib::NiObjectRef& o : blocks) {
+                turns |= Niflib::DynamicCast<Niflib::NiBillboardNode>(o) != nullptr;
+                Niflib::NiTriBasedGeomRef g = Niflib::DynamicCast<Niflib::NiTriBasedGeom>(o);
+                if (!g) continue;
+                shapes = true;
+                Niflib::NiAlphaPropertyRef a = Niflib::DynamicCast<Niflib::NiAlphaProperty>(
+                    g->GetPropertyByType(Niflib::NiAlphaProperty::TYPE));
+                solid |= !a || !(a->GetFlags() & 1);
+            }
+        } catch (...) { continue; }
+        if (shapes && (!turns || solid)) continue;
+        EffectArt a;
+        a.nif = f.nif; a.scale = f.fScale > 0 ? f.fScale : 1.0f;
+        mFeatureEffects[(int)i] = a;
+        fprintf(stderr, "[artdb] feature %s is played as an effect (%s)\n", featInfos[i].type.c_str(), turns ? "faces the camera" : "no shapes");
+        f.nif.clear();
+    }
+    /* A plot effect is drawn as the feature its <DefaultFeatureGraphics> names
+     * (CvPlot::updateFeatureSymbol in the mod's DLL). */
+    mPlotEffects.clear();
+    for (const auto& d : openModularXml(mRoots, "Terrain/CIV4PlotEffectInfos.xml"))
+        for (pugi::xml_node e : d->first_child().child("PlotEffectInfos").children("PlotEffectInfo")) {
+            const std::string type = e.child_value("Type"), as = e.child_value("DefaultFeatureGraphics");
+            if (type.empty() || as.empty()) continue;
+            for (size_t i = 0; i < featInfos.size() && i < mFeatures.size(); ++i) {
+                if (featInfos[i].type != as) continue;
+                EffectArt a;
+                a.nif = !mFeatures[i].shaderNif.empty() ? mFeatures[i].shaderNif : mFeatures[i].nif;
+                if (mFeatureEffects.count((int)i)) a.nif = mFeatureEffects[(int)i].nif;
+                a.scale = mFeatures[i].fScale > 0 ? mFeatures[i].fScale : 1.0f;
+                if (!a.nif.empty()) mPlotEffects[type] = a;
+                break;
+            }
+        }
+    if (!mPlotEffects.empty()) fprintf(stderr, "[artdb] plot effects: %zu\n", mPlotEffects.size());
     merge(bonusInfos,  bonusArt,  mBonuses);
     merge(terrInfos,   terrArt,   mTerrains);
     merge(impInfos,    impArt,    mImprovements);

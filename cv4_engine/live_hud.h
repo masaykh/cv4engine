@@ -73,6 +73,9 @@ bool liveHudQuit();
 bool liveHudTyping();
 void liveHudType(const char* utf8);
 void liveHudBackspace();
+/* A key (SDL_Keycode) while text is typed: Backspace, Delete, Ctrl+A marks all of
+ * the text, Ctrl+C / Ctrl+X / Ctrl+V. True: the key was the box's. */
+bool liveHudEditKey(unsigned key, bool ctrl);
 std::vector<std::string> liveHudPopupEdits();
 /* True if the wheel belongs to the interface: a pop-up or a list under the mouse. */
 bool liveHudWheel(float dy, float mx, float my, std::string& action);
@@ -80,16 +83,24 @@ bool liveHudWheel(float dy, float mx, float my, std::string& action);
 /* One of the mod's full-window screens is open: an advisor, the tech tree. It
  * takes all input. Click: also for the right button; `action` may be empty. */
 bool liveHudScreen();
+/* For tests: every clickable thing on screen, one a line: "hud|screen|popup <tab> name
+ * <tab> x0 <tab> y0 <tab> x1 <tab> y1 <tab> text". */
+std::string liveHudHitsText();
+bool liveHudScreenPress(float mx, float my, bool left);
 bool liveHudScreenClick(float mx, float my, bool left, std::string& action);
 /* The advanced start's screen: only its own widgets take the mouse (through the
  * same functions), liveHudScreen() is false. Aim: the plot it wants marked. */
 bool liveHudBeside();
 bool liveHudAim(int& x, int& y);
+/* The route of the move the player aims ("ui aim x y"): x, y, turns for each plot
+ * from the first step to the goal; empty when there is none. */
+std::vector<int> liveHudPath();
 /* Plots the WorldBuilder outlines: runs of plot numbers (y * width + x). */
 struct MapMark { unsigned color; std::vector<std::pair<int, int>> runs; };     /* ABGR; first, how many */
 std::vector<MapMark> liveHudMarks();
 /* A text box on a screen has the keys. Key: Return or Escape was pressed there.
- * Told: true when what was typed is due to be sent. */
+ * Told: true when what was typed is due to be sent; also when the scroll bar of
+ * a list in the main interface was dragged ("ui\tscroll\t<list>\t<lines>"). */
 bool liveHudBoxKey(bool enter, std::string& action);
 bool liveHudBoxTold(std::string& action);
 /* Where the mouse is, for scripts that ask; a few times a second while it moves.
@@ -130,6 +141,14 @@ bool liveHudCityStep(int dir, std::string& action);
 void liveHudDrawYield(const CityPlot& p, float sx, float sy, float size);
 /* True once for each time the game asks to show a place. */
 bool liveHudLook(int& x, int& y);
+/* The game asks for the far view (the original's globe view) or to leave it: the
+ * FARVIEW line. Once for each request it changes the camera's distance: up to
+ * `farAt`, where the far view begins, or back to where it was before (`usual` if
+ * the player went up with the wheel). True when it changed the distance. */
+bool liveHudFarView(float& distance, float farAt, float usual);
+/* Degrees a script has turned the view about the upright axis (CyCamera.SetBaseTurn,
+ * the TURN line); 0 = from the south, as the camera stands. Not used by the camera yet. */
+float liveHudBaseTurn();
 
 /* Help texts. Hover: true if the interface is under the mouse; `key` is the
  * request for its help, or empty. Help: call every frame with the key (or one

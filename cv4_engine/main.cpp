@@ -433,6 +433,8 @@ static void engine_post_action(const char* action)
     std::lock_guard<std::mutex> lk(g_action_mu);
     if (!action || !action[0]) return;
     if (g_actions.size() >= 64) g_actions.pop_front();   /* ModHost is busy or gone */
+    static const bool told = (getenv("CV4_ENGINE_INPUT") != nullptr || getenv("CV4_ENGINE_CONTROL") != nullptr);       /* tests read the order of things from the log */
+    if (told && strncmp(action, "ui\tmouse", 8) != 0) { std::string a = action; for (char& ch : a) if (ch == '\t') ch = ' '; fprintf(stderr, "[act] %s\n", a.c_str()); }
     /* Shift, Ctrl and Alt change what many clicks mean (queue it, repeat it). */
     static int sent = 0;
     const SDL_Keymod m = SDL_GetModState();
@@ -459,6 +461,8 @@ static int gameKey(SDL_Keycode k)
         case SDLK_KP_DIVIDE: return 95;    case SDLK_PAUSE: return 98;        case SDLK_HOME: return 99;
         case SDLK_PAGEUP: return 101;      case SDLK_END: return 104;         case SDLK_PAGEDOWN: return 106;
         case SDLK_INSERT: return 107;      case SDLK_DELETE: return 108;
+        case SDLK_UP: return 100;          case SDLK_LEFT: return 102;        case SDLK_RIGHT: return 103;
+        case SDLK_DOWN: return 105;
         default: return 0;
     }
 }
@@ -477,6 +481,19 @@ static bool popup_key(bool escape)
  * minimap panel. Called by hud_renderer for the MINIMAP widget. Holds
  * g_state_mu because the IPC thread writes g_plots/g_units. Civ4 y=0 is the
  * south edge, so rows are flipped to put north at the top. */
+/* Render thread only: what the small map needs from things that live in main(),
+ * which fills it in every frame (beside the city bars). */
+static struct MiniLook {
+    bool  ready = false;
+    float ground[256][3] = {};        /* average colour of each kind of terrain's own picture */
+    bool  known[256] = {};
+    float peak[3] = {}, hill[3] = {};
+    bool  hasPeak = false, hasHill = false;
+    std::vector<uint8_t> sheet;       /* per feature: lies over its plot as a sheet (ice) */
+    bool  hasView = false;
+    float view[4][2] = {};            /* the ground in the window's corners, in plots from the south-west */
+} g_mini;
+
 namespace cv4engine {
 void drawMinimap(ImDrawList* dl, float x0, float y0, float x1, float y1)
 {
@@ -485,6 +502,18 @@ void drawMinimap(ImDrawList* dl, float x0, float y0, float x1, float y1)
     if (W <= 0 || H <= 0 || (int)g_plots.size() < W * H) return;
     float cw = (x1 - x0) / (float)W;
     float ch = (y1 - y0) / (float)H;
+    /* The ground as the big map paints it. Water lets its floor show a little
+     * through its own colour: 70 % of (16, 48, 64) gives the three shades of sea
+     * in a picture of the original's small map (issue 22). Ice afloat is as light
+     * as the lightest ground there is a picture for (snow). */
+    static const float sea[3] = { 16 / 255.0f, 48 / 255.0f, 64 / 255.0f };
+    float light[3] = {};
+    bool hasLight = false;
+    if (g_mini.ready) for (int t = 0; t < 256; ++t) {
+        if (!g_mini.known[t]) continue;
+        const float* c = g_mini.ground[t];
+        if (!hasLight || c[0] + c[1] + c[2] > light[0] + light[1] + light[2]) { memcpy(light, c, sizeof light); hasLight = true; }
+    }
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             const cv4_plot_snap& p = g_plots[(size_t)y * W + x];
@@ -493,6 +522,15 @@ void drawMinimap(ImDrawList* dl, float x0, float y0, float x1, float y1)
             else if (p.plotType == 0) { r = 95;  g = 88;  b = 80;  }  // peak
             else if (p.plotType == 1) { r = 125; g = 112; b = 72;  }  // hills
             else                      { r = 70;  g = 115; b = 60;  }  // land
+            if (g_mini.ready && g_mini.known[p.terrain]) {
+                float c[3]; memcpy(c, g_mini.ground[p.terrain], sizeof c);
+                auto mix = [&](const float* to, float share) { for (int k = 0; k < 3; ++k) c[k] += (to[k] - c[k]) * share; };
+                if (p.plotType == 0 && g_mini.hasPeak) mix(g_mini.peak, 1.0f);
+                else if (p.plotType == 1 && g_mini.hasHill) mix(g_mini.hill, 0.5f);
+                else if (p.plotType == 3) mix(sea, 0.7f);
+                if (p.feature != 255 && p.feature < g_mini.sheet.size() && g_mini.sheet[p.feature] && hasLight) mix(light, 1.0f);
+                r = (int)(std::min(1.0f, c[0]) * 255.0f); g = (int)(std::min(1.0f, c[1]) * 255.0f); b = (int)(std::min(1.0f, c[2]) * 255.0f);
+            }
             if (!g_fog.showsPlot(p)) r = g = b = 0;
             else if (!g_fog.showsUnits(p)) { r = r * 65 / 100; g = g * 65 / 100; b = b * 65 / 100; }
             uint32_t col = IM_COL32(r, g, b, 255);
@@ -501,15 +539,47 @@ void drawMinimap(ImDrawList* dl, float x0, float y0, float x1, float y1)
             dl->AddRectFilled(ImVec2(px, py), ImVec2(px + cw + 1.0f, py + ch + 1.0f), col);
         }
     }
-    /* Units as dots — owner 0 (human) bright, others red. */
+    /* Over the land, what the DLL's CvPlot::plotMinimapColor() gives a plot, at
+     * its STANDARD_MINIMAP_ALPHA (0.6): a city white, else the colour of the
+     * unit's owner, else that of the land's owner unless it is a barbarian. */
+    std::vector<uint32_t> over((size_t)W * H, 0);
+    auto colourOf = [&](int owner) -> uint32_t {
+        if (owner < 0 || (size_t)owner >= g_player_colors.size() || !g_player_colors[(size_t)owner].valid) return 0;
+        const cv4_player_color& c = g_player_colors[(size_t)owner];
+        return IM_COL32(c.primaryR, c.primaryG, c.primaryB, 153);
+    };
+    for (size_t i = 0; i < over.size(); ++i)
+        if (g_fog.showsPlot(g_plots[i]) && !cityBarbarian(g_plots[i].ownerPlayer)) over[i] = colourOf(g_plots[i].ownerPlayer);
     for (const cv4_unit_snap& u : g_units) {
         if (u.x < 0 || u.y < 0 || u.x >= W || u.y >= H) continue;
-        if (!g_fog.showsUnits(g_plots[(size_t)u.y * W + u.x])) continue;
-        float px = x0 + u.x * cw + cw * 0.5f;
-        float py = y0 + (H - 1 - u.y) * ch + ch * 0.5f;
-        uint32_t uc = (u.owner == 0) ? IM_COL32(245, 245, 245, 255)
-                                     : IM_COL32(235, 70, 70, 255);
-        dl->AddRectFilled(ImVec2(px - 1.5f, py - 1.5f), ImVec2(px + 1.5f, py + 1.5f), uc);
+        const size_t i = (size_t)u.y * W + u.x;
+        if (!g_fog.showsUnits(g_plots[i])) continue;
+        if (const uint32_t c = colourOf(u.owner)) over[i] = c;
+    }
+    if (g_cities) for (const cv4engine::CityInfo& c : *g_cities) {
+        if (c.x < 0 || c.y < 0 || c.x >= W || c.y >= H) continue;
+        if (g_fog.showsPlot(g_plots[(size_t)c.y * W + c.x])) over[(size_t)c.y * W + c.x] = IM_COL32(255, 255, 255, 255);
+    }
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+        const uint32_t c = over[(size_t)y * W + x];
+        if (!c) continue;
+        /* On whole pixels: see-through squares must not overlap. */
+        dl->AddRectFilled(ImVec2(floorf(x0 + x * cw), floorf(y0 + (H - 1 - y) * ch)),
+                          ImVec2(floorf(x0 + (x + 1) * cw), floorf(y0 + (H - y) * ch)), c);
+    }
+    /* The white frame round what the window shows; on a map that goes round, its
+     * other end too. */
+    if (g_mini.hasView) {
+        dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
+        for (int sx = g_map_wrapX ? -1 : 0; sx <= (g_map_wrapX ? 1 : 0); ++sx)
+            for (int sy = g_map_wrapY ? -1 : 0; sy <= (g_map_wrapY ? 1 : 0); ++sy) {
+                ImVec2 q[4];
+                for (int k = 0; k < 4; ++k)
+                    q[k] = ImVec2(floorf(x0 + (g_mini.view[k][0] + sx * W) * cw) + 0.5f,
+                                  floorf(y0 + (H - g_mini.view[k][1] - sy * H) * ch) + 0.5f);
+                dl->AddPolyline(q, 4, IM_COL32(255, 255, 255, 255), ImDrawFlags_Closed, 1.0f);
+            }
+        dl->PopClipRect();
     }
 }
 } // namespace cv4engine
@@ -724,12 +794,13 @@ extern "C" int cv4_dispatch_control(uint16_t method_id,
     case CV4_CTRL_METHOD_SNAPSHOT_HUD:
         cv4engine::liveHudIngest((const char*)req, req_len);
         return 0;
-    case CV4_CTRL_METHOD_NOTIFY_GAME_STARTED: {
-        std::lock_guard<std::mutex> lk(g_state_mu);
-        g_engine_state = ENGINE_STATE_IN_GAME;
-        fprintf(stderr, "[ctrl] NOTIFY_GAME_STARTED -> ENGINE_STATE_IN_GAME\n");
+    case CV4_CTRL_METHOD_NOTIFY_GAME_STARTED:
+        /* The map is here, the mod's interface is not: its scripts take some seconds
+         * more. The loading screen stays until the host says "in game" (NOTIFY_STATUS),
+         * so the map does not stand there bare before the opening film and the first
+         * screens come. */
+        fprintf(stderr, "[ctrl] NOTIFY_GAME_STARTED: map received, waiting for the interface\n");
         return 0;
-    }
     case CV4_CTRL_METHOD_GAME_EVENT: {
         /* DLL→Python iface call forwarded by modhost's Cv4PythonFacade.
          * Wire: UTF-8 "<module>\t<function>\t<decoded args>[\t(xN)]".
@@ -889,7 +960,8 @@ static bool scene_load(const char* path, float cam[3], bool& hasCam)
 }
 
 /* For tests: CV4_ENGINE_INPUT names a file of "wait ms", "left x y",
- * "right x y", "move x y", "key name" and "hud" (waits for the interface) lines, played once a game is on
+ * "right x y", "middle x y", "press|release x y" (left), "rpress|rrelease x y" (right),
+ * "move x y", "key name" and "hud" (waits for the interface) lines, played once a game is on
  * screen. Negative positions count from the right and bottom edges. The real
  * mouse is ignored meanwhile, so nobody's pointer has to be moved. */
 struct TestInput {
@@ -902,6 +974,7 @@ struct TestInput {
     struct Fx { std::string type; float dx, dy; };
     std::deque<Fx> fx;
     void open() {
+        if (const char* c = getenv("CV4_ENGINE_CONTROL")) { control = c; on = live = !control.empty(); }
         const char* f = getenv("CV4_ENGINE_INPUT");
         FILE* h = f && *f ? fopen(f, "r") : nullptr;
         if (!h) return;
@@ -910,11 +983,41 @@ struct TestInput {
         fclose(h);
         on = true;
     }
+    /* Live control (tools/cv4test.py): CV4_ENGINE_CONTROL names a folder. Lines put into
+     * its cmd.txt are taken as they come, at any moment; the verbs are those of
+     * CV4_ENGINE_INPUT plus "shot path", "state path", "hits path", "record folder count
+     * every", "quit" and "ack n" (writes n to ack.txt: all before it is done). */
+    std::string control;
+    bool live = false, wantQuit = false;
+    std::string shotTo, stateTo, hitsTo, recordTo;
+    int recordLeft = 0, recordEvery = 100, recordAt = 0;
+    uint64_t recordNext = 0;
+    uint64_t polled = 0;
+    static std::string rest(const std::string& l)     /* what follows the verb, as it stands */
+    {
+        size_t a = l.find_first_of(" \t"); if (a == std::string::npos) return "";
+        a = l.find_first_not_of(" \t", a); if (a == std::string::npos) return "";
+        return l.substr(a, l.find_last_not_of("\r\n ") + 1 - a);
+    }
+    void poll() {
+        if (control.empty() || SDL_GetTicks() < polled) return;
+        polled = SDL_GetTicks() + 40;
+        const std::string from = control + "/cmd.txt", mine = control + "/cmd.taken";
+        if (rename(from.c_str(), mine.c_str()) != 0) return;       /* none, or still being written */
+        if (FILE* h = fopen(mine.c_str(), "r")) {
+            char b[1200];
+            while (fgets(b, sizeof b, h)) if (b[0] != '\n' && b[0] != '\r') lines.push_back(b);
+            fclose(h);
+        }
+        remove(mine.c_str());
+        on = live = true;
+    }
     void pump(int W, int H) {
+        poll();
         if (!on || SDL_GetTicks() < next) return;
         if (holding) { holding = false; next = SDL_GetTicks() + 60; SDL_PushEvent(&held); return; }
         if (lines.empty()) return;
-        {   /* From the first game on, also in the menu. */
+        if (!live) {   /* From the first game on, also in the menu. */
             std::lock_guard<std::mutex> lk(g_state_mu);
             if (g_engine_state == ENGINE_STATE_IN_GAME) begun = true;
             static const bool fromMenu = getenv("CV4_ENGINE_INPUT_MENU") != nullptr;
@@ -931,13 +1034,32 @@ struct TestInput {
         fprintf(stderr, "[test] %s", l.c_str());
         SDL_Event e; SDL_zero(e);
         if (v == "wheel") { e.type = SDL_EVENT_MOUSE_WHEEL; e.wheel.y = (float)atof(arg); SDL_PushEvent(&e); return; }
+        if (v == "shot")  { shotTo = rest(l); return; }
+        if (v == "state") { stateTo = rest(l); return; }
+        if (v == "hits")  { hitsTo = rest(l); return; }
+        if (v == "quit")  { wantQuit = true; return; }
+        if (v == "ack")   {
+            const std::string to = control + "/ack.tmp", fin = control + "/ack.txt";
+            if (FILE* h = fopen(to.c_str(), "w")) { fputs(arg, h); fclose(h); remove(fin.c_str()); rename(to.c_str(), fin.c_str()); }
+            next = SDL_GetTicks();
+            return;
+        }
+        if (v == "record") {                      /* record <pictures> <milliseconds between> <folder> */
+            char dir[1000] = ""; int n = 0, ev = 100;
+            if (sscanf(l.c_str(), "%*s %d %d %999[^\r\n]", &n, &ev, dir) == 3) { recordTo = dir; recordLeft = n; recordEvery = ev < 1 ? 1 : ev; recordAt = 0; recordNext = 0; }
+            return;
+        }
         if (v == "type") {                        /* the pointer must outlive the event */
             static std::deque<std::string> typed;
             typed.push_back(l.size() > 5 ? l.substr(5, l.find_last_not_of("\r\n") - 4) : "");   /* with its spaces */
             e.type = SDL_EVENT_TEXT_INPUT; e.text.text = typed.back().c_str(); SDL_PushEvent(&e);
             return;
         }
-        if (v == "mods") { SDL_SetModState(atoi(arg) == 2 ? SDL_KMOD_LCTRL : atoi(arg) ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE); return; }
+        if (v == "mods") {                        /* 1 Shift, 2 Ctrl, 4 Alt, added up */
+            const int n = atoi(arg);
+            SDL_SetModState((SDL_Keymod)((n & 1 ? SDL_KMOD_LSHIFT : 0) | (n & 2 ? SDL_KMOD_LCTRL : 0) | (n & 4 ? SDL_KMOD_LALT : 0)));
+            return;
+        }
         if (v == "key") {
             e.type = SDL_EVENT_KEY_DOWN; e.key.key = SDL_GetKeyFromName(arg); e.key.down = true; e.key.mod = SDL_GetModState();
             SDL_PushEvent(&e);
@@ -955,14 +1077,15 @@ struct TestInput {
         if (y < 0) y += (float)H;
         e.type = SDL_EVENT_MOUSE_MOTION; e.motion.which = kMouse; e.motion.x = x; e.motion.y = y;
         SDL_PushEvent(&e);
-        if (v != "left" && v != "right" && v != "double" && v != "press" && v != "release") return;
+        if (v != "left" && v != "right" && v != "double" && v != "press" && v != "release"
+            && v != "middle" && v != "rpress" && v != "rrelease") return;
         SDL_zero(e);
         e.type = SDL_EVENT_MOUSE_BUTTON_DOWN; e.button.which = kMouse; e.button.x = x; e.button.y = y;
-        e.button.button = v == "right" ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT; e.button.down = true;
+        e.button.button = v == "right" || v == "rpress" || v == "rrelease" ? SDL_BUTTON_RIGHT : v == "middle" ? SDL_BUTTON_MIDDLE : SDL_BUTTON_LEFT; e.button.down = true;
         e.button.clicks = v == "double" ? 2 : 1;
-        if (v == "release") { e.type = SDL_EVENT_MOUSE_BUTTON_UP; e.button.down = false; }
+        if (v == "release" || v == "rrelease") { e.type = SDL_EVENT_MOUSE_BUTTON_UP; e.button.down = false; }
         SDL_PushEvent(&e);
-        if (v == "press" || v == "release") return;
+        if (v == "press" || v == "release" || v == "rpress" || v == "rrelease") return;
         /* Released a little later: the menus look at the button once a frame. */
         e.type = SDL_EVENT_MOUSE_BUTTON_UP; e.button.down = false; held = e; holding = true;
     }
@@ -1483,15 +1606,34 @@ int main(int argc, char** argv)
     bool pendingPickRight = false;
     int  hudW = 0, hudH = 0;           /* interface size ModHost was last told */
 
-    /* The retail camera (view_math.h): fixed pitch, pan + zoom. Target is
-     * clamped to the map so the focus can't wander off it. Retail may change
-     * pitch with zoom; the trace only covers the default distance. */
+    /* The retail camera (view_math.h): pan + zoom, and a pitch that follows the
+     * zoom. Target is clamped to the map so the focus can't wander off it. */
     struct Camera {
         float targetX = 0.0f;
         float targetZ = 0.0f;
         float zoom    = cv4engine::kCameraDefault;  /* eye distance, in plots */
         bool  initialized = false;
     } cam;
+    /* The farther the original's camera is, the more steeply it looks down (its code at
+     * 0x42fae0): t = (distance - CAMERA_MIN_DISTANCE) / (first key of DF_GLOBE_TERRAIN -
+     * CAMERA_MIN_DISTANCE), kept within 0..1, and the pitch is CAMERA_LOWER_PITCH +
+     * (CAMERA_UPPER_PITCH - CAMERA_LOWER_PITCH) * t * t. With the game's 700, 6000, 28 and 90
+     * that is the trace's 32.97 degrees at the start distance of 2200, and straight down
+     * from 6000 on. */
+    auto pitchAt = [](float zoomPlots) {
+        const float t = std::max(0.0f, std::min(1.0f, (zoomPlots * cv4engine::kUnitsPerPlot - 700.0f) / (6000.0f - 700.0f)));
+        return 28.0f + (90.0f - 28.0f) * t * t;
+    };
+    float camPitchDeg = cv4engine::kCameraPitchDeg;     /* of the picture being drawn */
+    /* The far view (the original's globe view) begins where DF_GLOBE_TERRAIN is complete. */
+    const float kFarView = 6400.0f / cv4engine::kUnitsPerPlot;
+    int farViewTold = -1;                               /* what ModHost was last told: 0, 1 */
+    /* The scripts turn the view about the point looked at (CyCamera().SetBaseTurn, live_hud.h):
+     * degrees, clockwise seen from above, 0 = looking north. The game's XML names no speed for
+     * it, so the view follows within about 0.3 s. */
+    float camTurn = 0.0f;                               /* as shown */
+    const bool kCamTurnOn = false;                      /* NOT TESTED LIVE YET: off, the view always looks north */
+    float camHeadSin = 0.0f, camHeadCos = 1.0f;         /* of the picture being drawn: 0, 1 looks north */
     /* The city screen looks at its city, and gives the view back when it closes. */
     Camera camBeforeCity, camOwn;
     /* The camera comes close to the player's own attacks, and goes back after. */
@@ -1530,6 +1672,14 @@ int main(int argc, char** argv)
 
     bool running = true;
     uint8_t mapHeld = 0;                /* buttons held since a press on the map, beside a screen */
+    struct { bool on = false, ui = false; uint8_t button = 0; float x = 0, y = 0; } press;   /* a button that is down */
+    /* More ways to move the view, as the original has them. Both buttons held on the
+     * map drag it; the middle button and a click on a plot turn the view there. */
+    bool  mapDrag = false, mouseSeen = false;
+    float dragDX = 0, dragDY = 0;               /* pixels dragged, not yet applied */
+    struct { bool on = false; float x = 0, y = 0; } middle;
+    bool  centreOnSelection = false;
+    struct { bool on = false; float x = 0, z = 0; } camGo;      /* where the view is gliding to */
     while (running) {
         {
             uint64_t now = SDL_GetPerformanceCounter();
@@ -1552,6 +1702,46 @@ int main(int argc, char** argv)
         SDL_Event e;
         input_char = -1;
         testInput.pump(W, H);
+        if (testInput.wantQuit) running = false;
+        if (!testInput.shotTo.empty()) { cv4engine::shotRequest(testInput.shotTo.c_str()); testInput.shotTo.clear(); }
+        if (testInput.recordLeft > 0 && SDL_GetTicks() >= testInput.recordNext) {
+            char name[1100];
+            snprintf(name, sizeof name, "%s/f%05d.png", testInput.recordTo.c_str(), testInput.recordAt++);
+            cv4engine::shotRequest(name);
+            testInput.recordNext = SDL_GetTicks() + (uint64_t)testInput.recordEvery;
+            --testInput.recordLeft;
+        }
+        if (!testInput.hitsTo.empty()) {
+            const std::string tmp = testInput.hitsTo + ".tmp";
+            if (FILE* h = fopen(tmp.c_str(), "w")) {
+                fputs(cv4engine::liveHudHitsText().c_str(), h);
+                for (const BarHit& b : barHits) fprintf(h, "citybar\t%d:%d\t%.0f\t%.0f\t%.0f\t%.0f\t\n", b.owner, b.id, (double)b.x0, (double)b.y0, (double)b.x1, (double)b.y1);
+                fclose(h); remove(testInput.hitsTo.c_str()); rename(tmp.c_str(), testInput.hitsTo.c_str());
+            }
+            testInput.hitsTo.clear();
+        }
+        if (!testInput.stateTo.empty()) {
+            EngineState st; std::string status; int phase; int mw, mh;
+            { std::lock_guard<std::mutex> lk(g_state_mu); st = g_engine_state; mw = g_map_width; mh = g_map_height; }
+            { std::lock_guard<std::mutex> lk(g_action_mu); status = g_engine_status_from_host; phase = g_host_phase; }
+            for (char& ch : status) if (ch == '"' || ch == '\\' || (unsigned char)ch < 32) ch = ' ';
+            int cx = -1, cy = -1; const bool city = cv4engine::liveHudCity(cx, cy);
+            const std::string tmp = testInput.stateTo + ".tmp";
+            if (FILE* h = fopen(tmp.c_str(), "w")) {
+                fprintf(h, "{\"state\": \"%s\", \"host_phase\": %d, \"host_status\": \"%s\", \"window\": [%d, %d], "
+                           "\"map\": [%d, %d], \"camera\": {\"x\": %.3f, \"z\": %.3f, \"zoom\": %.3f}, "
+                           "\"hud_ready\": %s, \"screen\": %s, \"popup\": %s, \"typing\": %s, \"mode\": %d, "
+                           "\"selection\": %s, \"city\": %s, \"mouse\": [%d, %d], \"ticks\": %llu, \"pending\": %d}\n",
+                        st == ENGINE_STATE_MENU ? "menu" : st == ENGINE_STATE_LOADING ? "loading" : st == ENGINE_STATE_IN_GAME ? "game" : "error",
+                        phase, status.c_str(), W, H, mw, mh, cam.targetX, cam.targetZ, cam.zoom,
+                        cv4engine::liveHudReady() ? "true" : "false", cv4engine::liveHudScreen() ? "true" : "false",
+                        cv4engine::liveHudPopup() ? "true" : "false", cv4engine::liveHudTyping() ? "true" : "false",
+                        cv4engine::liveHudMode(), cv4engine::liveHudHasSelection() ? "true" : "false", city ? "true" : "false",
+                        mouse_x, mouse_y, (unsigned long long)SDL_GetTicks(), (int)testInput.lines.size());
+                fclose(h); remove(testInput.stateTo.c_str()); rename(tmp.c_str(), testInput.stateTo.c_str());
+            }
+            testInput.stateTo.clear();
+        }
         while (SDL_PollEvent(&e)) {
             if (testInput.on && (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN
                                  || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.motion.which != TestInput::kMouse)
@@ -1574,7 +1764,7 @@ int main(int argc, char** argv)
                 fprintf(stderr, "[engine] keydown key=0x%08x scancode=%d '%s'\n",
                         (unsigned)e.key.key, (int)e.key.scancode,
                         SDL_GetKeyName(e.key.key));
-                if (e.key.key == SDLK_BACKSPACE && cv4engine::liveHudTyping()) cv4engine::liveHudBackspace();
+                if (cv4engine::liveHudTyping() && cv4engine::liveHudEditKey((unsigned)e.key.key, (e.key.mod & SDL_KMOD_CTRL) != 0)) {}
                 else if (std::string act; (e.key.key == SDLK_ESCAPE || e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER)
                          && cv4engine::liveHudBoxKey(e.key.key != SDLK_ESCAPE, act)) {
                     if (!act.empty()) engine_post_action(act.c_str());
@@ -1638,6 +1828,7 @@ int main(int argc, char** argv)
                              dt.year, dt.month, dt.day, dt.hour, dt.minute,
                              dt.second, dt.nanosecond / 1000000);
                     cv4engine::shotRequest((dir + stem + ".png").c_str());
+                    if (testInput.on) fprintf(stderr, "[test] shot %s: view at %.2f %.2f, %.2f away\n", stem + 1, cam.targetX, cam.targetZ, cam.zoom);
                     bool haveMap;
                     { std::lock_guard<std::mutex> lk(g_state_mu); haveMap = !g_plots.empty(); }
                     if (haveMap) {
@@ -1671,13 +1862,17 @@ int main(int argc, char** argv)
                     const int key = gameKey(e.key.key);
                     bool inGame;
                     { std::lock_guard<std::mutex> lk(g_state_mu); inGame = g_engine_state == ENGINE_STATE_IN_GAME; }
-                    if (key && inGame && !e.key.repeat)
+                    /* The arrows move the map; with Ctrl or Shift they are the game's (the mod turns the view). */
+                    const bool arrow = key == 100 || key == 102 || key == 103 || key == 105;
+                    /* Turning the view is switched off until it has been tested (kCamTurnOn). */
+                    if (key && inGame && !e.key.repeat && (!arrow || (kCamTurnOn && (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT)))))
                         engine_post_action(("ui\tkey\t" + std::to_string(key) + "\t" + std::to_string(mouse_x) + "\t"
                                             + std::to_string(mouse_y)).c_str());
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
-                mouse_x = (int)e.motion.x; mouse_y = (int)e.motion.y;
+                if (mapDrag && mouseSeen) { dragDX += e.motion.x - (float)mouse_x; dragDY += e.motion.y - (float)mouse_y; }
+                mouse_x = (int)e.motion.x; mouse_y = (int)e.motion.y; mouseSeen = true;
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -1689,9 +1884,51 @@ int main(int argc, char** argv)
                 bool inGame;
                 { std::lock_guard<std::mutex> lk(g_state_mu); inGame = g_engine_state == ENGINE_STATE_IN_GAME
                     || (g_engine_state == ENGINE_STATE_MENU && cv4engine::liveHudScreen()); }
-                if (!inGame || e.type != SDL_EVENT_MOUSE_BUTTON_DOWN) break;
+                if ((mouse_buttons & 3) != 3) mapDrag = false;
+                if (!inGame) { press.on = false; middle.on = false; break; }
                 const bool left = e.button.button == SDL_BUTTON_LEFT;
+                /* The middle button leaves the city screen, or turns the view to the
+                 * selected unit (the original's own hints say so). */
+                if (e.button.button == SDL_BUTTON_MIDDLE) {
+                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) { middle.on = true; middle.x = e.button.x; middle.y = e.button.y; break; }
+                    const float mx = e.button.x - middle.x, my = e.button.y - middle.y;
+                    if (!middle.on || mx * mx + my * my > 64.0f) { middle.on = false; break; }
+                    middle.on = false;
+                    if (cv4engine::liveHudScreen() || cv4engine::liveHudPopup() || cv4engine::liveHudBeside()) break;
+                    if (int cx, cy; cv4engine::liveHudCity(cx, cy)) engine_post_action("ui\tcity\t-1\t-1");
+                    else if (cv4engine::liveHudHasSelection()) centreOnSelection = true;
+                    break;
+                }
                 if (!left && e.button.button != SDL_BUTTON_RIGHT) break;
+                /* The second button goes down while the first is held on the map: the map
+                 * is dragged, and neither button clicks. */
+                if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && (mouse_buttons & 3) == 3 && press.on && !press.ui
+                    && press.button != e.button.button && !cv4engine::liveHudScreen() && !cv4engine::liveHudPopup()) {
+                    std::string t;
+                    if (!cv4engine::liveHudClick(e.button.x, e.button.y, t)) { mapDrag = true; press.on = false; break; }
+                }
+                /* As in the original, a click counts when the button comes up again: a press
+                 * that slides away does nothing, and units go where the right button is let go. */
+                if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    std::string t;
+                    press.on = true; press.button = e.button.button; press.x = e.button.x; press.y = e.button.y;
+                    const bool popup  = cv4engine::liveHudPopup();
+                    const bool screen = cv4engine::liveHudScreenPress(e.button.x, e.button.y, left);
+                    const bool hud    = !screen && !popup && cv4engine::liveHudClick(e.button.x, e.button.y, t);
+                    press.ui = screen || popup || hud;
+                    /* What is held starts at once: painting beside a screen, the small map. */
+                    if (!((!press.ui && cv4engine::liveHudBeside()) || (hud && left && t.compare(0, 8, "minimap\t") == 0))) break;
+                    press.on = false;
+                } else {
+                    if (!press.on || press.button != e.button.button) break;
+                    press.on = false;
+                    const float dx = e.button.x - press.x, dy = e.button.y - press.y;
+                    if (dx * dx + dy * dy > 64.0f) {
+                        std::string t;
+                        if (left || press.ui || cv4engine::liveHudScreen() || cv4engine::liveHudPopup()
+                            || cv4engine::liveHudClick(e.button.x, e.button.y, t)) break;
+                    }
+                }
                 if (std::string act; cv4engine::liveHudScreenClick(e.button.x, e.button.y, left, act)) {
                     if (!act.empty()) { engine_post_action(act.c_str()); audio.play("AS2D_IF_SELECT"); }
                     break;
@@ -1795,6 +2032,7 @@ int main(int argc, char** argv)
 
         /* A mod's screen may be open over the menu: the Civilopedia, its Hall of Fame. */
         if (state == ENGINE_STATE_MENU) cv4engine::liveHudAdopt();
+        if (state == ENGINE_STATE_IN_GAME) cv4engine::menuHome();
         const bool menuScreen = state == ENGINE_STATE_MENU && cv4engine::liveHudScreen();
         if (state != ENGINE_STATE_IN_GAME && !scenePath) {
             const cv4engine::MenuBack* b = cv4engine::menuBack();
@@ -1896,14 +2134,58 @@ int main(int argc, char** argv)
             }
             const Camera camUntouched = cam;
             float panSpeed = typing || screenOpen || (SDL_GetModState() & SDL_KMOD_CTRL) ? 0.0f : cam.zoom * 0.6f * frameDt;
-            if (keys[SDL_SCANCODE_UP])    cam.targetZ += panSpeed;
-            if (keys[SDL_SCANCODE_DOWN])  cam.targetZ -= panSpeed;
-            if (keys[SDL_SCANCODE_LEFT])  cam.targetX -= panSpeed;
-            if (keys[SDL_SCANCODE_RIGHT]) cam.targetX += panSpeed;
+            /* The turn the scripts asked for, and what "right" and "ahead" on screen are on the map. */
+            {
+                const float want = scenePath || !kCamTurnOn ? 0.0f : cv4engine::liveHudBaseTurn();
+                camTurn += (want - camTurn) * (1.0f - expf(-frameDt / 0.08f));
+                if (fabsf(want - camTurn) < 0.05f) camTurn = want;
+            }
+            const float panRad = (cityViewX >= 0 ? 0.0f : camTurn) * cv4engine::kPi / 180.0f;
+            auto pan = [&cam, s = sinf(panRad), c = cosf(panRad)](float right, float ahead) {
+                cam.targetX += right * c + ahead * s;
+                cam.targetZ += ahead * c - right * s;
+            };
+            /* With Shift the arrows are the game's too. */
+            const float keyPan = kCamTurnOn && (SDL_GetModState() & SDL_KMOD_SHIFT) ? 0.0f : panSpeed;
+            if (keys[SDL_SCANCODE_UP])    pan(0.0f, keyPan);
+            if (keys[SDL_SCANCODE_DOWN])  pan(0.0f, -keyPan);
+            if (keys[SDL_SCANCODE_LEFT])  pan(-keyPan, 0.0f);
+            if (keys[SDL_SCANCODE_RIGHT]) pan(keyPan, 0.0f);
+            /* The player's options: the host writes them while the game runs. */
+            {
+                static float since = 0;
+                since += frameDt;
+                if (since > 2.0f) { since = 0; cv4engine::settingsReload(); }
+                /* Quick Moves: QUICK_MOVES_SPEED times as fast (0: there at once). */
+                unitActors.quickMoves(cv4engine::setting("PLAYEROPTION_QUICK_MOVES", 0) != 0
+                                      ? std::max(0, cv4engine::setting("QUICK_MOVES_SPEED", 3)) : 1);
+            }
+            /* The mouse at the edge of the screen scrolls. In a window only if asked for,
+             * as with MouseScrolling in the original's CivilizationIV.ini. */
+            if (panSpeed > 0.0f && mouseSeen && !mapDrag && (testInput.on || SDL_GetMouseFocus() == window)
+                && ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) || cv4engine::setting("MOUSE_SCROLLING", 0))) {
+                if (mouse_x <= 1)     pan(-panSpeed, 0.0f);
+                if (mouse_x >= W - 2) pan(panSpeed, 0.0f);
+                if (mouse_y <= 1)     pan(0.0f, panSpeed);
+                if (mouse_y >= H - 2) pan(0.0f, -panSpeed);
+            }
+            /* Both buttons held: the ground under the mouse goes with it. */
+            if (dragDX != 0.0f || dragDY != 0.0f) {
+                if (!typing && !screenOpen && H > 0) {
+                    float pr[16];
+                    cv4engine::retailProjection(pr, (float)W / (float)H, 50.0f, false);
+                    const float perPlot = pr[5] * 0.5f * H / cam.zoom;      /* pixels */
+                    pan(-dragDX / perPlot, dragDY / (perPlot * sinf(camPitchDeg * cv4engine::kPi / 180.0f)));
+                    if (testInput.on) fprintf(stderr, "[test] dragged %.0f %.0f: view at %.2f %.2f\n", dragDX, dragDY, cam.targetX, cam.targetZ);
+                }
+                dragDX = dragDY = 0.0f;
+            }
             if (wheel_delta != 0) {
                 cam.zoom *= powf(0.85f, (float)wheel_delta);   /* wheel up → zoom in */
                 wheel_delta = 0;
             }
+            /* The globe button beside the minimap: to the far view and back (FARVIEW in cv4_ipc.h). */
+            if (!scenePath && cityViewX < 0) cv4engine::liveHudFarView(cam.zoom, kFarView, cv4engine::kCameraDefault);
             if (!scenePath) {
                 auto testLook = [&](int& x, int& y) {
                     if (testInput.lookX < 0) return false;
@@ -1919,6 +2201,16 @@ int main(int argc, char** argv)
                     Camera& c = battleCam == BattleIn || battleCam == BattleOut ? camBeforeBattle : cam;
                     c.targetX = -0.5f * mapWf + (lx + 0.5f);
                     c.targetZ = -0.5f * mapHf + (ly + 0.5f);
+                    camGo.on = false;
+                }
+                /* Gliding to where the player asked to look; scrolling ends it. */
+                if (cam.targetX != camUntouched.targetX || cam.targetZ != camUntouched.targetZ || cityViewX >= 0) camGo.on = false;
+                if (camGo.on) {
+                    Camera& c = battleCam == BattleIn || battleCam == BattleOut ? camBeforeBattle : cam;
+                    const float gx = camGo.x - c.targetX, gz = camGo.z - c.targetZ, far_ = hypotf(gx, gz);
+                    const float step = far_ > cv4engine::kCameraTravel ? 1.0f : 1.0f - expf(-8.0f * frameDt);
+                    c.targetX += gx * step; c.targetZ += gz * step;
+                    if (far_ * (1.0f - step) < 0.01f) { c.targetX = camGo.x; c.targetZ = camGo.z; camGo.on = false; }
                 }
                 float bx = 0, bz = 0;
                 const int how = cityViewX >= 0 || screenOpen || gfx.noZoom ? 0 : unitActors.battleView(bx, bz);
@@ -1976,9 +2268,27 @@ int main(int argc, char** argv)
             if (cam.targetZ < -halfH) cam.targetZ = -halfH;
             if (cam.targetZ >  halfH) cam.targetZ =  halfH;
             float zoomMin = cv4engine::kCameraMin;
+            /* The original's limit (Civ4BeyondSword.exe, 0x42a220): the distance at which the map,
+             * seen from above, fills the window in both directions, times CAMERA_MAX_DISTANCE_FADER
+             * (CIV4DetailManager.xml, 0.75), and never less than CAMERA_SMALLEST_MAX_DISTANCE
+             * (GlobalDefines.xml, 7000). */
             float zoomMax = std::max(mapWf, mapHf) * 2.5f;
+            if (kCamTurnOn && W > 0 && H > 0) {            /* the original's rule: not tested live yet, off with the turning */
+                zoomMax = 7000.0f / cv4engine::kUnitsPerPlot;
+                float pr[16];
+                cv4engine::retailProjection(pr, (float)W / (float)H, 50.0f, false);
+                zoomMax = std::max(zoomMax, 0.75f * 0.5f * std::min(mapWf * pr[0], mapHf * pr[5]));
+            }
             if (cam.zoom < zoomMin) cam.zoom = zoomMin;
             if (cam.zoom > zoomMax) cam.zoom = zoomMax;
+            /* The far view: the scripts hide the lower panels (CyEngine().isGlobeviewUp()),
+             * and the map shows no units, as in the original (issue #20). */
+            const bool farView = cityViewX < 0 && cam.zoom >= kFarView;
+            if (g_new_game.load()) farViewTold = -1;         /* a new host has not been told */
+            if (!scenePath && (int)farView != farViewTold && cv4engine::liveHudMe() >= 0) {
+                farViewTold = farView;
+                engine_post_action(farView ? "ui\tfarview\t1" : "ui\tfarview\t0");
+            }
 
             int vw = W, vh = H;
             float lookY = cityViewX < 0 && battleY > 0.001f ? battleY : 0.0f;
@@ -2018,13 +2328,18 @@ int main(int argc, char** argv)
 
             /* Build view/proj. Eye sits SOUTH of the target, looking north, so
              * plot (0,0) ends up at the lower-left of the screen as in retail. */
-            const float pitchRad = cv4engine::kCameraPitchDeg * cv4engine::kPi / 180.0f;
+            /* The city screen and the pictures inside screens keep the pitch they were laid out for. */
+            camPitchDeg = camLent || cityViewX >= 0 ? cv4engine::kCameraPitchDeg : pitchAt(cam.zoom);
+            const float pitchRad = camPitchDeg * cv4engine::kPi / 180.0f;
             float dy = cam.zoom * sinf(pitchRad);
             float dz = cam.zoom * cosf(pitchRad);
-            bx::Vec3 eye = { cam.targetX, lookY + dy, cam.targetZ - dz };
+            /* The city screen (CAMERA_CITY_TURN, 0) and the pictures in screens look north. */
+            const float headRad = (camLent || cityViewX >= 0 ? 0.0f : camTurn) * cv4engine::kPi / 180.0f;
+            camHeadSin = sinf(headRad); camHeadCos = cosf(headRad);
+            bx::Vec3 eye = { cam.targetX - camHeadSin * dz, lookY + dy, cam.targetZ - camHeadCos * dz };
             if (!camLent) ear = { eye.x * cv4engine::kUnitsPerPlot, eye.y * cv4engine::kUnitsPerPlot, eye.z * cv4engine::kUnitsPerPlot };
             bx::Vec3 at  = { cam.targetX, lookY, cam.targetZ };
-            bx::Vec3 up  = { 0.0f, 1.0f, 0.0f };
+            bx::Vec3 up  = { camHeadSin * sinf(pitchRad), cosf(pitchRad), camHeadCos * sinf(pitchRad) };   /* ahead stays up, also straight down */
             float view[16], proj[16];
             bx::mtxLookAt(view, eye, at, up);
             float aspect = (float)vw / (float)(vh ? vh : 1);
@@ -2649,6 +2964,8 @@ int main(int argc, char** argv)
                 }
             };
 
+            /* A move is being aimed: the route to the plot under the mouse is shown (issue #1). */
+            bool aimingNow = scenePath != nullptr;      /* a saved scene shows the route it holds */
             /* Help for what the mouse rests on: a widget, or the plot. */
             if (!scenePath) {
                 static double nextLook = 0;
@@ -2677,6 +2994,26 @@ int main(int argc, char** argv)
                         tellOver(gx, gx < 0 ? -1 : gy);
                     }
                     key = plotKey;
+                }
+                /* As in the original: while the right button is held on the map with units
+                 * selected, or a mode that picks a plot is on, the host is told the plot aimed
+                 * at and answers with the route (PATH); -1 -1 ends it. */
+                {
+                    static int aimX = -1, aimY = -1;
+                    static double nextAim = 0;
+                    aimingNow = !onHud && !beside && !plots.empty() && gridW > 0 && cityViewX < 0 && !mapDrag
+                        && cv4engine::liveHudHasSelection() && !cv4engine::liveHudScreen() && !cv4engine::liveHudPopup()
+                        && ((press.on && !press.ui && press.button == SDL_BUTTON_RIGHT) || cv4engine::liveHudMode() != 0);
+                    int ax = aimingNow ? aimX : -1, ay = aimingNow ? aimY : -1;
+                    if (aimingNow && (now >= nextAim || aimX < 0)) {
+                        nextAim = now + 0.08;
+                        plotAt((float)mouse_x, (float)mouse_y, ax, ay);
+                        if (ax < 0) ay = -1;
+                    }
+                    if (ax != aimX || ay != aimY) {
+                        aimX = ax; aimY = ay;
+                        engine_post_action(("ui\taim\t" + std::to_string(ax) + "\t" + std::to_string(ay)).c_str());
+                    }
                 }
                 if (cv4engine::liveHudHelp(key, now, act)) engine_post_action(act.c_str());
                 if (cv4engine::liveHudBoxTold(act)) engine_post_action(act.c_str());
@@ -2813,6 +3150,16 @@ int main(int argc, char** argv)
             }
             int selOwner = -1, selId = -1;
             cv4engine::liveHudHead(selOwner, selId);
+            if (centreOnSelection) {
+                centreOnSelection = false;
+                for (const cv4_unit_snap& u : units)
+                    if (u.owner == selOwner && u.unitId == selId) {
+                        camGo.on = true;
+                        camGo.x = worldOffX + (u.x + 0.5f) * cellSize; camGo.z = worldOffZ + (u.y + 0.5f) * cellSize;
+                        if (testInput.on) fprintf(stderr, "[test] view to the selected unit on %d %d\n", u.x, u.y);
+                        break;
+                    }
+            }
             int drawn = 0;
             /* Render a flat textured ground quad covering one plot footprint,
              * lifted slightly above the terrain to avoid z-fighting. Used for
@@ -3059,6 +3406,7 @@ int main(int argc, char** argv)
                         return g_fog.showsPlot(plots[(size_t)y * gridW + x])
                             && onScreen(worldOffX + (x + 0.5f) * cellSize, worldOffZ + (y + 0.5f) * cellSize);
                     }, shotPath ? 1e9 : 6.0);
+                plotRenderer.holdEffects(effects, artDb, worldRenderer.height());
                 for (const auto* ch : plotRenderer.visible()) {
                     plotRenderer.draw(*ch, nifProg, nifTexSampler);
                     for (size_t gi = 0; gi < ch->goals.size(); ++gi) {
@@ -3222,6 +3570,39 @@ int main(int argc, char** argv)
                     }
                 }
             }
+            /* For the small map (drawMinimap): the colours of the ground, which features
+             * lie on their plot as a sheet, and the ground in the window's four corners. */
+            {
+                g_mini.ready = worldRenderer.hasMesh();
+                for (int t = 0; t < 256; ++t) {
+                    const float* c = t < (int)artDb.terrainCount() ? worldRenderer.groundTint(t) : nullptr;
+                    g_mini.known[t] = c != nullptr;
+                    if (c) memcpy(g_mini.ground[t], c, sizeof g_mini.ground[t]);
+                }
+                const float* pk = worldRenderer.groundTint(-1), * hl = worldRenderer.groundTint(-2);
+                g_mini.hasPeak = pk != nullptr; if (pk) memcpy(g_mini.peak, pk, sizeof g_mini.peak);
+                g_mini.hasHill = hl != nullptr; if (hl) memcpy(g_mini.hill, hl, sizeof g_mini.hill);
+                g_mini.sheet.assign(std::min<size_t>(255, artDb.featureCount()), 0);
+                for (size_t i = 0; i < g_mini.sheet.size(); ++i)
+                    if (const cv4engine::ArtInfo* f = artDb.feature((int)i)) g_mini.sheet[i] = f->tiled() ? 1 : 0;
+                float back[16]; bx::mtxInverse(back, viewProj);
+                static const float corner[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+                g_mini.hasView = gridW > 0 && gridH > 0;
+                for (int k = 0; k < 4 && g_mini.hasView; ++k) {
+                    float p[2][3];                      /* two points of the line of sight */
+                    for (int n = 0; n < 2; ++n) {
+                        const float v[3] = { corner[k][0], corner[k][1], n ? 0.9f : 0.1f };
+                        float o[4];
+                        for (int j = 0; j < 4; ++j) o[j] = v[0] * back[j] + v[1] * back[4 + j] + v[2] * back[8 + j] + back[12 + j];
+                        for (int j = 0; j < 3; ++j) p[n][j] = o[j] / o[3];
+                    }
+                    const float fall = p[0][1] - p[1][1];
+                    const float t = fabsf(fall) > 1e-6f ? p[0][1] / fall : -1.0f;      /* where it meets height 0 */
+                    if (!(t > 0.0f && t < 1e4f)) { g_mini.hasView = false; break; }      /* looks over the horizon */
+                    g_mini.view[k][0] = (p[0][0] + (p[1][0] - p[0][0]) * t - worldOffX) / cellSize;
+                    g_mini.view[k][1] = (p[0][2] + (p[1][2] - p[0][2]) * t - worldOffZ) / cellSize;
+                }
+            }
             /* ── Cities ── houses, real buildings, name bar. */
             barHits.clear();
             /* The Great Wall: along the edge of its owner's land, wherever more
@@ -3358,7 +3739,8 @@ int main(int argc, char** argv)
                 /* Bars nearer the camera cover those behind them. They hang on a
                  * card 300 units towards the camera, always facing it, so on
                  * screen they are plain scaled pictures. */
-                std::sort(bars.begin(), bars.end(), [](const auto* a, const auto* b) { return a->y > b->y; });
+                std::sort(bars.begin(), bars.end(), [&](const auto* a, const auto* b) {
+                    return a->x * camHeadSin + a->y * camHeadCos > b->x * camHeadSin + b->y * camHeadCos; });
                 float inv[16]; bx::mtxInverse(inv, view);
                 const float barScale = cv4engine::cityBarScale(cam.zoom) / cv4engine::kUnitsPerPlot;
                 const float normalBar = cv4engine::cityBarScale(cv4engine::kCameraDefault) / cv4engine::kUnitsPerPlot * proj[5]
@@ -3367,7 +3749,8 @@ int main(int argc, char** argv)
                     float p[3] = { worldOffX + (c->x + 0.5f) * cellSize, 0,
                                    worldOffZ + (c->y + 0.5f) * cellSize };
                     p[1] = std::max(0.0f, worldRenderer.height().at(p[0], p[2]));
-                    p[2] -= cv4engine::cityBarOffset(cam.zoom) / cv4engine::kUnitsPerPlot;
+                    p[0] -= camHeadSin * cv4engine::cityBarOffset(cam.zoom) / cv4engine::kUnitsPerPlot;
+                    p[2] -= camHeadCos * cv4engine::cityBarOffset(cam.zoom) / cv4engine::kUnitsPerPlot;
                     float d[3] = { inv[12] - p[0], inv[13] - p[1], inv[14] - p[2] };
                     const float len = sqrtf(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
                     for (int k = 0; k < 3; ++k) p[k] += d[k] / len * std::min(300.0f / cv4engine::kUnitsPerPlot, 0.5f * len);
@@ -3401,6 +3784,87 @@ int main(int argc, char** argv)
                     line.push_back(ImVec2((0.5f + 0.5f * c[0] / c[3]) * W, (0.5f - 0.5f * c[1] / c[3]) * H));
                 }
                 if (front) ImGui::GetBackgroundDrawList()->AddPolyline(line.data(), (int)line.size(), IM_COL32(64, 255, 64, 130), ImDrawFlags_Closed, 2.0f);
+            }
+            /* The route of the move being aimed (issue #1): the original's waypoint ring
+             * (ART_UNITGROUP_WAYPOINTSELECTION: Selection_Waypoint.nif is this texture on a
+             * flat square) on each plot of it, larger where a turn ends, and there the
+             * number of the turn. */
+            if (const std::vector<int> route = cv4engine::liveHudPath(); aimingNow && route.size() >= 3) {
+                static const bgfx::TextureHandle ringTex = [&] {
+                    const std::string f = artDb.resolve("Art/Units/Selection Effect/GroundSelectionWaypoint.dds");
+                    uint32_t tw = 0, th = 0;
+                    fprintf(stderr, "[path] waypoint ring: %s\n", f.empty() ? "no art, plain dots" : f.c_str());
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
+                const int steps = (int)route.size() / 3;
+                ImDrawList* dl = ImGui::GetBackgroundDrawList();
+                for (int i = 0; i < steps; ++i) {
+                    const int px = route[(size_t)i * 3], py = route[(size_t)i * 3 + 1], turn = route[(size_t)i * 3 + 2];
+                    if (px < 0 || py < 0 || px >= gridW || py >= gridH) continue;
+                    const bool ends = i + 1 == steps || route[(size_t)i * 3 + 5] != turn;
+                    const float cx = worldOffX + (px + 0.5f) * cellSize, cz = worldOffZ + (py + 0.5f) * cellSize;
+                    const float r = (ends ? 0.36f : 0.2f) * cellSize;
+                    /* Twice: the art is faint, and the route must show on any ground. */
+                    for (int twice = 0; twice < 2 && bgfx::isValid(ringTex); ++twice)
+                        addDraped({cx-r, cx+r, cx+r, cx-r}, {cz-r, cz-r, cz+r, cz+r}, {0, 1, 1, 0}, {0, 0, 1, 1}, 0xffffffffu, 4);
+                    float c[4], e[4];
+                    const float y = std::max(0.0f, worldRenderer.height().at(cx, cz)) + 0.03f;
+                    toClip(cx, y, cz, c); toClip(cx + r * camHeadCos, y, cz - r * camHeadSin, e);
+                    if (c[3] <= 0.0f || e[3] <= 0.0f) continue;
+                    const ImVec2 at((0.5f + 0.5f * c[0] / c[3]) * W, (0.5f - 0.5f * c[1] / c[3]) * H);
+                    const float wide = fabsf((0.5f + 0.5f * e[0] / e[3]) * W - at.x);     /* the ring's radius on screen */
+                    if (!bgfx::isValid(ringTex)) {
+                        dl->AddCircleFilled(at, std::max(3.0f, wide * 0.5f), IM_COL32(40, 40, 60, 160));
+                        dl->AddCircle(at, std::max(3.0f, wide * 0.5f), IM_COL32(235, 235, 235, 230), 0, 2.0f);
+                    }
+                    if (ends) {
+                        const std::string t = std::to_string(turn);
+                        const float size = std::min(std::max(wide * 0.9f, 13.0f), 40.0f);
+                        const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, t.c_str());
+                        const ImVec2 p(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f);
+                        for (int k = 0; k < 4; ++k)
+                            dl->AddText(ImGui::GetFont(), size, ImVec2(p.x + (k & 1 ? 1.0f : -1.0f), p.y + (k & 2 ? 1.0f : -1.0f)), IM_COL32(0, 0, 0, 255), t.c_str());
+                        dl->AddText(ImGui::GetFont(), size, p, IM_COL32(255, 255, 255, 255), t.c_str());
+                    }
+                }
+                if (bgfx::isValid(ringTex)) flushDraped(ringTex, 0.06f);
+            }
+            /* Far out the original fades in its layer of clouds (issue #20). CIV4DetailManager.xml,
+             * DF_SKY (Beyond the Sword's file): nothing up to 6000 units from the camera, all of it from 6400 on. The art is
+             * ART_GLOBEVIEW_CLOUDS, once round the world, GLOBE_SKY_HEIGHT (65 units) up. */
+            if (const float sky = std::min(1.0f, (cam.zoom * cv4engine::kUnitsPerPlot - 6000.0f) / 400.0f);
+                sky > 0.0f && !camLent && cityViewX < 0 && bgfx::isValid(nifProg) && gridW > 0 && gridH > 0) {
+                static const bgfx::TextureHandle cloudTex = [&] {
+                    const std::string f = artDb.resolve("Art/Terrain/Sky/Clouds01.dds");
+                    uint32_t tw = 0, th = 0;
+                    fprintf(stderr, "[clouds] %s\n", f.empty() ? "no art" : f.c_str());
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
+                const bgfx::VertexLayout& nl = cv4engine::NifModel::vertexLayout();
+                if (bgfx::isValid(cloudTex) && bgfx::getAvailTransientVertexBuffer(4, nl) == 4
+                    && bgfx::getAvailTransientIndexBuffer(6, true) == 6) {
+                    const float x0 = worldOffX, x1 = worldOffX + gridW * cellSize, z0 = worldOffZ, z1 = worldOffZ + gridH * cellSize;
+                    const float up = 65.0f / cv4engine::kUnitsPerPlot;
+                    const float drift = fmodf((float)SDL_GetTicks() * 0.000002f, 1.0f);     /* they wander east, slowly */
+                    const uint32_t col = (uint32_t)(sky * 255.0f) << 24 | 0xffffffu;
+                    const GV v[4] = { {x0, up, z0, 0, 1, 0, col, 0 - drift, 1}, {x1, up, z0, 0, 1, 0, col, 1 - drift, 1},
+                                      {x1, up, z1, 0, 1, 0, col, 1 - drift, 0}, {x0, up, z1, 0, 1, 0, col, 0 - drift, 0} };
+                    const uint32_t ix[6] = { 0, 1, 2, 0, 2, 3 };
+                    bgfx::TransientVertexBuffer tvb; bgfx::TransientIndexBuffer tib;
+                    bgfx::allocTransientVertexBuffer(&tvb, 4, nl);
+                    bgfx::allocTransientIndexBuffer(&tib, 6, true);
+                    memcpy(tvb.data, v, sizeof v); memcpy(tib.data, ix, sizeof ix);
+                    float ident[16] = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+                    bgfx::setTransform(ident);
+                    bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
+                    bgfx::setTexture(0, nifTexSampler, cloudTex, 0);                         /* repeats */
+                    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA
+                                 | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA));
+                    cv4engine::NifModel::Ground g;
+                    g.light = cv4engine::NifModel::LightNone;       /* the fog of war hides them like the land */
+                    cv4engine::NifModel::bindGround(g);
+                    bgfx::submit(0, nifProg);
+                }
             }
             /* ── Units ── Like retail, a plot shows one unit: the selected one
              * if it is there, else the one the host marked as the plot's
@@ -3471,17 +3935,23 @@ int main(int argc, char** argv)
 
                 /* Where figure f of n stands when its unit rests on plot (x, y).
                  * Fixed per unit, so nobody twitches between updates. */
-                auto restPlace = [&](const std::string& type, int unitId, int f, int n, int x, int y) {
+                auto restPlace = [&](const std::string& type, int owner, int unitId, int f, int n, int x, int y) {
                     const auto& slots = artDb.idleFormation(type, n);
                     cv4engine::ArtDb::FormationSlot sl = { 0, -0.1f, 0, cv4engine::kPi, 0 };
                     if ((size_t)f < slots.size()) sl = slots[(size_t)f];
                     const uint32_t seed = (uint32_t)unitId * 8u + (uint32_t)f;
                     const float a = 2.0f * cv4engine::kPi * hash01(seed, 1);
                     const float d = 0.18f * sl.radius / cv4engine::kUnitsPerPlot * hash01(seed, 2);
+                    /* The formations are drawn up looking south; the group as a whole
+                     * turns to where the unit last went. */
+                    float face = cv4engine::kPi;
+                    unitActors.facing(owner, unitId, face);
+                    const float turn = face - cv4engine::kPi, tc = cosf(turn), ts = sinf(turn);
+                    const float ox = sl.x * spread + d * cosf(a), oz = sl.y * spread + d * sinf(a);
                     return cv4engine::FigurePlace{
-                        worldOffX + (x + 0.5f) * cellSize + sl.x * spread + d * cosf(a),
-                        worldOffZ + (y + 0.5f) * cellSize + sl.y * spread + d * sinf(a),
-                        sl.dir + sl.dirVar * (hash01(seed, 3) - 0.5f) };
+                        worldOffX + (x + 0.5f) * cellSize + ox * tc + oz * ts,
+                        worldOffZ + (y + 0.5f) * cellSize - ox * ts + oz * tc,
+                        sl.dir + turn + sl.dirVar * (hash01(seed, 3) - 0.5f) };
                 };
                 /* The clip of a model for a category, -1 if it has only its idle. */
                 auto clipOf = [&](const cv4engine::ArtInfo* ai, NifModel* m, int category, int variant) -> int {
@@ -3600,7 +4070,7 @@ int main(int argc, char** argv)
 
                 cv4engine::UnitActors::Hooks hooks;
                 hooks.rest = [&](const cv4engine::UnitState& u, int f, int n, int x, int y) {
-                    return restPlace(u.type, u.id, f, n, x, y);
+                    return restPlace(u.type, u.owner, u.id, f, n, x, y);
                 };
                 hooks.battleSlot = [&](const cv4engine::UnitState& u, int f, int n) {
                     const auto& s = artDb.battleFormation(u.type, n);
@@ -3644,6 +4114,7 @@ int main(int argc, char** argv)
                         o.noFlag = (u.flags & CV4_UNIT_NOFLAG) != 0;
                         o.active = (u.flags & CV4_UNIT_ACTIVE) != 0;
                         o.patrol = (u.flags & CV4_UNIT_PATROL) != 0;
+                        o.facing = u.facing ? (int)u.facing - 1 : -1;
                         if (!u.numFigures) continue;
                         o.type = stringAt(u.typeName);
                         for (int f = 0; f < (gfx.single ? std::min<int>(1, u.numFigures) : u.numFigures); ++f) o.figures.push_back(stringAt(u.figure[f]));
@@ -3658,49 +4129,75 @@ int main(int argc, char** argv)
                 if (!gfx.frozen) unitClock += frameDt;
                 ++unitFrame;
 
+                /* In the far view the original shows no units and no flags. */
+                const bool farUnits = farView && !camLent;
                 /* Which unit each plot shows. */
                 std::map<uint32_t, const cv4_unit_snap*> shown;
+                /* The player's own units on each plot, for the lights by the flag: id, moves. */
+                std::map<uint32_t, std::vector<std::pair<int, int>>> stacks;
                 for (const cv4_unit_snap& u : units) {
-                    if (bare) break;
+                    if (bare || farUnits) break;
                     if (u.x < 0 || u.y < 0 || u.x >= (int)gridW || u.y >= (int)gridH) continue;
                     const uint32_t pidx = (uint32_t)u.y * gridW + (uint32_t)u.x;
                     if (pidx >= plots.size() || !g_fog.showsUnits(plots[pidx])) continue;
                     if (unitActors.acting(u.owner, u.unitId) || unitActors.fighting(u.x, u.y)) continue;
+                    if ((u.flags & CV4_UNIT_ACTIVE) && !(u.flags & CV4_UNIT_NOFLAG)) stacks[pidx].push_back({ u.unitId, CV4_UNIT_LIGHT(u) });
                     const bool sel = selOwner == myPlayer && u.owner == myPlayer && u.unitId == selId
                                   && u.numFigures > 0;
                     if (sel) shown[pidx] = &u;
                     else if (u.flags & CV4_UNIT_CENTER) shown.emplace(pidx, &u);
                 }
 
-                struct Dot { float x, y, z; uint32_t abgr; };
+                struct Dot { float x, y, z; int moves; };
+                /* The lights by the flags, a little larger than the model has them: they were
+                 * reported as hard to see (issue #5). */
+                const float kMedal = 1.2f;
                 std::vector<Dot> dots;
                 struct Bar { float x, z, left, strength; };
                 std::vector<Bar> healthBars;
                 /* The flag stands upright, left of the group. Offsets of the flag and
                  * its light are measured in bts.trace. */
-                auto drawFlag = [&](const Paint& paint, float px, float pz, bool none, bool light, int moves) {
+                auto drawFlag = [&](const Paint& paint, float px, float pz, bool none, bool light, int moves,
+                                    int id = -1, const std::vector<std::pair<int, int>>* stack = nullptr) {
                     if (none || !bgfx::isValid(paint.ground.emblem)) return;
                     NifModel* flag = ensureUnitModel(&flagArt);
                     if (!flag || !flag->hasGeom()) return;
                     const float U = 1.0f / cv4engine::kUnitsPerPlot;
-                    const float fx = px - 60.0f * U, fz = pz + 2.0f * U;
+                    /* Left of the unit as the camera sees it, and turned to the camera. */
+                    const float hs = camHeadSin, hc = camHeadCos;
+                    const float fx = px - 60.0f * U * hc + 2.0f * U * hs, fz = pz + 60.0f * U * hs + 2.0f * U * hc;
                     const float fy = worldRenderer.height().at(fx, fz) - 6.8f * U;
                     const float w[16] = {
-                        FS, 0,  0,  0,
-                        0,  FS, 0,  0,
-                        0,  0,  FS, 0,
-                        fx, fy, fz, 1,
+                        FS * hc, 0,  -FS * hs, 0,
+                        0,       FS, 0,        0,
+                        FS * hs, 0,  FS * hc,  0,
+                        fx,      fy, fz,       1,
                     };
                     NifModel::Ground fg = paint.ground;
                     fg.light = NifModel::LightNone;          /* as in Civ4FlagDecal.fx */
                     flag->render(w, nifProg, nifTexSampler, paint.team, &fg);
                     ++drawn;
-                    /* Movement light on the pole, for the player's own units. */
+                    /* Movement lights by the flag, for the player's own units: one for each
+                     * unit on the plot, up to the seven the original's model has
+                     * (ART_UNITGROUP_COIN: Art/Units/Flag/Medallions.nif, nodes Medallion_01 to
+                     * _07: four in a row, three above between them; issue #5). */
                     if (light) {
-                        /* Placed by eye at the pole's left tip, as in the retail
+                        static const float at[7][3] = {     /* from Medallion_01, in game units: right, up, north */
+                            { 0.0f, 0.0f, 0.0f }, { 12.20f, 0.0f, 0.0f }, { 25.40f, 0.0f, 0.0f }, { 37.60f, 0.0f, 0.0f },
+                            { 5.96f, 5.99f, 1.11f }, { 18.55f, 5.99f, 1.11f }, { 31.08f, 5.99f, 1.11f } };
+                        /* The first is placed by eye at the pole's left tip, as in the retail
                          * screenshots; the traced offset left a gap. */
-                        dots.push_back({ fx - 0.120f * FS, fy + 0.880f * FS, fz - 0.061f * FS,
-                            moves == 2 ? 0xff20c030u : moves == 1 ? 0xff20d0f0u : 0xff2828d0u });
+                        const float x0 = -0.120f * FS, y0 = fy + 0.880f * FS, z0 = -0.061f * FS, k = FS * U * kMedal;
+                        int n = 0;
+                        auto put = [&](int m) {
+                            const float right = x0 + (n < 7 ? at[n][0] : 0.0f) * k, ahead = z0 + (n < 7 ? at[n][2] : 0.0f) * k;
+                            if (n < 7) dots.push_back({ fx + right * hc + ahead * hs, y0 + at[n][1] * k, fz - right * hs + ahead * hc, m });
+                            ++n;
+                        };
+                        int own = moves;                    /* white when its group sleeps or is fortified */
+                        if (stack) for (const auto& o : *stack) if (o.first == id) own = o.second;
+                        put(own);                           /* the unit that is shown, then the others */
+                        if (stack) for (const auto& o : *stack) if (o.first != id) put(o.second);
                     }
                 };
                 for (const auto& kv : shown) {
@@ -3733,7 +4230,7 @@ int main(int argc, char** argv)
                             }
                             pose = &fp->pose; active = fp.get();
                         }
-                        const cv4engine::FigurePlace at = restPlace(stringAt(u.typeName), u.unitId, f, n, u.x, u.y);
+                        const cv4engine::FigurePlace at = restPlace(stringAt(u.typeName), u.owner, u.unitId, f, n, u.x, u.y);
                         if (clip < 0 && !u.action) {
                             const std::string who = std::to_string(u.owner) + "/" + std::to_string(u.unitId) + "/" + std::to_string(f);
                             auto it = fidgets.find(who);
@@ -3784,12 +4281,12 @@ int main(int argc, char** argv)
                     }
 
                     if (u.health < 100 && !(u.flags & CV4_UNIT_NOFLAG)) healthBars.push_back({ px, pz, u.health / 100.0f, u.strength / 100.0f });
-                    drawFlag(paint, px, pz, (u.flags & CV4_UNIT_NOFLAG) != 0, (u.flags & CV4_UNIT_ACTIVE) != 0, u.moves);
+                    drawFlag(paint, px, pz, (u.flags & CV4_UNIT_NOFLAG) != 0, (u.flags & CV4_UNIT_ACTIVE) != 0, u.moves, u.unitId, &stacks[kv.first]);
                 }
 
                 /* Units that are walking, fighting or doing something once. */
                 for (const auto& sh : unitActors.shown()) {
-                    if (bare) break;
+                    if (bare || farUnits) break;
                     const cv4engine::UnitState& u = *sh.unit;
                     if (!onScreen(sh.x, sh.z)) continue;
                     const int gx = (int)floorf(sh.x - worldOffX), gy = (int)floorf(sh.z - worldOffZ);
@@ -3933,6 +4430,9 @@ int main(int argc, char** argv)
                         else if (b.kind == "building") {
                             if (const auto* a = artDb.building(b.type)) { nif = a->nif; m = ensureModelByPath(a->nif, a->fScale); }
                         }
+                        else if (b.kind == "model") {       /* a file a script names (addModelGraphicGFC) */
+                            nif = artDb.resolve(b.type); if (!nif.empty()) m = ensureModelByPath(nif, 1.0f);
+                        }
                         if (ai && isUnit) { m = ensureUnitModel(ai); nif = unitNif(ai); }
                         else if (ai) {
                             nif = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
@@ -4055,7 +4555,7 @@ int main(int argc, char** argv)
                         bgfx::TransientVertexBuffer tvb; bgfx::TransientIndexBuffer tib;
                         bgfx::allocTransientVertexBuffer(&tvb, nv, nl); bgfx::allocTransientIndexBuffer(&tib, ni, true);
                         GV* v = (GV*)tvb.data; uint32_t* ix = (uint32_t*)tib.data; uint32_t b = 0;
-                        const float pitch = cv4engine::kCameraPitchDeg * cv4engine::kPi / 180.0f, U = US / cv4engine::kUnitsPerPlot;
+                        const float pitch = camPitchDeg * cv4engine::kPi / 180.0f, U = US / cv4engine::kUnitsPerPlot;
                         for (const Bar& h : healthBars) {
                             const float half = 0.5f * std::max(36.0f, 100.0f * std::min(1.0f, h.strength)) * U, tall = 3.6f * U, rim = 1.2f * U;
                             const float cy = worldRenderer.height().at(h.x, h.z) + 96.0f * U;
@@ -4063,7 +4563,11 @@ int main(int argc, char** argv)
                             const uint32_t colour = left > 0.67f ? 0xff30c828u : left > 0.34f ? 0xff20d0f0u : 0xff2828e0u;
                             auto quad = [&](float x0, float x1, float up, uint32_t abgr) {
                                 const float xs[4] = { x0, x1, x1, x0 }, ys[4] = { up, up, -up, -up };
-                                for (int q = 0; q < 4; ++q) v[b + q] = { xs[q], cy + ys[q] * cosf(pitch), h.z + ys[q] * sinf(pitch), 0, 1, 0, abgr, 0, 0 };
+                                for (int q = 0; q < 4; ++q) {
+                                    const float right = xs[q] - h.x, ahead = ys[q] * sinf(pitch);
+                                    v[b + q] = { h.x + right * camHeadCos + ahead * camHeadSin, cy + ys[q] * cosf(pitch),
+                                                 h.z - right * camHeadSin + ahead * camHeadCos, 0, 1, 0, abgr, 0, 0 };
+                                }
                                 const uint32_t id[6] = { b, b+1, b+2, b, b+2, b+3 };
                                 memcpy(ix, id, sizeof id); ix += 6; b += 4; };
                             quad(h.x - half - rim, h.x + half + rim, tall + rim, 0xe0000000u);
@@ -4093,6 +4597,19 @@ int main(int argc, char** argv)
                             }
                         return bgfx::createTexture2D(32, 32, false, 1, bgfx::TextureFormat::RGBA8, 0, mem);
                     }();
+                    /* The original's own lights: Medallions.dds, four of them one below the other,
+                     * each a fifth of the picture's height (yellow, white, red, green, nothing).
+                     * The model's clips move the picture by fifths: _CanMove to the green one,
+                     * _HalfMove yellow, _CannotMove red, _Fortify white, _Off none. */
+                    static const bgfx::TextureHandle medalTex = [&] {
+                        const std::string f = artDb.resolve("Art/Units/Flag/Medallions.dds");
+                        uint32_t tw = 0, th = 0;
+                        bgfx::TextureHandle t = f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                        if (bgfx::isValid(t) && th != tw * 4) t = BGFX_INVALID_HANDLE;      /* not that picture */
+                        fprintf(stderr, "[engine] unit lights: %s\n", bgfx::isValid(t) ? f.c_str() : "drawn (no Medallions.dds)");
+                        return t;
+                    }();
+                    const bool medals = bgfx::isValid(medalTex);
                     const bgfx::VertexLayout& nl = NifModel::vertexLayout();
                     const uint32_t nv = (uint32_t)dots.size() * 4, ni = (uint32_t)dots.size() * 6;
                     if (bgfx::getAvailTransientVertexBuffer(nv, nl) == nv
@@ -4101,20 +4618,29 @@ int main(int argc, char** argv)
                         bgfx::allocTransientVertexBuffer(&tvb, nv, nl);
                         bgfx::allocTransientIndexBuffer(&tib, ni, true);
                         GV* v = (GV*)tvb.data; uint32_t* ix = (uint32_t*)tib.data;
-                        const float pitch = cv4engine::kCameraPitchDeg * cv4engine::kPi / 180.0f;
-                        const float r = 0.040f * FS, uy = r * cosf(pitch), uz = r * sinf(pitch);
+                        const float pitch = camPitchDeg * cv4engine::kPi / 180.0f;
+                        /* The model's square is 12 game units wide, its ball a little smaller. */
+                        const float r = (medals ? 0.0333f : 0.030f) * FS * kMedal, uy = r * cosf(pitch), uz = r * sinf(pitch);
                         for (size_t k = 0; k < dots.size(); ++k) {
                             const Dot& o = dots[k];
                             const uint32_t b = (uint32_t)k * 4;
                             const float sx[4] = { -1, 1, 1, -1 }, sy[4] = { 1, 1, -1, -1 };
+                            const uint32_t abgr = medals ? 0xffffffffu
+                                : o.moves == 3 ? 0xfff0f0f0u : o.moves == 2 ? 0xff20c030u : o.moves == 1 ? 0xff20d0f0u : 0xff2828d0u;
+                            /* all moves left: green; some: yellow; none: red; asleep or fortified: white */
+                            const float cell = medals ? (o.moves == 3 ? 1.0f : o.moves == 2 ? 3.0f : o.moves == 1 ? 0.0f : 2.0f) : 0.0f;
+                            const float tall = medals ? 0.2f : 1.0f, in = medals ? 0.5f / 128.0f : 0.0f;
                             for (int q = 0; q < 4; ++q)
-                                v[b + q] = { o.x + sx[q] * r, o.y + sy[q] * uy, o.z + sy[q] * uz,
-                                             0, 1, 0, o.abgr, sx[q] * 0.5f + 0.5f, 0.5f - sy[q] * 0.5f };
+                                v[b + q] = { o.x + sx[q] * r * camHeadCos + sy[q] * uz * camHeadSin, o.y + sy[q] * uy,
+                                             o.z - sx[q] * r * camHeadSin + sy[q] * uz * camHeadCos,
+                                             0, 1, 0, abgr, sx[q] * 0.5f + 0.5f,
+                                             (cell + 0.5f - sy[q] * 0.5f) * tall + sy[q] * in };
                             const uint32_t id[6] = { b, b+1, b+2, b, b+2, b+3 };
                             memcpy(ix + k * 6, id, sizeof id);
                         }
                         bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
-                        bgfx::setTexture(0, nifTexSampler, dotTex);
+                        if (medals) bgfx::setTexture(0, nifTexSampler, medalTex, BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+                        else bgfx::setTexture(0, nifTexSampler, dotTex);
                         bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS
                                      | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA,
                                                              BGFX_STATE_BLEND_INV_SRC_ALPHA)
@@ -4271,6 +4797,7 @@ int main(int argc, char** argv)
                 } else if (sscanf(l.c_str(), "CITY %127s", a) == 1) snd.city = a;
                 else if (sscanf(l.c_str(), "VOL %d %d %d %d %d %d", v, v+1, v+2, v+3, v+4, v+5) == 6)
                     for (int i = 0; i < 6; ++i) audio.volume((cv4engine::Audio::Volume)i, v[i]);
+                else if (l == "SETTINGS") { cv4engine::settingsReload(); applySettings(); }   /* the options window in a game wrote the file */
             }
             if (state == ENGINE_STATE_IN_GAME) {
                 if (snd.menuOn) { snd.menuOn = false; audio.music("", false); snd.asked = snd.waiting = false; snd.next = now + 1.5; }
@@ -4428,7 +4955,10 @@ int main(int argc, char** argv)
                         if (!screen(x - 0.5f, z, a) || !screen(x + 0.5f, z, b)) continue;
                         const float wide = b.x - a.x;
                         if (wide < 16) continue;
-                        if ((view->mask & cv4engine::MapView::Yields) && view->yields.size() >= ((size_t)i + 1) * 3) {
+                        /* The original shows no yields from where its far view begins (issue #20):
+                         * 6400 units, where DF_SKY and DF_GLOBE_TERRAIN are complete. */
+                        if ((view->mask & cv4engine::MapView::Yields) && view->yields.size() >= ((size_t)i + 1) * 3
+                            && (camLent ? camOwn : cam).zoom * cv4engine::kUnitsPerPlot < 6400.0f) {
                             const char* t = view->yields.data() + (size_t)i * 3;
                             if (*t != ' ') cv4engine::liveHudDrawYield({ gx, gy, true, { t[0] - '0', t[1] - '0', t[2] - '0' } }, c.x, c.y, wide);
                         }

@@ -28,7 +28,8 @@ class State(object):
     speech = u""
     mood = -1
     args = ()
-    def __init__(self): self.answers = []; self.goods = {}
+    # folded: (side, kind of goods) of the groups whose items are put away; shown: list -> its rows' places in goods.
+    def __init__(self): self.answers = []; self.goods = {}; self.folded = {}; self.shown = {}
 T = State()
 
 def _do(verb, a=-1, b=-1, c=-1): return U.diplo(verb, int(a), int(b), int(c))
@@ -157,7 +158,7 @@ def open():
             if not _num('load'): L.log("diplomacy: the offer no longer holds"); close(); return
             T.trade = True; T.every = False; T.offer = True
         s = _screen(); m = s.m
-        m.over = 4; m.escape = escape
+        m.over = 6; m.escape = escape     # over the map, which stays as it is (the original)
         high = min(H, L.RES[1] - 8)
         s.setDimensions((L.RES[0] - W) / 2, (L.RES[1] - high) / 2, W, high)
         s.showScreen()
@@ -274,6 +275,9 @@ def on_table(side, row):
 
 def load_goods():
     T.goods = {(0, 0): [], (0, 1): [], (1, 0): [], (1, 1): []}
+    # As in the original, both lists of what there is begin with this line, also when empty.
+    for side in (0, 1):
+        T.goods[(side, 0)].append({'head': 1, 'no': 0, 'deal': -1, 'icon': "", 'text': _text("TXT_KEY_TRADEABLE_ITEMS")})
     s = _do('goods')
     if not s: return
     last = None
@@ -281,12 +285,16 @@ def load_goods():
         f = r.split(u"\x03")
         # What could be offered stands in groups: technologies, war on, ...
         group = (f[0], f[1], f[3])
-        if f[1] == u"0" and group != last:
+        under = 0
+        if f[1] == u"0":
             head = heading(int(f[3]))
-            if head: T.goods[(int(f[0]), 0)].append({'head': 1, 'no': 0, 'deal': -1, 'icon': "", 'text': head})
+            if head:
+                under = 1
+                if group != last:
+                    T.goods[(int(f[0]), 0)].append({'head': 1, 'kind': int(f[3]), 'no': 0, 'deal': -1, 'icon': "", 'text': head})
         last = group
         T.goods[(int(f[0]), int(f[1]))].append({'at': int(f[2]), 'type': int(f[3]), 'data': int(f[4]),
-            'no': int(f[5]), 'deal': int(f[6]), 'icon': str(f[7]), 'text': f[8]})
+            'no': int(f[5]), 'deal': int(f[6]), 'icon': str(f[7]), 'text': f[8], 'under': under})
 
 _heads = {}
 def heading(kind):
@@ -306,7 +314,7 @@ def help(b, c):
         w = _C[0].WidgetTypes
         if b == -2: return U.help(int(w.WIDGET_PEDIA_JUMP_TO_CIVIC), c, -1)
         if b < 0: return U.help(int(w.WIDGET_LEADERHEAD), T.who, T.me)
-        g = T.goods[(b / 1000, c)][b % 1000]
+        g = T.goods[(b / 1000, c)][T.shown[(b / 1000, c)][b % 1000]]
         if 'head' in g: return u""
         return U.help(int(w.WIDGET_TRADE_ITEM), g['type'], g['data'], int(b / 1000 == THEM))
     except: L.oops('diplomacy help'); return u""
@@ -315,17 +323,38 @@ def help(b, c):
 
 def _screen(): return S.Screen(NAME, ENUM)
 
+# What there is to trade is a tree, as in the original: "Tradeable Items", below
+# it the single goods and the groups, and below a group its goods. A group has the
+# theme's box to put its goods away and to bring them back (Civ4Theme_Tree.thm:
+# ClosedBox is cell 0,0 of the sheet, OpenBox cell 0,1). Three columns make the
+# steps: the box, a first step's text, a second step's picture and text.
+BOX = "Resource/Civ4/tree_icons.tga|2|2|0|%d"
+STEP = (16, 24)
+
 def _list(s, name, side, which, x, y, w, h):
     s.addListBoxGFC(name, "", x, y, w, h, 4)
     t = s._table(name); t['line'] = 26; t['pick'] = 1
-    s._col(name, 0)[1] = w - 6
-    row = 0
-    for g in T.goods[(side, which)]:
+    tree = which == 0
+    if tree:
+        s._col(name, 0)[1] = STEP[0]; s._col(name, 1)[1] = STEP[1]; s._col(name, 2)[1] = w - 6 - STEP[0] - STEP[1]
+    else: s._col(name, 0)[1] = w - 6
+    row = 0; shown = T.shown[(side, which)] = []
+    goods = T.goods[(side, which)]
+    if which == 0 and not T.every: goods = goods[:1]      # a demand: nothing else may be put on the table
+    for i in range(len(goods)):
+        g = goods[i]
         text = g['text']
         if g['no']: text = u"<color=225,90,80,255>%s</color>" % text
-        if 'head' in g: s.setTableText(name, 0, row, u"<color=255,215,110,255>%s</color>" % text)
-        else: s.setTableText(name, 0, row, text, g['icon'], HELP, side * 1000 + row, which, 1)
-        row += 1
+        if 'head' in g:
+            if 'kind' not in g: s.setTableText(name, 0, row, text)       # the root
+            else:
+                s.setTableText(name, 0, row, u"", BOX % int((side, g['kind']) not in T.folded))
+                s.setTableText(name, 1, row, text)
+        elif not tree: s.setTableText(name, 0, row, text, g['icon'], HELP, side * 1000 + row, which, 1)
+        elif not g.get('under'): s.setTableText(name, 1, row, text, g['icon'], HELP, side * 1000 + row, which, 1)
+        elif (side, g['type']) in T.folded: continue
+        else: s.setTableText(name, 2, row, text, g['icon'], HELP, side * 1000 + row, which, 1)
+        shown.append(i); row += 1
 
 # Measured on a picture of the original's screen, 477 x 735 (retail_reference/
 # diplomacy_talk.png). The side columns while trading follow the theme's names
@@ -377,14 +406,13 @@ def sides(s, name, x, high):
             (THEM, x - SIDE - 2, _text("TXT_KEY_TRADE_PLAYER_HAS", (name,)), _text("TXT_KEY_TRADE_PLAYER_OFFERS", (name,))),
             (US, x + MID + 2, _text("TXT_KEY_TRADE_YOU_HAVE"), _text("TXT_KEY_TRADE_YOU_OFFER"))):
         k = "LR"[side]; low = high - FOOT
-        if T.every:
-            _panel(s, "Top%s" % k, left, 32, SIDE, low - 32, "Top")
-            _panel(s, "TopHead%s" % k, left, 0, SIDE, 34, "SidesHeaderTop")
-            s.setLabel("TopTitle%s" % k, "", has, 4, left + SIDE / 2, 7, 0, 2)
-            _list(s, "Have%d" % side, side, 0, left + 8, 38, SIDE - 16, low - 46)
+        _panel(s, "Top%s" % k, left, 32, SIDE, low - 32, "Top")
+        _panel(s, "TopHead%s" % k, left, 0, SIDE, 34, "SidesHeaderTop")
+        s.setLabel("TopTitle%s" % k, "", has.upper(), 4, left + SIDE / 2, 7, 0, 2)
+        _list(s, "Have%d" % side, side, 0, left + 8, 38, SIDE - 16, low - 46)
         _panel(s, "Low%s" % k, left, low + 32, SIDE, FOOT - 32, "Top")
         _panel(s, "LowHead%s" % k, left, low, SIDE, 34, "SidesHeaderBottom")
-        s.setLabel("LowTitle%s" % k, "", offers, 4, left + SIDE / 2, low + 7, 0, 2)
+        s.setLabel("LowTitle%s" % k, "", offers.upper(), 4, left + SIDE / 2, low + 7, 0, 2)
         _list(s, "Offer%d" % side, side, 1, left + 8, low + 38, SIDE - 16, FOOT - 78)
     given = T.goods[(0, 1)] + T.goods[(1, 1)]
     if T.every and given and not [1 for g in given if g['deal'] >= 0]:
@@ -397,9 +425,12 @@ class Handler(object):
         if name == "Answers":
             if 0 <= row < len(T.answers): answer(T.answers[row])
         elif name == "Have":
-            try: g = T.goods[(n, 0)][row]
+            try: g = T.goods[(n, 0)][T.shown[(n, 0)][row]]
             except: return 1
             if 'head' not in g: add(n, g['at'])
+            elif 'kind' in g:                   # a group: its goods are put away, or come back
+                if (n, g['kind']) in T.folded: del T.folded[(n, g['kind'])]
+                else: T.folded[(n, g['kind'])] = 1
         elif name == "Offer": on_table(n, row)
         elif name == "Clear": _do('clear'); changed()
         draw()              # nothing stays marked

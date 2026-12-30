@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <sstream>
 
 namespace cv4engine {
@@ -23,6 +24,19 @@ float wrapAngle(float a)
     return a;
 }
 float heading(float dx, float dz) { return atan2f(dx, dz); }
+}
+
+/* The unit went from one plot to another: it keeps looking that way, in one of
+ * the eight directions (estimateDirection in the game rules). */
+void UnitActors::turnTo(const Key& k, int fromX, int fromY, int toX, int toY)
+{
+    int dx = toX - fromX, dy = toY - fromY;
+    if (dx == 0 && dy == 0) return;
+    /* A step across the map's seam goes the short way round. */
+    if (abs(dx) > 2 && abs(dy) <= 2) dx = dx > 0 ? -1 : 1;
+    if (abs(dy) > 2 && abs(dx) <= 2) dy = dy > 0 ? -1 : 1;
+    const float eighth = kPi2 / 8.0f;
+    mFacing[k] = eighth * floorf(heading((float)dx, (float)dy) / eighth + 0.5f);
 }
 
 float UnitActors::random()
@@ -86,10 +100,17 @@ void UnitActors::snapshot(std::vector<UnitState> units, const Hooks& h)
     std::map<Key, UnitState> now;
     for (UnitState& u : units) {
         const Key k(u.owner, u.id);
+        /* Not seen moving yet (a loaded game): the way the game says it looks. */
+        if (u.facing >= 0 && !mFacing.count(k)) {
+            const float a = (float)u.facing * (kPi2 / 8.0f);
+            mFacing[k] = a > kPi2 / 2.0f ? a - kPi2 : a;
+        }
         if (!u.figures.empty()) mSeen[k] = u;
         now[k] = std::move(u);
     }
     mUnits.swap(now);
+    for (auto it = mFacing.begin(); it != mFacing.end(); )
+        if (!mUnits.count(it->first)) it = mFacing.erase(it); else ++it;
     for (auto it = mSeen.begin(); it != mSeen.end(); )
         if (!mUnits.count(it->first) && !mActors.count(it->first)) it = mSeen.erase(it); else ++it;
 
@@ -108,6 +129,8 @@ void UnitActors::snapshot(std::vector<UnitState> units, const Hooks& h)
     for (const Event& e : mQueue)
         if (e.fresh && e.kind == 'M' && leads(e.a)) led.emplace(walkOf(e), e.a);
 
+    std::set<const Event*> turned;
+    for (const Event& e : mQueue) if (e.fresh && e.kind == 'M') turned.insert(&e);
     for (Event& e : mQueue) {
         if (!e.fresh) continue;
         e.fresh = false;
@@ -126,6 +149,14 @@ void UnitActors::snapshot(std::vector<UnitState> units, const Hooks& h)
             if (hidden || (!known && from == was.end())) { e.kind = 0; mActors.erase(e.a); }
         }
         if (e.kind == 'B') actorFor(e.b, h);
+    }
+    /* Also for walks that are not shown. */
+    for (const Event& e : mQueue) {
+        if (!turned.count(&e) || !mUnits.count(e.a)) continue;
+        const size_t n = e.path.size();
+        auto from = was.find(e.a);
+        if (n >= 2) turnTo(e.a, e.path[n - 2].first, e.path[n - 2].second, e.path[n - 1].first, e.path[n - 1].second);
+        else if (from != was.end()) turnTo(e.a, from->second.first, from->second.second, e.path[0].first, e.path[0].second);
     }
 }
 
@@ -175,9 +206,21 @@ void UnitActors::startMove(Actor& a, const Event& e, const Hooks& h, float pace)
         way.push_back({x, z});
         total += d; cx = x; cz = z;
     }
+    {
+        const size_t n = e.path.size();
+        const Key k(a.unit.owner, a.unit.id);
+        if (n >= 2) turnTo(k, e.path[n - 2].first, e.path[n - 2].second, e.path[n - 1].first, e.path[n - 1].second);
+        else turnTo(k, a.x, a.y, e.path[0].first, e.path[0].second);
+    }
     a.x = e.path.back().first; a.y = e.path.back().second;
-    if (total <= 0.0f) { park(a, h); return; }
-    const float each = std::max(0.2f, std::min(e.seconds, 2.0f)) * pace;
+    static const bool told = (getenv("CV4_ENGINE_INPUT") != nullptr || getenv("CV4_ENGINE_CONTROL") != nullptr);      /* for tests */
+    if (told) {
+        float face = -1; facing(a.unit.owner, a.unit.id, face);
+        fprintf(stderr, "[test] unit %d/%d goes to %d %d, %s, then looks %.0f degrees from north\n", a.unit.owner, a.unit.id, a.x, a.y,
+                total <= 0.0f ? "at once" : mQuick == 0 && a.unit.active ? "at once (quick moves)" : mQuick > 1 && a.unit.active ? "walking fast" : "walking", face * 360.0f / kPi2);
+    }
+    if (total <= 0.0f || (mQuick == 0 && a.unit.active)) { park(a, h); return; }
+    const float each = std::max(0.2f, std::min(e.seconds, 2.0f)) * pace / (a.unit.active && mQuick > 1 ? (float)mQuick : 1.0f);
 
     a.end = 0;
     Track centre;
@@ -242,6 +285,9 @@ void UnitActors::startBattle(Actor& att, Actor& def, const Event& e, const Hooks
     ux /= dist; uz /= dist;
     const float mx = 0.5f * (c[0][0] + c[1][0]), mz = 0.5f * (c[0][1] + c[1][1]);
     const float face[2] = { heading(ux, uz), heading(-ux, -uz) };
+    /* Both keep looking at each other afterwards, as the game rules have it. */
+    turnTo(Key(att.unit.owner, att.unit.id), att.x, att.y, def.x, def.y);
+    turnTo(Key(def.unit.owner, def.unit.id), def.x, def.y, att.x, att.y);
     const float steps = 8.0f + 6.0f * (float)e.rounds.size();
     const float q = std::max(0.1f, std::min(kStep, e.seconds > 0 ? e.seconds / steps : kStep));
 

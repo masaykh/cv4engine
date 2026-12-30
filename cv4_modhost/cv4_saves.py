@@ -223,7 +223,12 @@ def plot_point(plot):
                     (plot.getY() + 0.5 - m.getGridHeight() * 0.5) * 180.0)
 
 OTHER = [None]
+FAR = [False]       # the engine shows its far view (it says so: ui farview)
 class CyEngine(object):
+    def isGlobeviewUp(self): return FAR[0]
+    def toggleGlobeview(self):
+        import cv4_hud_live
+        cv4_hud_live.far_view(not FAR[0])
     def triggerEffect(self, effect, point):
         import _cv4ui
         _cv4ui.effect(int(effect), int(round(point.x)), int(round(point.y)))

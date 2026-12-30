@@ -20,6 +20,7 @@ Fall of Civilization* and *Caveman2Cosmos*. What changed between versions is in
 3. Start `play.cmd`.
 
 More in [docs/PLAY.md](docs/PLAY.md): choosing a mod, keys, saves, settings, problems.
+For makers of mods: [docs/MAP_LAYERS.md](docs/MAP_LAYERS.md), the map's layers and the files for single mods.
 
 ## What works
 

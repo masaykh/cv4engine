@@ -28,6 +28,9 @@ struct EffectArt {
     bool  drape = false;           /* stands on the land point by point: every vertex of its shapes is as
                                     * high above the ground under it as the art has it above its origin
                                     * (mists, the red mark under an enemy). Particles keep to the origin. */
+    bool  shadows = false;         /* draw the shapes named "shadow" too: a storm's soft dark patch, which
+                                    * the original lays on the ground. Elsewhere they are left out. */
+    bool  still = false;           /* its controllers do not run (a feature with <bAnimated>0) */
 };
 
 /* Where a note's node is. Axes are the node's own in world space, in the art's
@@ -79,7 +82,9 @@ public:
      * called it fades. `nodes` are the places of the nodes nodesOf() named, for a
      * model that moves with the unit's skeleton; without them it hangs at `at`. */
     void hold(const std::string& key, const EffectArt& art, const EffectPlace& at,
-              const std::vector<const EffectPlace*>* nodes = nullptr);
+              const std::vector<const EffectPlace*>* nodes = nullptr, float light = 1.0f);
+    /* How many hold() could not take since the last update(): too many at once. */
+    size_t refused() const { return mRefused; }
     /* Nodes to be told to hold(); null if the model has nothing to show. */
     const std::vector<std::string>* nodesOf(const EffectArt& art);
 
@@ -99,7 +104,8 @@ private:
     std::map<std::string, bool> mUnknown;
     std::vector<std::unique_ptr<Live>> mLive;
     bgfx::TextureHandle mWhite = BGFX_INVALID_HANDLE;
-    size_t mParticles = 0;
+    size_t mParticles = 0, mRefused = 0, mRefusing = 0, mVertices = 0, mUndrawn = 0;
+    bool   mToldUndrawn = false;
     uint32_t mSeed = 7;
     float random();
     float spread() { return random() - 0.5f; }     /* the art gives whole ranges */

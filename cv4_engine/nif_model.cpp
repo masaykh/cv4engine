@@ -29,6 +29,7 @@
 #include <obj/NiObjectNET.h>
 #include <obj/NiAVObject.h>
 #include <obj/NiNode.h>
+#include <obj/NiBillboardNode.h>
 #include <obj/NiTriBasedGeom.h>
 #include <obj/NiTriBasedGeomData.h>
 #include <obj/NiTriShape.h>
@@ -129,11 +130,19 @@ struct Submesh {
     /* Source/dest blend funcs from NiAlphaProperty (niflib BlendFunc enum). */
     uint8_t             srcBlend    = 6;   /* BF_SRC_ALPHA */
     uint8_t             dstBlend    = 7;   /* BF_ONE_MINUS_SRC_ALPHA */
+    /* A shape under a NiBillboardNode: 1 = it turns to face the camera, 2 = it turns
+     * about its node's own up (an arrow on the string), which is `axis` in the model.
+     * Its vertices then hold, as position, how far they are from the node to its
+     * right, up and front, and as normal the node's place. vs_nif.sc does the turning. */
+    uint8_t             turn        = 0;
+    float               axis[3]     = { 0, 1, 0 };
 };
 
 struct GeomLeaf {
     NiTriBasedGeom* geom;
     NiNode*         parentNode;
+    NiNode*         turnNode = nullptr;     /* the nearest NiBillboardNode above, see Submesh::turn */
+    uint8_t         turnMode = 0;
     Matrix44        geomLocal;
     Matrix44        nonSkinParent;
     std::string     prnBone;
@@ -484,6 +493,7 @@ struct NifModel::Impl
 
     /* Per-frame geometry (re-skinned every update). */
     std::vector<Vertex>     verts;
+    std::vector<uint8_t>    turnMask;       /* per vertex: belongs to a turning shape */
     std::vector<uint32_t>   idx;
     std::vector<Submesh>    submeshes;
 
@@ -721,6 +731,14 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
         gl.leafIndex    = (uint32_t)leaves.size();
         gl.visible      = !hidden;
         gl.hiddenBy     = hiddenBy;
+        for (NiNodeRef up = geom->GetParent(); up && !gl.turnNode; up = up->GetParent())
+            if (NiBillboardNodeRef b = DynamicCast<NiBillboardNode>(up)) {
+                /* The low three bits are the way of turning (Gamebryo keeps a flag above
+                 * them): 1 and 5 about its own up, the rest to face the camera. */
+                const int way = (int)b->GetBillboardMode() & 7;
+                gl.turnNode = (NiNode*)up;
+                gl.turnMode = geom->GetSkinInstance() ? 0 : (way == 1 || way == 5) ? 2 : 1;
+            }
         /* Walk every NiProperty attached to this geom and extract anything
          * useful. Storage is exhaustive; rendering currently uses material
          * color/alpha + alpha-blend flag, and ignores the rest. */
@@ -840,6 +858,14 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
                 gl.flatShade = true;
             }
         }
+        /* The exporter hangs "zMode10" (test, do not write) on the billboard node,
+         * not on its shape: without it each cloud sheet would hide the ones behind. */
+        if (gl.turnNode && !gl.hasZProp)
+            for (NiNodeRef up = geom->GetParent(); up && !gl.hasZProp; up = up->GetParent())
+                if (NiZBufferPropertyRef zp = DynamicCast<NiZBufferProperty>(up->GetPropertyByType(NiZBufferProperty::TYPE))) {
+                    gl.zFlags = zp->GetFlags();
+                    gl.hasZProp = true;
+                }
         if (geom->HasShader()) {
             const std::string sh = geom->GetShader();
             if (sh.compare(0, 13, "TCiv4Skinning") == 0) {
@@ -1116,9 +1142,53 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
         }
     }
 
+    /* A shape that turns to the camera: measured from its node, along the node's axes. */
+    std::vector<uint32_t> turnColour;
+    Vector3 turnAxis(0, 1, 0);
+    bool turns = false;
+    if (gl.turnMode && !skinned) {
+        auto it = boneWorld.find(gl.turnNode);
+        if (it != boneWorld.end()) {
+            const Matrix44& B = it->second;
+            const Vector3 at(B[3][0], B[3][1], B[3][2]);
+            Vector3 ax[3];
+            bool sound = true;
+            for (int r = 0; r < 3; ++r) {
+                ax[r] = Vector3(B[r][0], B[r][1], B[r][2]);
+                const float l = sqrtf(ax[r].x*ax[r].x + ax[r].y*ax[r].y + ax[r].z*ax[r].z);
+                if (l < 1e-6f) { sound = false; break; }
+                ax[r] = ax[r] * (1.0f / l);
+            }
+            if (sound) {
+                turns = true;
+                turnAxis = ax[1];
+                for (size_t i = 0; i < v.size(); ++i) {
+                    const Vector3 p = nonSkinXform * v[i];
+                    const Vector3 d(p.x - at.x, p.y - at.y, p.z - at.z);
+                    finalPos[i] = Vector3(d.x*ax[0].x + d.y*ax[0].y + d.z*ax[0].z, d.x*ax[1].x + d.y*ax[1].y + d.z*ax[1].z,
+                                          d.x*ax[2].x + d.y*ax[2].y + d.z*ax[2].z);
+                    finalNrm[i] = at;
+                }
+                /* Not lit by the sun as it turns (a cloud would darken with the view):
+                 * its own glow and a middling daylight, as the effects are drawn. */
+                const bool own = gl.hasVertexColorProp && gl.vertexMode == 2 && !vcols.empty();
+                turnColour.resize(v.size());
+                for (size_t i = 0; i < v.size(); ++i) {
+                    float r = gl.hasMaterial ? gl.matR : 1.0f, g = gl.hasMaterial ? gl.matG : 1.0f, b = gl.hasMaterial ? gl.matB : 1.0f;
+                    float a = gl.hasMaterial ? gl.matA : 1.0f;
+                    if (own && i < vcols.size()) { r = vcols[i].r; g = vcols[i].g; b = vcols[i].b; a = vcols[i].a; }
+                    else if (i < vcols.size() && gl.hasVertexColorProp && gl.vertexMode != 0) { r *= vcols[i].r; g *= vcols[i].g; b *= vcols[i].b; a *= vcols[i].a; }
+                    turnColour[i] = packAbgr(std::min(1.0f, gl.emiR + 0.9f * r), std::min(1.0f, gl.emiG + 0.9f * g),
+                                             std::min(1.0f, gl.emiB + 0.9f * b), a);
+                }
+            }
+        }
+    }
+
     Submesh sm;
     sm.sides              = gl.sides;
     sm.textureFile        = gl.textureFile;
+    if (turns) { sm.turn = gl.turnMode; sm.sides = 3; sm.axis[0] = turnAxis.x; sm.axis[1] = turnAxis.y; sm.axis[2] = turnAxis.z; }
     /* Civ4's team-colour placeholder. Matched on basename so it catches the
      * case variants the art uses ("TeamColor.bmp" and "teamcolor.bmp") and
      * any directory it is referenced through. */
@@ -1142,15 +1212,16 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
     sm.srcBlend           = gl.srcBlend;
     sm.dstBlend           = gl.dstBlend;
     uint32_t base  = (uint32_t)verts.size();
+    turnMask.resize(verts.size(), 0);
     for (size_t i = 0; i < v.size(); ++i) {
         Vertex vv{};
         vv.x = finalPos[i].x; vv.y = finalPos[i].y; vv.z = finalPos[i].z;
         vv.nx = finalNrm[i].x; vv.ny = finalNrm[i].y; vv.nz = finalNrm[i].z;
-        vv.abgr = color;
+        vv.abgr = turns && !gl.textureFile.empty() ? turnColour[i] : color;
         if (i < uvs.size()) { vv.u = uvs[i].u; vv.v = uvs[i].v; }
         verts.push_back(vv);
+        turnMask.push_back(turns ? 1 : 0);
     }
-    (void)vcols;
     for (const Triangle& tr : t) {
         idx.push_back(base + tr.v1);
         idx.push_back(base + tr.v2);
@@ -1162,7 +1233,7 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
 
 void NifModel::Impl::rebuildMesh(bool doSkin)
 {
-    verts.clear(); idx.clear(); submeshes.clear();
+    verts.clear(); turnMask.clear(); idx.clear(); submeshes.clear();
     for (GeomLeaf& gl : leaves) {
         if (gl.parentNode) {
             auto it = boneWorld.find(gl.parentNode);
@@ -1202,25 +1273,38 @@ void NifModel::Impl::rebuildMesh(bool doSkin)
      * our world is left-handed (x east, y up, z north), so this must be a
      * plain y/z swap. Negating one of them makes it a rotation instead, and
      * every model comes out as its mirror image. Keep in step with loadProp. */
-    for (Vertex& vv : verts) {
-        if (yToZUp) {
+    /* A turning shape (Submesh::turn) keeps its own measures, which are not places in
+     * the model; its normal is one, the node's. */
+    turnMask.resize(verts.size(), 0);
+    for (size_t i = 0; i < verts.size(); ++i) {
+        Vertex& vv = verts[i];
+        if (turnMask[i]) {
+            if (yToZUp) std::swap(vv.ny, vv.nz);
+            vv.nx *= scale; vv.ny *= scale; vv.nz *= scale;
+        } else if (yToZUp) {
             std::swap(vv.y,  vv.z);
             std::swap(vv.ny, vv.nz);
         }
         vv.x *= scale; vv.y *= scale; vv.z *= scale;
     }
+    if (yToZUp) for (Submesh& sm : submeshes) if (sm.turn) std::swap(sm.axis[1], sm.axis[2]);
     if (!yShiftSet) {
         float minY = 1e30f, maxY=-1e30f, minX=1e30f, maxX=-1e30f, minZ=1e30f, maxZ=-1e30f;
-        for (const Vertex& vv : verts) {
-            if (vv.y<minY) minY=vv.y; if (vv.y>maxY) maxY=vv.y;
-            if (vv.x<minX) minX=vv.x; if (vv.x>maxX) maxX=vv.x;
-            if (vv.z<minZ) minZ=vv.z; if (vv.z>maxZ) maxZ=vv.z;
+        bool any = false;
+        for (size_t i = 0; i < verts.size(); ++i) {
+            /* Of a turning shape, where its node is. */
+            const Vertex& q = verts[i];
+            const float x = turnMask[i] ? q.nx : q.x, y = turnMask[i] ? q.ny : q.y, z = turnMask[i] ? q.nz : q.z;
+            any = true;
+            if (y<minY) minY=y; if (y>maxY) maxY=y;
+            if (x<minX) minX=x; if (x>maxX) maxX=x;
+            if (z<minZ) minZ=z; if (z>maxZ) maxZ=z;
         }
-        yShift = -minY;
+        yShift = any ? -minY : 0.0f;
         yShiftSet = true;
-        modelExtent = std::max({maxX-minX, maxY-minY+yShift, maxZ-minZ});
+        modelExtent = any ? std::max({maxX-minX, maxY-minY+yShift, maxZ-minZ}) : 0.0f;
     }
-    for (Vertex& vv : verts) vv.y += yShift;
+    for (size_t i = 0; i < verts.size(); ++i) (turnMask[i] ? verts[i].ny : verts[i].y) += yShift;
 }
 
 /* ---- Animation. ---- */
@@ -1730,8 +1814,10 @@ float NifModel::poseExtent() const
 {
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
     auto grow = [&](const std::vector<Vertex>& vs) {
-        for (const Vertex& v : vs) {
-            const float p[3] = {v.x, v.y, v.z};
+        for (size_t i = 0; i < vs.size(); ++i) {
+            const Vertex& v = vs[i];
+            const bool turned = &vs == &m->verts && i < m->turnMask.size() && m->turnMask[i];
+            const float p[3] = { turned ? v.nx : v.x, turned ? v.ny : v.y, turned ? v.nz : v.z };
             for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], p[k]); hi[k] = std::max(hi[k], p[k]); }
         }
     };
@@ -1745,7 +1831,7 @@ bool  NifModel::bounds(float lo[3], float hi[3], bool body, bool flat) const
     auto add = [&](const std::vector<Vertex>& v, const std::vector<uint32_t>& ix, const std::vector<Submesh>& parts) {
         for (const Submesh& s : parts) {
             if (!s.visible || (body && (s.alphaFlags & 0x0201) == 0x0001 && (flat || !(s.alphaFlags & 0x01e0)))) continue;
-            if (!flat && (s.alphaFlags & 1)) {
+            if (!flat && (s.alphaFlags & 1) && !s.turn) {
                 float a = 1e30f, b = -1e30f;
                 for (uint32_t i = s.indexStart; i < s.indexStart + s.indexCount && i < ix.size(); ++i)
                     if (ix[i] < v.size()) { a = std::min(a, v[ix[i]].y); b = std::max(b, v[ix[i]].y); }
@@ -1753,7 +1839,9 @@ bool  NifModel::bounds(float lo[3], float hi[3], bool body, bool flat) const
             }
             for (uint32_t i = s.indexStart; i < s.indexStart + s.indexCount && i < ix.size(); ++i) {
                 if (ix[i] >= v.size()) continue;
-                at[0].push_back(v[ix[i]].x); at[1].push_back(v[ix[i]].y); at[2].push_back(v[ix[i]].z);
+                const Vertex& q = v[ix[i]];
+                if (s.turn) { at[0].push_back(q.nx); at[1].push_back(q.ny); at[2].push_back(q.nz); continue; }   /* its node */
+                at[0].push_back(q.x); at[1].push_back(q.y); at[2].push_back(q.z);
             }
         }
     };
@@ -1871,7 +1959,7 @@ bool NifModel::load(const char* nifPath)
         }
         if (m->verts.size() > v0)
             m->treeCuts.push_back({ 0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.25f * (hi[0] - lo[0] + hi[1] - lo[1]) });
-        m->verts.resize(v0); m->idx.resize(i0); m->submeshes.resize(s0);
+        m->verts.resize(v0); m->turnMask.resize(v0); m->idx.resize(i0); m->submeshes.resize(s0);
     }
     if (m->trees) m->findTrees();
     /* Lift props by same yShift (loaded later if any). */
@@ -2287,6 +2375,9 @@ void NifModel::setPose(Pose& p, int clip, float t, int from, float fromT, float 
     m->applyVisibility(clip >= 0 && (size_t)clip < m->clips.size() ? m->clips[(size_t)clip].vis : m->visTracks, t);
     p.visible.resize(m->submeshes.size());
     for (size_t i = 0; i < m->submeshes.size(); ++i) p.visible[i] = m->submeshes[i].visible;
+    p.turnAxis.clear();
+    for (const Submesh& s : m->submeshes) if (s.turn == 2) { p.turnAxis.resize(m->submeshes.size() * 3, 0.0f); break; }
+    for (size_t i = 0; i * 3 < p.turnAxis.size(); ++i) for (int k = 0; k < 3; ++k) p.turnAxis[i * 3 + k] = m->submeshes[i].axis[k];
     p.opacity = opacity;
     if (opacity < 1.0f)
         for (Vertex& v : m->verts)
@@ -2334,12 +2425,15 @@ static struct {
                         size = BGFX_INVALID_HANDLE, tex = BGFX_INVALID_HANDLE,
                         material = BGFX_INVALID_HANDLE, team = BGFX_INVALID_HANDLE,
                         colour1 = BGFX_INVALID_HANDLE, colour2 = BGFX_INVALID_HANDLE,
-                        fogTex = BGFX_INVALID_HANDLE, fogMap = BGFX_INVALID_HANDLE;
+                        fogTex = BGFX_INVALID_HANDLE, fogMap = BGFX_INVALID_HANDLE,
+                        turn = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle fog = BGFX_INVALID_HANDLE;     /* not owned */
     bgfx::TextureHandle noFog = BGFX_INVALID_HANDLE;   /* 1x1 white */
     float fogV[4] = {0, 0, 0, 0};
     bgfx::TextureHandle height = BGFX_INVALID_HANDLE;
     float mapV[4] = {0, 0, 1, 0}, sizeV[4] = {1, 1, 0, 0};
+    bgfx::UniformHandle globe = BGFX_INVALID_HANDLE;
+    float globeV[28] = {};
 } s_ground;
 
 void NifModel::render(const float* worldMtx,
@@ -2459,6 +2553,23 @@ void NifModel::render(const float* worldMtx,
             (sm.teamColor && bgfx::isValid(teamTex)) ? teamTex
             : (bgfx::isValid(sm.texture) ? sm.texture : m->whiteTex));
         bgfx::setState(stateFor(sm));
+        if (sm.turn) {
+            /* Not lit by the sun: see emitLeaf. And soft to its edge: it hides nothing
+             * behind it unless it is a cut-out, so faint texels may stay. */
+            Ground gt = g; gt.light = LightNone;
+            bindGround(gt);
+            bindMaterial(sm);
+            const bool cutout = (sm.alphaFlags & 0x0200) && sm.zWrite;
+            if ((sm.alphaFlags & 0x0201) == 0x0201 && !cutout) {
+                const float soft[4] = { 0.0f, std::max(sm.alphaTestThreshold / 255.0f, 0.02f), 0.0f, 0.0f };
+                bgfx::setUniform(s_ground.material, soft);
+            }
+            const float* ax = pose && (si + 1) * 3 <= pose->turnAxis.size() ? &pose->turnAxis[si * 3] : sm.axis;
+            const float turn[4] = { ax[0], ax[1], ax[2], (float)sm.turn };
+            bgfx::setUniform(s_ground.turn, turn);
+            bgfx::submit(s_view, prog);
+            continue;
+        }
         bindGround(g);
         if (s_picture && !(sm.alphaFlags & 0x0001)) solid();
         bindMaterial(sm);
@@ -2508,6 +2619,8 @@ void NifModel::initGround()
     s_ground.colour1  = bgfx::createUniform("u_colour1", bgfx::UniformType::Vec4);
     s_ground.colour2  = bgfx::createUniform("u_colour2", bgfx::UniformType::Vec4);
     s_ground.team     = bgfx::createUniform("s_team",     bgfx::UniformType::Sampler);
+    s_ground.globe    = bgfx::createUniform("u_globe",    bgfx::UniformType::Vec4, 7);
+    s_ground.turn     = bgfx::createUniform("u_turn",     bgfx::UniformType::Vec4);
 }
 
 void NifModel::releaseGround()
@@ -2515,7 +2628,7 @@ void NifModel::releaseGround()
     for (bgfx::UniformHandle* u : { &s_ground.mode, &s_ground.map, &s_ground.size, &s_ground.tex,
                                      &s_ground.material, &s_ground.team,
                                      &s_ground.colour1, &s_ground.colour2,
-                                     &s_ground.fogTex, &s_ground.fogMap }) {
+                                     &s_ground.fogTex, &s_ground.fogMap, &s_ground.globe, &s_ground.turn }) {
         if (bgfx::isValid(*u)) bgfx::destroy(*u);
         *u = BGFX_INVALID_HANDLE;
     }
@@ -2540,9 +2653,17 @@ void NifModel::setFog(bgfx::TextureHandle fog, float originX, float originZ, flo
     s_ground.fogV[3] = plotsZ > 0.0f ? 1.0f / plotsZ : 0.0f;
 }
 
+void NifModel::setGlobe(const float* globe)
+{
+    if (globe) memcpy(s_ground.globeV, globe, sizeof s_ground.globeV);
+    else memset(s_ground.globeV, 0, sizeof s_ground.globeV);
+}
+
 bool NifModel::bindFog()
 {
     if (!bgfx::isValid(s_ground.fogTex)) return false;
+    static const float flat[28] = {};
+    bgfx::setUniform(s_ground.globe, s_view == 0 ? s_ground.globeV : flat, 7);
     bgfx::setUniform(s_ground.fogMap, s_ground.fogV);
     bgfx::setTexture(3, s_ground.fogTex, bgfx::isValid(s_ground.fog) ? s_ground.fog : s_ground.noFog);
     return true;
@@ -2561,6 +2682,9 @@ void NifModel::bindGround(const Ground& g)
     bgfx::setUniform(s_ground.map,  s_ground.mapV);
     bgfx::setUniform(s_ground.size, s_ground.sizeV);
     if (have) bgfx::setTexture(1, s_ground.tex, s_ground.height);
+    /* Nothing turns unless render() says so after this. */
+    static const float still[4] = { 0, 0, 0, 0 };
+    if (bgfx::isValid(s_ground.turn)) bgfx::setUniform(s_ground.turn, still);
 }
 
 bool NifModel::readFlatQuad(const char* nifPath, FlatQuad& out)

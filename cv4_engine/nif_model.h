@@ -74,6 +74,7 @@ public:
     struct Pose {
         bgfx::DynamicVertexBufferHandle vbh = BGFX_INVALID_HANDLE;
         std::vector<bool> visible;      /* per submesh */
+        std::vector<float> turnAxis;    /* three per submesh, if any shape turns about its own up */
         float opacity = 1.0f;
         Pose() = default;
         Pose(const Pose&) = delete;
@@ -228,6 +229,9 @@ public:
     static void setFog(bgfx::TextureHandle fog, float originX, float originZ, float plotsX, float plotsZ);
     /* Binds it for programs of our own that use the same uniforms (terrain). */
     static bool bindFog();
+    /* The far view's globe (view_math.h, Globe::u): 7 x 4 numbers, or null for the flat world.
+     * bindFog() hands it to every draw of the world's view; other views are never bent. */
+    static void setGlobe(const float* globe);
     static void setGroundMap(bgfx::TextureHandle height, float originX, float originZ,
                              float texelsPerPlot, int texW, int texH);
     static void bindGround(const Ground& g);

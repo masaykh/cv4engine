@@ -30,6 +30,7 @@ constexpr int   kMaxSame = 6;                    /* voices of one script */
 constexpr size_t kStreamFrom = 400 * 1024;       /* longer MP3s are decoded as they play */
 constexpr size_t kCacheBytes = 96u << 20;
 typedef std::chrono::steady_clock Clock;
+std::atomic<float> g_rightX{1.0f}, g_rightZ{0.0f};   /* the listener's right, on the ground */
 
 std::string lower(std::string s)
 {
@@ -317,7 +318,8 @@ struct Audio::Impl
         const float d = sqrtf(dx * dx + dy * dy + dz * dz);
         float g = d <= v.full ? 1.0f : d >= v.cutoff ? 0.0f
                 : v.full / d * std::min(1.0f, 4.0f * (v.cutoff - d) / v.cutoff);
-        const float pan = d > 1 ? 0.8f * dx / std::max(d, 200.0f) : 0.0f;      /* the camera faces north */
+        /* To the right of the camera, which the scripts can turn (east when it faces north). */
+        const float pan = d > 1 ? 0.8f * (dx * g_rightX.load() + dz * g_rightZ.load()) / std::max(d, 200.0f) : 0.0f;
         v.left = g * sqrtf(0.5f * (1 - pan)) * 1.4142f;
         v.right = g * sqrtf(0.5f * (1 + pan)) * 1.4142f;
     }
@@ -574,6 +576,8 @@ void Audio::hold(const std::string& key, const std::string& script, float gain, 
     if (!m->out || script.empty() || gain <= 0.001f) return;
     m->collecting[key] = { script, gain, at != nullptr, at ? *at : Point() };
 }
+void audioListenerRight(float x, float z) { g_rightX = x; g_rightZ = z; }
+
 void Audio::frame(const Point& listener)
 {
     if (!m->out) return;

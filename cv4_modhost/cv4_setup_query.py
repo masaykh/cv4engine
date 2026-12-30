@@ -138,8 +138,10 @@ def menu_items(full=False):
     """The mod's own menu entries: (id, label), or all fields with `full`."""
     import Cv4Env
     lines = None
+    import cv4_layers
     for p in (Cv4Env.mod_root + '/Cv4MenuItems.txt',
-              Cv4Env.host_dir + '/menu_items/' + _mod_name() + '.txt'):
+              cv4_layers.folder() + '/menu_items.txt',              # our folder for this mod
+              Cv4Env.host_dir + '/menu_items/' + _mod_name() + '.txt'):    # where it was before
         if os.path.isfile(p):
             f = open(p)
             lines = f.read().splitlines()

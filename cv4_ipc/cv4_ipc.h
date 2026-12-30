@@ -290,8 +290,11 @@ typedef struct
  *   R  index  BONUS_TYPE
  *   O  player  ERA_TYPE  ARTSTYLE_TYPE   player -1: unclaimed land
  *   P  plot  improvement  bonus  owner  flags  yield
- *   E  index  PLOT_EFFECT_TYPE           (mods with plot effects) names used by the X lines
- *   X  plot  effect                      a revealed plot's effect: flames, mist, ...
+ *   L  index  LAYER_NAME                 a layer of the mod's own plot data (docs/MAP_LAYERS.md)
+ *   T  layer  value  TYPE                the name of one of its values (PLOT_EFFECT_FLAMES)
+ *   V  layer  plot  value                what a revealed plot has in that layer
+ *   (E index TYPE and X plot effect: the same for plot effects alone, as written before
+ *   layers; still read, for old scene files)
  *   G  plot                              an enemy that can fight stands here, on the player's
  *                                        own land and in sight: the original's red mark
  * flags: 1 worked, 2 irrigated, 4 the improvement connects the resource.
@@ -317,6 +320,7 @@ typedef struct
  *   whenever the keys held differ from the last action.
  * After the first line, about the map:
  *   LOOK count x y        turn the camera there when count changes
+ *   ROUND 1               the game knows the world is round: the far view rolls the map up
  *   FARVIEW count on      the globe button (CONTROL_GLOBELAYER, CyEngine.toggleGlobeview): when count
  *                         changes the camera goes up to where the far view begins (on 1) or back to where
  *                         it was (on 0). The engine answers as for the wheel: "ui farview 1|0" when the far
@@ -325,6 +329,18 @@ typedef struct
  *   VIEW mask             how the map is shown: 1 grid, 2 yields, 4 resources, 8 unit icons, 16 bare
  *   ICON b|u index texture    the button of a resource or of a unit type
  *   YIELDS text           per plot three characters, food production commerce: '0' and up, blank unknown
+ *   LAYER serial name option      a layer of the far view is chosen (units, resources, culture, trade,
+ *                         religion) and what it paints follows, as the DLL's CvPlayer::getGlobeLayerColors()
+ *                         gives it; read again when serial changes. Then VIEW has no 4 and no 8.
+ *   LAYERC per width palette cells    the plots' colours, shown in the far view: `per` colours for a plot
+ *                         (1, or 4: a square of two by two), the map's width, the palette (rrggbbaa for
+ *                         each colour of an entry, entries from 1), and the plots from the first as
+ *                         "entry" or "entry*count", split by commas; entry 0: no colour
+ *   LAYERT number picture a picture the signs use
+ *   LAYERI sign x y rrggbb visibility picture      a sign on a plot (CvPlotIndicatorData): its number
+ *                         (help: "ui help 100004 sign 0 seq"), the ring's colour, visibility 0 always
+ *                         (kept at the window's edge), 1 only inside the window, 2 only outside, 3 far
+ *                         view only, 4 never; picture: a LAYERT number
  *   CITY x y id           the city screen is open for this city
  *   WORK x y working food production commerce     plots the city can work
  * One of the mod's full-window screens (advisors), written by cv4_screens.py:

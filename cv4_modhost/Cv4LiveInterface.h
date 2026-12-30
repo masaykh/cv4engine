@@ -1473,6 +1473,176 @@ inline PyObject* __cdecl py_replays(PyObject*, PyObject*)
     }
     return cv4py::api()->StringFromString(s.c_str());
 }
+/* ── The layers of the far view (the original's globe layers) ────────────────
+ * The EXE asks the DLL which layers there are (CvGame::getGlobeLayers), what an
+ * option is called (CvGameTextMgr::getGlobeLayerName) and what a layer paints for
+ * the active player (CvPlayer::getGlobeLayerColors): colours for the plots and
+ * signs standing on plots (CvPlotIndicatorData). cv4_globe.py is the caller. */
+struct GlobeDll
+{
+    void (__thiscall *layers)(const void*, std::vector<CvGlobeLayerData>&);
+    void (__thiscall *colors)(const void*, int, int, std::vector<NiColorA>&, std::vector<CvPlotIndicatorData>&);
+    void (__thiscall *name)(void*, int, int, CvWString&);
+    int  (__thiscall *numPlots)(const void*);
+    int  (__thiscall *width)(const void*);
+    int  (__thiscall *pointX)(void*, float);
+    int  (__thiscall *pointY)(void*, float);
+    int  (__thiscall *plotX)(const CvPlot*);
+    int  (__thiscall *plotY)(const CvPlot*);
+    bool ok;
+};
+inline GlobeDll& globeDll()
+{
+    static GlobeDll g; static bool bound = false;
+    if (!bound) {
+        bound = true; g.ok = true;
+        HMODULE h = GetModuleHandleA("CvGameCoreDLL.dll");
+#define CV4_GLOBE(field, name) \
+    do { *(void**)&g.field = (void*)cv4::proc(h, name); \
+         if (!g.field) { g.ok = false; fprintf(stderr, "[ui] DLL export missing: %s\n", name); } } while (0)
+        CV4_GLOBE(layers,   "?getGlobeLayers@CvGame@@QBEXAAV?$vector@UCvGlobeLayerData@@V?$allocator@UCvGlobeLayerData@@@std@@@std@@@Z");
+        CV4_GLOBE(colors,   "?getGlobeLayerColors@CvPlayer@@QBEXW4GlobeLayerTypes@@HAAV?$vector@VNiColorA@@V?$allocator@VNiColorA@@@std@@@std@@AAV?$vector@UCvPlotIndicatorData@@V?$allocator@UCvPlotIndicatorData@@@std@@@4@@Z");
+        CV4_GLOBE(name,     "?getGlobeLayerName@CvGameTextMgr@@QAEXW4GlobeLayerTypes@@HAAVCvWString@@@Z");
+        CV4_GLOBE(numPlots, "?numPlots@CvMap@@QBEHXZ");
+        CV4_GLOBE(width,    "?getGridWidth@CvMap@@QBEHXZ");
+        CV4_GLOBE(pointX,   "?pointXToPlotX@CvMap@@QAEHM@Z");
+        CV4_GLOBE(pointY,   "?pointYToPlotY@CvMap@@QAEHM@Z");
+        CV4_GLOBE(plotX,    "?getX@CvPlot@@QBEHXZ");
+        CV4_GLOBE(plotY,    "?getY@CvPlot@@QBEHXZ");
+#undef CV4_GLOBE
+    }
+    return g;
+}
+inline bool globeLayersRaw(std::vector<CvGlobeLayerData>* v)
+{
+    __try { globeDll().layers(dll().game, *v); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { fprintf(stderr, "[ui] globe layers RAISED 0x%08lx\n", GetExceptionCode()); }
+    return false;
+}
+inline bool globeNameRaw(int type, int option, CvWString* s)
+{
+    __try { globeDll().name(dll().textMgr(), type, option, *s); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { fprintf(stderr, "[ui] globe layer %d option %d RAISED 0x%08lx\n", type, option, GetExceptionCode()); }
+    return false;
+}
+/* 1 done, 0 no player. `where` gets x, y, owner and id (-1: no unit) for each sign. */
+inline int globeColorsRaw(int type, int option, std::vector<NiColorA>* c, std::vector<CvPlotIndicatorData>* s, std::vector<int>* where, int* plots, int* width)
+{
+    __try {
+        Dll& d = dll(); GlobeDll& g = globeDll();
+        const int me = d.activePlayer(d.game);
+        if (me < 0) return 0;
+        void* map = d.getMap(d.globals);
+        *plots = g.numPlots(map); *width = g.width(map);
+        g.colors(d.player(me), type, option, *c, *s);
+        for (size_t i = 0; i < s->size(); ++i) {
+            const CvPlotIndicatorData& k = (*s)[i];
+            int at[4] = { -1, -1, -1, -1 };
+            if (k.m_pUnit) {
+                if (const CvPlot* p = d.unitPlot(k.m_pUnit)) { at[0] = g.plotX(p); at[1] = g.plotY(p); }
+                at[2] = d.unitOwner(k.m_pUnit); at[3] = d.unitId(k.m_pUnit);
+            } else { at[0] = g.pointX(map, k.m_Target.x); at[1] = g.pointY(map, k.m_Target.y); }
+            where->insert(where->end(), at, at + 4);
+        }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { fprintf(stderr, "[ui] globe layer %d option %d colours RAISED 0x%08lx\n", type, option, GetExceptionCode()); }
+    return -1;
+}
+inline std::vector<std::wstring>& globeHelps() { static std::vector<std::wstring> v; return v; }
+inline std::wstring ascii(const std::string& s) { std::wstring w; for (size_t i = 0; i < s.size(); ++i) w += (wchar_t)(unsigned char)s[i]; return w; }
+/* globe_layers(): "type 3 name 3 help key 3 button style 3 options 3 needs the far view 3 cities zoom",
+ * one for each layer of the DLL, split by the character 2. */
+inline PyObject* __cdecl py_globe_layers(PyObject*, PyObject*)
+{
+    std::wstring s;
+    std::vector<CvGlobeLayerData> v;
+    if (dll().ok && globeDll().ok && globeLayersRaw(&v))
+        for (size_t i = 0; i < v.size(); ++i) {
+            wchar_t b[64];
+            _snwprintf(b, 64, L"%d\x3", (int)v[i].m_eType); s += b;
+            s += ascii(v[i].m_strName); s += L'\x3'; s += ascii(v[i].m_strButtonHelpTag); s += L'\x3'; s += ascii(v[i].m_strButtonStyle);
+            _snwprintf(b, 64, L"\x3%d\x3%d\x3%d\x2", v[i].m_iNumOptions, (int)v[i].m_bGlobeViewRequired, (int)v[i].m_bShouldCitiesZoom); s += b;
+        }
+    return retText(s);
+}
+/* globe_option(type, option) -> what the option is called. */
+inline PyObject* __cdecl py_globe_option(PyObject*, PyObject* args)
+{
+    long type, option;
+    cv4shim::argLong(args, 0, &type, 0); cv4shim::argLong(args, 1, &option, 0);
+    CvWString s;
+    if (dll().ok && globeDll().ok) globeNameRaw((int)type, (int)option, &s);
+    return retText(s);
+}
+/* globe_layer(type, option) -> what the layer paints, as lines:
+ *   C per width palette cells    colours: `per` for each plot (1, or 4: a square of two by
+ *                                two), the palette as rrggbbaa for each colour of an entry,
+ *                                the cells as "entry" or "entry*count" split by commas, entry 0:
+ *                                nothing. Absent when nothing is coloured.
+ *   I x y rrggbb visibility flags owner unit icon      a sign: flags 1 flashing, 2 only an
+ *                                enemy that is in sight (m_bTestEnemyVisibility), 4 only when
+ *                                selected; owner and unit of the unit it stands for or -1.
+ * The signs' help texts stay here for globe_help(number of the sign). */
+inline PyObject* __cdecl py_globe_layer(PyObject*, PyObject* args)
+{
+    long type, option;
+    cv4shim::argLong(args, 0, &type, 0); cv4shim::argLong(args, 1, &option, 0);
+    std::string s;
+    std::vector<NiColorA> c; std::vector<CvPlotIndicatorData> signs; std::vector<int> where;
+    int plots = 0, width = 0;
+    globeHelps().clear();
+    if (dll().ok && globeDll().ok && globeColorsRaw((int)type, (int)option, &c, &signs, &where, &plots, &width) == 1) {
+        char b[96];
+        const int per = plots > 0 ? (int)(c.size() / plots) : 0;
+        if (per > 0 && per <= 4) {
+            std::map<std::string, int> entries; std::string palette, cells;
+            int last = -1, run = 0; bool any = false;
+            for (int i = 0; i <= plots; ++i) {
+                int e = -1;
+                if (i < plots) {
+                    std::string key; bool on = false;
+                    for (int j = 0; j < per; ++j) {
+                        const NiColorA& k = c[(size_t)i * per + j];
+                        int q[4]; const float f[4] = { k.r, k.g, k.b, k.a };
+                        for (int n = 0; n < 4; ++n) q[n] = f[n] > 0 ? (f[n] < 1 ? (int)(f[n] * 255 + 0.5f) : 255) : 0;      /* not a number: 0 */
+                        q[3] &= ~3;
+                        if (q[3]) on = true; else q[0] = q[1] = q[2] = 0;
+                        _snprintf(b, 96, "%02x%02x%02x%02x", q[0], q[1], q[2], q[3]); key += b;
+                    }
+                    if (!on) e = 0;
+                    else {
+                        std::map<std::string, int>::iterator it = entries.find(key);
+                        if (it == entries.end()) { e = (int)entries.size() + 1; entries[key] = e; palette += key; any = true; }
+                        else e = it->second;
+                    }
+                }
+                if (e == last) { ++run; continue; }
+                if (last >= 0) {
+                    if (run > 1) _snprintf(b, 96, "%d*%d,", last, run); else _snprintf(b, 96, "%d,", last);
+                    cells += b;
+                }
+                last = e; run = 1;
+            }
+            if (any) { _snprintf(b, 96, "C\t%d\t%d\t", per, width); s += b; s += palette; s += '\t'; s += cells; s += '\n'; }
+        }
+        for (size_t i = 0; i < signs.size(); ++i) {
+            const CvPlotIndicatorData& k = signs[i];
+            globeHelps().push_back(k.m_strHelpText);
+            int q[3]; const float f[3] = { k.m_kColor.r, k.m_kColor.g, k.m_kColor.b };
+            for (int n = 0; n < 3; ++n) q[n] = f[n] > 0 ? (f[n] < 1 ? (int)(f[n] * 255 + 0.5f) : 255) : 0;
+            _snprintf(b, 96, "I\t%d\t%d\t%02x%02x%02x\t%d\t%d\t%d\t%d\t", where[i * 4], where[i * 4 + 1], q[0], q[1], q[2], (int)k.m_eVisibility,
+                      (k.m_bFlashing ? 1 : 0) | (k.m_bTestEnemyVisibility ? 2 : 0) | (k.m_bVisibleOnlyIfSelected ? 4 : 0), where[i * 4 + 2], where[i * 4 + 3]);
+            s += b; s += k.m_strIcon; s += '\n';
+        }
+    }
+    return retText(ascii(s));
+}
+/* globe_help(n) -> the help text of the n-th sign of the last globe_layer(). */
+inline PyObject* __cdecl py_globe_help(PyObject*, PyObject* args)
+{
+    long n; cv4shim::argLong(args, 0, &n, -1);
+    return retText(n >= 0 && (size_t)n < globeHelps().size() ? globeHelps()[(size_t)n] : std::wstring());
+}
 /* wall(x, y): a Great Wall round the land of the city there. */
 inline PyObject* __cdecl py_wall(PyObject*, PyObject* args)
 {
@@ -1690,6 +1860,10 @@ inline bool installPython(Cv4LiveInterface* live)
         { "replays",    py_replays,    cv4shim::kMethVarargs, "'path messages turn score' of the known ones" },
         { "wall",       py_wall,       cv4shim::kMethVarargs, "wall(x, y): a Great Wall round this city's land" },
         { "signs",      py_signs,      cv4shim::kMethVarargs, "signs([text]): names on the map" },
+        { "globe_layers",py_globe_layers,cv4shim::kMethVarargs, "the DLL's layers of the far view" },
+        { "globe_option",py_globe_option,cv4shim::kMethVarargs, "globe_option(type, option) -> its name" },
+        { "globe_layer",py_globe_layer,cv4shim::kMethVarargs, "globe_layer(type, option) -> plot colours and signs, as lines" },
+        { "globe_help", py_globe_help, cv4shim::kMethVarargs, "globe_help(n) -> help text of a sign of the last globe_layer()" },
         { "dirty_bits", py_dirty_bits, cv4shim::kMethVarargs, "InterfaceDirtyBits set since the last call, as a mask" },
         { "dirty",      py_dirty,      cv4shim::kMethVarargs, "show script changes soon" },
         { "effect",     py_effect,     cv4shim::kMethVarargs, "effect(type, x, y): play it at that point" },

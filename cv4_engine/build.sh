@@ -37,7 +37,7 @@ shader() {      # one file with the three forms the program may need
     cat shaders/build/${s}_{dxbc,glsl,spv}.h > shaders/build/$s.bin.h
 }
 
-SOURCES=(main art_db audio city_layout city_renderer effects fpk_archive hud_renderer live_hud menu movie
+SOURCES=(main art_db audio city_layout city_renderer effects fpk_archive hud_renderer layer_overlay live_hud map_layers menu movie
          nif_model nifqhull_stub plot_renderer religion_scene settings setup_data shot_capture
          texture_loader theme unit_actors water_renderer world_renderer)
 OBJ=("${SOURCES[@]/#/$O/}")

@@ -39,6 +39,8 @@ Shift+Enter ends it at once, F1 and up open the advisors, Esc the menu). Besides
 | left and right button together | drag the map |
 | right button held | shows the path; the units go where it is let go |
 | Ctrl+Tab | event log |
+| Ctrl / Shift + Left, Right | turn the view (keys of *Ashes of Erebus*) |
+| the globe button beside the small map | the far view and back |
 | click on the small map | go there |
 | Ctrl+W | WorldBuilder (single player) |
 | Shift+F5, Shift+F8 | quick save, quick load |

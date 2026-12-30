@@ -385,6 +385,7 @@ static std::string       g_ipc_status = "(no client yet)";
 #include "menu.h"
 #include "settings.h"
 #include "theme.h"
+#include "layer_overlay.h"
 static std::mutex   g_action_mu;
 static std::deque<std::string> g_actions;        /* for ModHost, oldest first */
 static std::atomic<uint64_t> g_host_gone{0};     /* when the host left, 0 while it is there */
@@ -427,6 +428,8 @@ static std::shared_ptr<const std::vector<cv4engine::CityInfo>> g_cities;
 /* SNAPSHOT_PLOTS, likewise. */
 static std::string g_plot_text;
 static std::shared_ptr<const cv4engine::PlotList> g_plot_list;
+
+namespace cv4engine { void audioListenerRight(float x, float z); }   /* audio.cpp: which way is right for the listener */
 
 static void engine_post_action(const char* action)
 {
@@ -970,6 +973,10 @@ struct TestInput {
     std::deque<std::string> lines;
     uint64_t next = 0;
     int lookX = -1, lookY = -1;     /* "look x y": plot to centre on */
+    /* "hold KEY ms": the key counts as held down for that long (what reads the keyboard's state:
+     * moving the map with the arrows). */
+    std::map<int, uint64_t> heldUntil;
+    bool keyHeld(SDL_Scancode c) const { auto it = heldUntil.find((int)c); return it != heldUntil.end() && SDL_GetTicks() < it->second; }
     /* "fx TYPE dx dy": play an effect, in plots from the middle of the view. */
     struct Fx { std::string type; float dx, dy; };
     std::deque<Fx> fx;
@@ -1064,6 +1071,12 @@ struct TestInput {
             e.type = SDL_EVENT_KEY_DOWN; e.key.key = SDL_GetKeyFromName(arg); e.key.down = true; e.key.mod = SDL_GetModState();
             SDL_PushEvent(&e);
             e.type = SDL_EVENT_KEY_UP; e.key.down = false; SDL_PushEvent(&e);
+            return;
+        }
+        if (v == "hold") {
+            char name[40] = ""; int ms = 0;
+            if (sscanf(l.c_str(), "%*s %39s %d", name, &ms) == 2)
+                heldUntil[(int)SDL_GetScancodeFromName(name)] = SDL_GetTicks() + (uint64_t)std::max(0, ms);
             return;
         }
         if (v == "fx") {
@@ -1627,12 +1640,15 @@ int main(int argc, char** argv)
     float camPitchDeg = cv4engine::kCameraPitchDeg;     /* of the picture being drawn */
     /* The far view (the original's globe view) begins where DF_GLOBE_TERRAIN is complete. */
     const float kFarView = 6400.0f / cv4engine::kUnitsPerPlot;
+    /* Farther than that a world that goes round rolls up into a globe (view_math.h, Globe). */
+    cv4engine::Globe globe;
+    const bool globeAlways = getenv("CV4_ROUND") != nullptr;    /* for tests: any map rolls up, east to west */
     int farViewTold = -1;                               /* what ModHost was last told: 0, 1 */
     /* The scripts turn the view about the point looked at (CyCamera().SetBaseTurn, live_hud.h):
      * degrees, clockwise seen from above, 0 = looking north. The game's XML names no speed for
      * it, so the view follows within about 0.3 s. */
     float camTurn = 0.0f;                               /* as shown */
-    const bool kCamTurnOn = false;                      /* NOT TESTED LIVE YET: off, the view always looks north */
+    const bool kCamTurnOn = true;                       /* false: the view always looks north */
     float camHeadSin = 0.0f, camHeadCos = 1.0f;         /* of the picture being drawn: 0, 1 looks north */
     /* The city screen looks at its city, and gives the view back when it closes. */
     Camera camBeforeCity, camOwn;
@@ -1864,7 +1880,6 @@ int main(int argc, char** argv)
                     { std::lock_guard<std::mutex> lk(g_state_mu); inGame = g_engine_state == ENGINE_STATE_IN_GAME; }
                     /* The arrows move the map; with Ctrl or Shift they are the game's (the mod turns the view). */
                     const bool arrow = key == 100 || key == 102 || key == 103 || key == 105;
-                    /* Turning the view is switched off until it has been tested (kCamTurnOn). */
                     if (key && inGame && !e.key.repeat && (!arrow || (kCamTurnOn && (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT)))))
                         engine_post_action(("ui\tkey\t" + std::to_string(key) + "\t" + std::to_string(mouse_x) + "\t"
                                             + std::to_string(mouse_y)).c_str());
@@ -2034,6 +2049,7 @@ int main(int argc, char** argv)
         if (state == ENGINE_STATE_MENU) cv4engine::liveHudAdopt();
         if (state == ENGINE_STATE_IN_GAME) cv4engine::menuHome();
         const bool menuScreen = state == ENGINE_STATE_MENU && cv4engine::liveHudScreen();
+        cv4engine::NifModel::setGlobe(nullptr);            /* the world's view sets its own, below */
         if (state != ENGINE_STATE_IN_GAME && !scenePath) {
             const cv4engine::MenuBack* b = cv4engine::menuBack();
             if (b && menuSceneOf != b->type) {
@@ -2147,10 +2163,10 @@ int main(int argc, char** argv)
             };
             /* With Shift the arrows are the game's too. */
             const float keyPan = kCamTurnOn && (SDL_GetModState() & SDL_KMOD_SHIFT) ? 0.0f : panSpeed;
-            if (keys[SDL_SCANCODE_UP])    pan(0.0f, keyPan);
-            if (keys[SDL_SCANCODE_DOWN])  pan(0.0f, -keyPan);
-            if (keys[SDL_SCANCODE_LEFT])  pan(-keyPan, 0.0f);
-            if (keys[SDL_SCANCODE_RIGHT]) pan(keyPan, 0.0f);
+            if (keys[SDL_SCANCODE_UP]    || testInput.keyHeld(SDL_SCANCODE_UP))    pan(0.0f, keyPan);
+            if (keys[SDL_SCANCODE_DOWN]  || testInput.keyHeld(SDL_SCANCODE_DOWN))  pan(0.0f, -keyPan);
+            if (keys[SDL_SCANCODE_LEFT]  || testInput.keyHeld(SDL_SCANCODE_LEFT))  pan(-keyPan, 0.0f);
+            if (keys[SDL_SCANCODE_RIGHT] || testInput.keyHeld(SDL_SCANCODE_RIGHT)) pan(keyPan, 0.0f);
             /* The player's options: the host writes them while the game runs. */
             {
                 static float since = 0;
@@ -2263,6 +2279,12 @@ int main(int argc, char** argv)
             }
             /* Clamp: target inside the map's footprint; zoom to sane range. */
             float halfW = mapWf * 0.5f, halfH = mapHf * 0.5f;
+            /* The globe has no edge where the world goes round: moving on past it turns the globe
+             * (the original has no other way to spin it either, 0x46b920). */
+            if (globe.on() && cityViewX < 0 && mapWf > 0.0f && mapHf > 0.0f) {
+                if (g_map_wrapX || !g_map_wrapY) cam.targetX -= mapWf * floorf(cam.targetX / mapWf + 0.5f);
+                else                             cam.targetZ -= mapHf * floorf(cam.targetZ / mapHf + 0.5f);
+            }
             if (cam.targetX < -halfW) cam.targetX = -halfW;
             if (cam.targetX >  halfW) cam.targetX =  halfW;
             if (cam.targetZ < -halfH) cam.targetZ = -halfH;
@@ -2273,14 +2295,29 @@ int main(int argc, char** argv)
              * (CIV4DetailManager.xml, 0.75), and never less than CAMERA_SMALLEST_MAX_DISTANCE
              * (GlobalDefines.xml, 7000). */
             float zoomMax = std::max(mapWf, mapHf) * 2.5f;
-            if (kCamTurnOn && W > 0 && H > 0) {            /* the original's rule: not tested live yet, off with the turning */
+            if (W > 0 && H > 0) {
                 zoomMax = 7000.0f / cv4engine::kUnitsPerPlot;
                 float pr[16];
                 cv4engine::retailProjection(pr, (float)W / (float)H, 50.0f, false);
                 zoomMax = std::max(zoomMax, 0.75f * 0.5f * std::min(mapWf * pr[0], mapHf * pr[5]));
             }
+            /* A world that goes round becomes a globe far out. The original (0x46bb60) asks for a map
+             * that wraps in exactly one direction, and for CvGame::getGlobeviewConfigurationParameters
+             * to call the world round (the team centres its map, or somebody sailed round the world):
+             * that second answer is not sent by the host yet, so every such map counts as round here.
+             * Its limit (0x42a2f2): where the circle through the rolled-up map's edge, of the radius
+             * width / (2 pi 0.43), fills CAMERA_MAX_DISTANCE_FADER (0.75) of half the view's diagonal. */
+            const bool roundWorld = ((g_map_wrapX != 0) != (g_map_wrapY != 0) && cv4engine::liveHudWorldRound()) || globeAlways;
+            if (roundWorld) {
+                const float across = g_map_wrapX || !g_map_wrapY ? mapWf : mapHf;
+                zoomMax = std::max(7000.0f / cv4engine::kUnitsPerPlot, across / (2.0f * cv4engine::kPi * 0.43f)
+                    / tanf(0.75f * 0.5f * cv4engine::kCameraDiagFov * cv4engine::kPi / 180.0f));
+            }
             if (cam.zoom < zoomMin) cam.zoom = zoomMin;
             if (cam.zoom > zoomMax) cam.zoom = zoomMax;
+            /* DF_GLOBE_MORPH: 0 at 6400 units, 1 at 0.97 of the limit; the roll is 0.43 of it (0x46baf0). */
+            const float globeMorph = !roundWorld || cityViewX >= 0 ? 0.0f
+                : 0.43f * std::max(0.0f, std::min(1.0f, (cam.zoom - kFarView) / (0.97f * zoomMax - kFarView)));
             /* The far view: the scripts hide the lower panels (CyEngine().isGlobeviewUp()),
              * and the map shows no units, as in the original (issue #20). */
             const bool farView = cityViewX < 0 && cam.zoom >= kFarView;
@@ -2338,6 +2375,7 @@ int main(int argc, char** argv)
             camHeadSin = sinf(headRad); camHeadCos = cosf(headRad);
             bx::Vec3 eye = { cam.targetX - camHeadSin * dz, lookY + dy, cam.targetZ - camHeadCos * dz };
             if (!camLent) ear = { eye.x * cv4engine::kUnitsPerPlot, eye.y * cv4engine::kUnitsPerPlot, eye.z * cv4engine::kUnitsPerPlot };
+            if (!camLent) cv4engine::audioListenerRight(camHeadCos, -camHeadSin);
             bx::Vec3 at  = { cam.targetX, lookY, cam.targetZ };
             bx::Vec3 up  = { camHeadSin * sinf(pitchRad), cosf(pitchRad), camHeadCos * sinf(pitchRad) };   /* ahead stays up, also straight down */
             float view[16], proj[16];
@@ -2346,6 +2384,9 @@ int main(int argc, char** argv)
             cv4engine::retailProjection(proj, aspect,
                                         std::max(50.0f, cam.zoom * 4.0f),
                                         bgfx::getCaps()->homogeneousDepth);
+            /* The globe comes to the middle of the window as it forms (our choice: where the
+             * original's view looks in that range has not been read). */
+            if (!camLent && globeMorph > 0.0f) proj[9] -= cv4engine::kCameraOffCentre * globeMorph / 0.43f;
             if (camLent) proj[9] -= cv4engine::kCameraOffCentre;   /* the place is in the middle */
             worldRenderer.setCameraMatrices(view, proj);
             bx::mtxMul(cityVp, view, proj);
@@ -2353,6 +2394,9 @@ int main(int argc, char** argv)
              * its own transform) uses the same camera. */
             bgfx::setViewTransform(0, view, proj);
             bgfx::setViewRect(0, 0, 0, (uint16_t)vw, (uint16_t)vh);
+            /* The globe touches the flat world at the point looked at. Pictures inside screens stay flat. */
+            globe.set(camLent ? 0.0f : globeMorph, mapWf, mapHf, cam.targetX, cam.targetZ, g_map_wrapY && !g_map_wrapX);
+            cv4engine::NifModel::setGlobe(globe.on() ? &globe.u[0][0] : nullptr);
 
             /* IN_GAME: draw the world before imgui (so imgui overlays render on top). */
             worldRenderer.render(vw, vh);
@@ -2798,6 +2842,7 @@ int main(int argc, char** argv)
             waterRenderer.drawWaves(worldRenderer.shores(), SDL_GetTicks() / 1000.0, [&](const cv4engine::WorldRenderer::Shore& s) {
                 if (!g_fog.showsPlot(plots[(size_t)s.plot])) return false;
                 float in[4] = { s.x, cv4engine::TerrainHeight::kWater, s.z, 1.0f }, c[4];
+                globe.bend(in[0], in[1], in[2]);
                 bx::vec4MulMtx(c, in, cityVp);
                 return c[3] > 0.0f && fabsf(c[0]) < c[3] + 3.0f && fabsf(c[1]) < c[3] + 5.0f;
             }, [&](const char* rel) { return artDb.resolve(rel); });
@@ -2953,6 +2998,7 @@ int main(int argc, char** argv)
                     float cx = worldOffX + (gx + 0.5f) * cellSize;
                     float cz = worldOffZ + (gy + 0.5f) * cellSize;
                     float in[4] = { cx, worldRenderer.height().at(cx, cz), cz, 1.0f }, out[4];
+                    globe.bend(in[0], in[1], in[2]);
                     for (int c = 0; c < 4; ++c)
                         out[c] = in[0]*vp[c] + in[1]*vp[4+c] + in[2]*vp[8+c] + in[3]*vp[12+c];
                     if (out[3] <= 0.0001f) continue;
@@ -2993,7 +3039,7 @@ int main(int argc, char** argv)
                                 : "ui\tplothelp\t" + std::to_string(gx) + "\t" + std::to_string(gy);
                         tellOver(gx, gx < 0 ? -1 : gy);
                     }
-                    key = plotKey;
+                    key = cv4engine::layerOverlayHelp((float)mouse_x, (float)mouse_y, plotKey);
                 }
                 /* As in the original: while the right button is held on the map with units
                  * selected, or a mode that picks a plot is on, the host is told the plot aimed
@@ -3037,6 +3083,10 @@ int main(int argc, char** argv)
                         snprintf(act, sizeof act, "ui\tcityplot\t%d\t%d\t%d", bestGX, bestGY, pendingPickRight ? 1 : 0);
                     } else if (mine && cv4engine::liveHudMode() == 0) {
                         snprintf(act, sizeof act, "ui\tcity\t%d\t%d", mine->owner, mine->id);
+                    } else if (globe.on() && !pendingPickRight && cv4engine::liveHudMode() == 0) {
+                        /* On the globe a click turns that place to the front. */
+                        cam.targetX = worldOffX + (bestGX + 0.5f) * cellSize;
+                        cam.targetZ = worldOffZ + (bestGY + 0.5f) * cellSize;
                     } else if (pendingPickRight) {
                         if (cv4engine::liveHudHasSelection())
                             snprintf(act, sizeof act, "ui\ttarget\t%d\t%d\t1", bestGX, bestGY);
@@ -3114,7 +3164,8 @@ int main(int argc, char** argv)
                     for (int p = 0; p < (int)plots.size() && hv.size() < 60000; ++p) {
                         const int px = p % gridW, py = p / gridW;
                         if (!g_fog.showsPlot(plots[(size_t)p])) continue;
-                        const float in[4] = { worldOffX + (px + 0.5f) * cellSize, 0, worldOffZ + (py + 0.5f) * cellSize, 1 };
+                        float in[4] = { worldOffX + (px + 0.5f) * cellSize, 0, worldOffZ + (py + 0.5f) * cellSize, 1 };
+                        globe.bend(in[0], in[1], in[2]);
                         float c[4]; bx::vec4MulMtx(c, in, cityVp);
                         const float pad = 1.6f * std::max(fabsf(proj[0]), fabsf(proj[5]));
                         if (c[3] > 0 && fabsf(c[0]) < c[3] + pad && fabsf(c[1]) < c[3] + pad)
@@ -3145,6 +3196,7 @@ int main(int argc, char** argv)
                     bgfx::setTransform(ident);
                     bgfx::setVertexBuffer(0,&tvb); bgfx::setIndexBuffer(&tib);
                     bgfx::setState(BGFX_STATE_WRITE_RGB|BGFX_STATE_WRITE_Z|BGFX_STATE_DEPTH_TEST_LESS|BGFX_STATE_MSAA);
+                    cv4engine::NifModel::bindFog();         /* for the globe */
                     bgfx::submit(0, riverProg);
                 }
             }
@@ -3257,6 +3309,7 @@ int main(int argc, char** argv)
             };
             float viewProj[16]; bx::mtxMul(viewProj, view, proj);
             auto toClip = [&](float x, float y, float z, float (&c)[4]) {
+                globe.bend(x, y, z);
                 for (int k = 0; k < 4; ++k)
                     c[k] = x*viewProj[k] + y*viewProj[4+k] + z*viewProj[8+k] + viewProj[12+k];
             };
@@ -3401,6 +3454,7 @@ int main(int argc, char** argv)
             const auto mapView = cv4engine::liveHudView();
             const bool bare = (mapView->mask & cv4engine::MapView::Bare) != 0;
             if (bgfx::isValid(nifProg) && !bare) {
+                plotRenderer.unseenLight = g_fog.active() ? cv4engine::FogOfWar::kSeen : 1.0f;
                 plotRenderer.update(plotList, plots, gridW, gridH, worldRenderer.height(),
                     [&](int x, int y) {
                         return g_fog.showsPlot(plots[(size_t)y * gridW + x])
@@ -3511,7 +3565,7 @@ int main(int argc, char** argv)
                         ++drawn;
                     };
                     /* Peaks and hills are part of the terrain mesh itself. */
-                    if (p.feature != 255) {
+                    if (p.feature != 255 && !(plotRenderer.hidesFeature((int)i) && artDb.featureSymbol(p.feature))) {
                         const cv4engine::ArtInfo* fai = artDb.feature(p.feature);
                         if (p.feature == floodPlain && waterRenderer.ok()) {}
                         else if (featureIsDecal(fai))
@@ -3658,6 +3712,10 @@ int main(int argc, char** argv)
                 }
                 for (const auto& k : corners) place(tow, worldOffX + k.first * cellSize, worldOffZ + k.second * cellSize, false);
             }
+            /* The colours the chosen layer of the far view gives the plots (layer_overlay.cpp). */
+            if (cityViewX < 0 && !scenePath)
+                cv4engine::layerOverlayTint(cityVp, (float)W, (float)H, (int)gridW, (int)gridH, (camLent ? camOwn : cam).zoom >= kFarView,
+                                            [&](float x, float z) { return worldRenderer.height().at(x, z); });
             /* Names on the map, below the city bars. Like those they do not
              * grow past their size at the normal zoom. */
             if (cityViewX < 0 && !bare) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
@@ -3840,30 +3898,111 @@ int main(int argc, char** argv)
                     fprintf(stderr, "[clouds] %s\n", f.empty() ? "no art" : f.c_str());
                     return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
                 }();
+                /* Their shadows on the ground: ART_GLOBEVIEW_CLOUD_SHADOWS, black and at most a quarter
+                 * solid, moving with the clouds (the original gives both the same shift, 0x469bc4),
+                 * GLOBE_LANDSCAPE_BIAS (5 units) up. */
+                static const bgfx::TextureHandle shadeTex = [&] {
+                    const std::string f = artDb.resolve("Art/Terrain/Sky/Clouds01decal.dds");
+                    uint32_t tw = 0, th = 0;
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
                 const bgfx::VertexLayout& nl = cv4engine::NifModel::vertexLayout();
-                if (bgfx::isValid(cloudTex) && bgfx::getAvailTransientVertexBuffer(4, nl) == 4
-                    && bgfx::getAvailTransientIndexBuffer(6, true) == 6) {
+                /* Flat it is one piece; on the globe it bends with the land, so it is cut finer. */
+                const int cloudN = globe.on() ? 32 : 1;
+                const uint32_t cloudNV = (uint32_t)(cloudN + 1) * (cloudN + 1), cloudNI = (uint32_t)cloudN * cloudN * 6;
+                for (int layer = 0; layer < 2; ++layer)
+                if (const bgfx::TextureHandle layerTex = layer ? shadeTex : cloudTex;
+                    bgfx::isValid(layerTex) && bgfx::getAvailTransientVertexBuffer(cloudNV, nl) == cloudNV
+                    && bgfx::getAvailTransientIndexBuffer(cloudNI, true) == cloudNI) {
                     const float x0 = worldOffX, x1 = worldOffX + gridW * cellSize, z0 = worldOffZ, z1 = worldOffZ + gridH * cellSize;
-                    const float up = 65.0f / cv4engine::kUnitsPerPlot;
+                    const float up = (layer ? 5.0f : 65.0f) / cv4engine::kUnitsPerPlot;
                     const float drift = fmodf((float)SDL_GetTicks() * 0.000002f, 1.0f);     /* they wander east, slowly */
                     const uint32_t col = (uint32_t)(sky * 255.0f) << 24 | 0xffffffu;
-                    const GV v[4] = { {x0, up, z0, 0, 1, 0, col, 0 - drift, 1}, {x1, up, z0, 0, 1, 0, col, 1 - drift, 1},
-                                      {x1, up, z1, 0, 1, 0, col, 1 - drift, 0}, {x0, up, z1, 0, 1, 0, col, 0 - drift, 0} };
-                    const uint32_t ix[6] = { 0, 1, 2, 0, 2, 3 };
+                    const GV v4[4] = { {x0, up, z0, 0, 1, 0, col, 0 - drift, 1}, {x1, up, z0, 0, 1, 0, col, 1 - drift, 1},
+                                       {x1, up, z1, 0, 1, 0, col, 1 - drift, 0}, {x0, up, z1, 0, 1, 0, col, 0 - drift, 0} };
+                    const uint32_t ix4[6] = { 0, 1, 2, 0, 2, 3 };
+                    std::vector<GV> v(v4, v4 + 4); std::vector<uint32_t> ix(ix4, ix4 + 6);
+                    if (cloudN > 1) {
+                        v.clear(); ix.clear();
+                        for (int j = 0; j <= cloudN; ++j) for (int i = 0; i <= cloudN; ++i) {
+                            const float s = (float)i / cloudN, t = (float)j / cloudN;
+                            v.push_back({ x0 + (x1 - x0) * s, up, z0 + (z1 - z0) * t, 0, 1, 0, col, s - drift, 1.0f - t });
+                        }
+                        for (int j = 0; j < cloudN; ++j) for (int i = 0; i < cloudN; ++i) {
+                            const uint32_t a = (uint32_t)(j * (cloudN + 1) + i), b = a + 1, d = a + cloudN + 1, c = d + 1;
+                            ix.insert(ix.end(), { a, b, c, a, c, d });
+                        }
+                    }
                     bgfx::TransientVertexBuffer tvb; bgfx::TransientIndexBuffer tib;
-                    bgfx::allocTransientVertexBuffer(&tvb, 4, nl);
-                    bgfx::allocTransientIndexBuffer(&tib, 6, true);
-                    memcpy(tvb.data, v, sizeof v); memcpy(tib.data, ix, sizeof ix);
+                    bgfx::allocTransientVertexBuffer(&tvb, cloudNV, nl);
+                    bgfx::allocTransientIndexBuffer(&tib, cloudNI, true);
+                    memcpy(tvb.data, v.data(), v.size() * sizeof(GV)); memcpy(tib.data, ix.data(), ix.size() * 4);
                     float ident[16] = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
                     bgfx::setTransform(ident);
                     bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
-                    bgfx::setTexture(0, nifTexSampler, cloudTex, 0);                         /* repeats */
+                    bgfx::setTexture(0, nifTexSampler, layerTex, 0);                         /* repeats */
                     bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA
                                  | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA));
                     cv4engine::NifModel::Ground g;
                     g.light = cv4engine::NifModel::LightNone;       /* the fog of war hides them like the land */
                     cv4engine::NifModel::bindGround(g);
                     bgfx::submit(0, nifProg);
+                }
+            }
+            /* The stars behind a round world (ART_GLOBEVIEW_NIGHTSKY: one ball with NightSky.dds on it,
+             * which the original lays on its side, 0x46bd40). They come with DF_SKY like the clouds.
+             * The ball is ours, round the eye, and drawn after the world, where the world left room;
+             * it turns as the globe is spun, by the angle the globe turns. */
+            if (const float sky = std::min(1.0f, (cam.zoom * cv4engine::kUnitsPerPlot - 6000.0f) / 400.0f);
+                sky > 0.0f && roundWorld && !camLent && cityViewX < 0 && bgfx::isValid(nifProg)) {
+                static const bgfx::TextureHandle starTex = [&] {
+                    const std::string f = artDb.resolve("Art/Terrain/Features/WorldCap/NightSky.dds");
+                    uint32_t tw = 0, th = 0;
+                    fprintf(stderr, "[stars] %s\n", f.empty() ? "no art" : f.c_str());
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
+                const bgfx::VertexLayout& nl = cv4engine::NifModel::vertexLayout();
+                const int nu = 32, nv = 16;
+                /* How often the picture repeats on the ball has not been read from the model: 16 x 8
+                 * shows its stars about as large as they are painted. */
+                const float starsRound = 16.0f, starsDown = 8.0f;
+                const uint32_t starNV = (uint32_t)(nu + 1) * (nv + 1), starNI = (uint32_t)nu * nv * 6;
+                if (bgfx::isValid(starTex) && bgfx::getAvailTransientVertexBuffer(starNV, nl) == starNV
+                    && bgfx::getAvailTransientIndexBuffer(starNI, true) == starNI) {
+                    float inv[16]; bx::mtxInverse(inv, view);
+                    const float r = 3.0f * cam.zoom;                                    /* inside the far plane, 4 x */
+                    const float turn = globe.on() ? globe.u[4][3] * globe.u[0][1] / (2.0f * cv4engine::kPi) : 0.0f;
+                    const uint32_t col = (uint32_t)(sky * 255.0f) << 24 | 0xffffffu;
+                    bgfx::TransientVertexBuffer tvb; bgfx::TransientIndexBuffer tib;
+                    bgfx::allocTransientVertexBuffer(&tvb, starNV, nl);
+                    bgfx::allocTransientIndexBuffer(&tib, starNI, true);
+                    GV* v = (GV*)tvb.data; uint32_t* ix = (uint32_t*)tib.data;
+                    for (int j = 0; j <= nv; ++j) for (int i = 0; i <= nu; ++i) {
+                        const float a = 2.0f * cv4engine::kPi * i / nu, b = cv4engine::kPi * j / nv;      /* its poles lie north and south */
+                        const float d[3] = { sinf(b) * sinf(a), -sinf(b) * cosf(a), cosf(b) };
+                        *v++ = { inv[12] + r * d[0], inv[13] + r * d[1], inv[14] + r * d[2], -d[0], -d[1], -d[2], col,
+                                 ((float)i / nu + turn) * starsRound, (float)j / nv * starsDown };
+                    }
+                    for (int j = 0; j < nv; ++j) for (int i = 0; i < nu; ++i) {
+                        const uint32_t a = (uint32_t)(j * (nu + 1) + i), b = a + 1, d = a + nu + 1, c = d + 1;
+                        const uint32_t q[6] = { a, b, c, a, c, d };
+                        memcpy(ix, q, sizeof q); ix += 6;
+                    }
+                    const uint16_t starView = 20;                                       /* after the world's view and the pictures' */
+                    bgfx::setViewRect(starView, 0, 0, (uint16_t)vw, (uint16_t)vh);
+                    bgfx::setViewTransform(starView, view, proj);
+                    float ident[16] = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+                    bgfx::setTransform(ident);
+                    bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
+                    bgfx::setTexture(0, nifTexSampler, starTex, 0);                     /* repeats */
+                    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS
+                                 | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA));
+                    cv4engine::NifModel::setView(starView, false);                      /* not bent with the world */
+                    cv4engine::NifModel::Ground g;
+                    g.light = cv4engine::NifModel::LightNone; g.fog = false;
+                    cv4engine::NifModel::bindGround(g);
+                    bgfx::submit(starView, nifProg);
+                    cv4engine::NifModel::setView(0, false);
                 }
             }
             /* ── Units ── Like retail, a plot shows one unit: the selected one
@@ -4915,13 +5054,18 @@ int main(int argc, char** argv)
             }
             /* The land a city works: a ring round each worked plot, and what
              * every plot it could work yields. */
+            /* The signs of the chosen layer of the far view (layer_overlay.cpp). */
+            if (cityViewX < 0 && !menuScreen && !scenePath)
+                cv4engine::layerOverlaySigns(cityVp, (float)W, (float)H, (int)mapW, (int)mapH, (camLent ? camOwn : cam).zoom >= kFarView,
+                                             [&](float x, float z) { return worldRenderer.height().at(x, z); });
             const auto view = cv4engine::liveHudView();
             const bool icons = cityViewX < 0 && !menuScreen && (view->mask & (cv4engine::MapView::Yields | cv4engine::MapView::Resources | cv4engine::MapView::Units));
             if ((cityViewX >= 0 && !menuScreen) || icons) {
                 const float (&vp)[16] = cityVp;
                 const float ox = -0.5f * mapW, oz = -0.5f * mapH;
                 auto screen = [&](float x, float z, ImVec2& out) {
-                    const float in[3] = { x, std::max(0.0f, worldRenderer.height().at(x, z)), z };
+                    float in[3] = { x, std::max(0.0f, worldRenderer.height().at(x, z)), z };
+                    globe.bend(in[0], in[1], in[2]);
                     float o[4];
                     for (int c = 0; c < 4; ++c) o[c] = in[0]*vp[c] + in[1]*vp[4+c] + in[2]*vp[8+c] + vp[12+c];
                     if (o[3] <= 0.0001f) return false;

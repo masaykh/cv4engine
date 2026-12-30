@@ -900,8 +900,15 @@ class Writer(object):
 
 TURN = [0.0]            # degrees the script turned the view about the upright axis
 def _turn():
-    if not TURN[0]: return ""
-    return "TURN\t%g\n" % TURN[0]
+    s = ""
+    # The original rolls the map up into a globe only once the world is known to be
+    # round: CvGame::getGlobeviewConfigurationParameters asks exactly this.
+    try:
+        g = L.GC[2]
+        if g.isCircumnavigated() or L.GC[0].getTeam(g.getActiveTeam()).isMapCentering(): s = "ROUND\t1\n"
+    except: pass
+    if TURN[0]: s += "TURN\t%g\n" % TURN[0]
+    return s
 
 class CyCamera(object):
     """The EXE's camera as far as scripts use it. Looking at a place is the

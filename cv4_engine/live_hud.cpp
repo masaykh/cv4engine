@@ -89,6 +89,7 @@ struct Hud {
     int look = 0, lookX = 0, lookY = 0;
     int far_ = 0; bool farOn = false;            /* FARVIEW: its count, and the view asked for */
     float turn = 0;                              /* degrees a script turned the view (CyCamera.SetBaseTurn) */
+    bool round = false;                          /* ROUND: the game knows the world is round (the far view may roll up) */
     bool noEscape = false;                       /* Escape leaves the screen open (setCloseOnEscape) */
     bool over = false;                           /* the screen is a window over the map */
     bool beside = false;                         /* map and interface stay in use around it */
@@ -1519,6 +1520,7 @@ void liveHudIngest(const char* text, size_t n)
         if (f[0] == "VIEW" && f.size() >= 2) { h->view.mask = atoi(f[1].c_str()); continue; }
         if (f[0] == "ICON" && f.size() >= 4) { (f[1] == "b" ? h->view.bonus : h->view.unit)[atoi(f[2].c_str())] = f[3]; continue; }
         if (f[0] == "YIELDS" && f.size() >= 2) { h->view.yields = f[1]; continue; }
+        if (f[0].compare(0, 5, "LAYER") == 0 && f[0].size() <= 6) { h->view.layer.push_back(f); continue; }
         if (f[0] == "SIGN" && f.size() >= 5) {
             h->signs.push_back({atoi(f[1].c_str()), atoi(f[2].c_str()), atoi(f[3].c_str()), f[4]});
             continue;
@@ -1529,6 +1531,7 @@ void liveHudIngest(const char* text, size_t n)
         }
         if (f[0] == "FARVIEW" && f.size() >= 3) { h->far_ = atoi(f[1].c_str()); h->farOn = f[2] == "1"; continue; }
         if (f[0] == "TURN" && f.size() >= 2) { h->turn = (float)atof(f[1].c_str()); continue; }
+        if (f[0] == "ROUND" && f.size() >= 2) { h->round = f[1] == "1"; continue; }
         if (f[0] == "QUIT") { h->quit = true; continue; }
         if (f[0] == "MOUSE") { h->mouse = true; continue; }
         if (f[0] == "HOVER") { h->hover = true; continue; }
@@ -2428,6 +2431,7 @@ void liveHudDrawYield(const CityPlot& p, float sx, float sy, float size)
 }
 
 float liveHudBaseTurn() { return current()->turn; }
+bool liveHudWorldRound() { return current()->round; }
 
 bool liveHudLook(int& x, int& y)
 {

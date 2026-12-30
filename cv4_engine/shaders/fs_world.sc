@@ -1,9 +1,11 @@
-$input v_color0, v_normal
+$input v_color0, v_normal, v_seam
 
 #include <bgfx_shader.sh>
+#include "globe_fs.sh"
 
 void main()
 {
+    GLOBE_SEAM();
     /* Single fixed light coming from above-front-right. Lambert + flat
      * ambient, no specular, no shadows. Enough to make the heightmap
      * read as 3D. */

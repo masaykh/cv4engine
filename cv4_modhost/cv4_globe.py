@@ -5,34 +5,22 @@
 # mod's main interface draws both from what these classes tell it
 # (CvMainInterface.updateGlobeviewButtons). Python 2.4.
 #
-# What there is comes from the DLL: CvGame::getGlobeLayers() (name, help text,
-# button style, number of options, needs the globe view, cities zoom) and
-# CvGameTextMgr::getGlobeLayerName() (the options' texts). Neither can be called
-# from a script, so their contents are repeated here; the strategy layer is the
-# EXE's own (GLOBE_LAYER_STRATEGY), last in the original's row.
+# What there is comes from the DLL, through the host (Cv4LiveInterface.h):
+# CvGame::getGlobeLayers() (name, help text, button style, number of options,
+# needs the far view, cities zoom), CvGameTextMgr::getGlobeLayerName() (the
+# options' texts) and CvPlayer::getGlobeLayerColors() (what a layer paints: a
+# colour for each plot and signs standing on plots). The strategy layer is the
+# EXE's own (GLOBE_LAYER_STRATEGY, -1), last in the original's row; the DLL only
+# knows its options' names.
 #
-# Shown on the map: the resource layer (with its choice of resources) and the
-# unit layer are the two icon views beside the minimap (cv4_hud_live.VIEW).
-# Culture, trade, religion and the strategy layer's drawing are not drawn yet.
+# Shown on the map by the engine (layer_overlay.cpp) from lines(): the signs in
+# both views, the plots' colours in the far view. The strategy layer's own
+# drawing (lines and signs the player puts on the map) is not there.
 
-# name, help text, button style, options, needs the far view, cities zoom
-#   options: a list of text keys, or 'religions'
-_DLL = (
-    ('UNITS', 'TXT_KEY_GLOBELAYER_UNITS', 'Button_HUDGlobeUnit_Style',
-     ['TXT_KEY_GLOBELAYER_UNITS_ALLMILITARY', 'TXT_KEY_GLOBELAYER_UNITS_TEAMMILITARY',
-      'TXT_KEY_GLOBELAYER_UNITS_ENEMY_TERRITORY_MILITARY', 'TXT_KEY_GLOBELAYER_UNITS_ENEMYMILITARY',
-      'TXT_KEY_GLOBELAYER_UNITS_DOMESTICS'], False, False),
-    ('RESOURCES', 'TXT_KEY_GLOBELAYER_RESOURCES', 'Button_HUDBtnResources_Style',
-     ['TXT_KEY_GLOBELAYER_RESOURCES_EVERYTHING', 'TXT_KEY_GLOBELAYER_RESOURCES_GENERAL',
-      'TXT_KEY_GLOBELAYER_RESOURCES_LUXURIES', 'TXT_KEY_GLOBELAYER_RESOURCES_FOOD'], False, False),
-    ('CULTURE', 'TXT_KEY_GLOBELAYER_CULTURE', 'Button_HUDGlobeCulture_Style', [], True, True),
-    ('TRADE', 'TXT_KEY_GLOBELAYER_TRADE', 'Button_HUDGlobeTrade_Style', [], True, True),
-    ('RELIGION', 'TXT_KEY_GLOBELAYER_RELIGION', 'Button_HUDGlobeReligion_Style', 'religions', True, True),
-    ('STRATEGY', 'TXT_KEY_GLOBELAYER_STRATEGY', 'Button_HUDGlobeStrategy_Style',
-     ['TXT_KEY_GLOBELAYER_STRATEGY_VIEW', 'TXT_KEY_GLOBELAYER_STRATEGY_NEW_LINE',
-      'TXT_KEY_GLOBELAYER_STRATEGY_NEW_SIGN', 'TXT_KEY_GLOBELAYER_STRATEGY_DELETE',
-      'TXT_KEY_GLOBELAYER_STRATEGY_DELETE_LINES'], True, False),
-)
+import time
+
+# The EXE's own layer: type, name, help text, button style, options, needs the far view, cities zoom
+_EXE = ((-1, 'STRATEGY', 'TXT_KEY_GLOBELAYER_STRATEGY', 'Button_HUDGlobeStrategy_Style', 5, True, False),)
 # The buttons beside the minimap in the near view that stand for a layer.
 ICONS = {'RESOURCES': 'ResourceIcons', 'UNITS': 'UnitIcons'}
 
@@ -51,48 +39,73 @@ def _text(key):
     except: pass
     return u""
 
+def _U():
+    import _cv4ui
+    return _cv4ui
+
 class CyGlobeLayer(object):
+    """row: type, name, help text, button style, options, needs the far view, cities zoom."""
     def __init__(self, row=None):
-        self.row = row; self.option = 0
+        self.row = row; self.option = 0; self.names = {}
     def __getattr__(self, n):
         if n.startswith('__'): raise AttributeError(n)
         return lambda *a: 0
     def isNone(self): return self.row is None
-    def getName(self): return self.row and self.row[0] or ""
-    def getButtonStyle(self): return self.row and self.row[2] or ""
-    def helpText(self): return self.row and _text(self.row[1]) or u""
+    def getType(self):
+        if self.row is None: return -2
+        return self.row[0]
+    def getName(self): return self.row and self.row[1] or ""
+    def getButtonStyle(self): return self.row and self.row[3] or ""
+    def helpText(self): return self.row and _text(self.row[2]) or u""
     def getNumOptions(self):
         if self.row is None: return 0
-        if self.row[3] == 'religions': return _C().CyGlobalContext().getNumReligionInfos()
-        return len(self.row[3])
+        return self.row[4]
     def getCurrentOption(self):
         if self.option >= self.getNumOptions(): self.option = 0
         return self.option
     def getOptionName(self, i):
         i = int(i)
         if not 0 <= i < self.getNumOptions(): return u""
-        if self.row[3] == 'religions': return _C().CyGlobalContext().getReligionInfo(i).getDescription()
-        return _text(self.row[3][i])
+        if i not in self.names:
+            try: self.names[i] = _U().globe_option(self.row[0], i)
+            except: self.names[i] = u""
+        return self.names[i]
+    def _religions(self):
+        try: return self.row[0] == int(_C().GlobeLayerTypes.GLOBE_LAYER_RELIGION)
+        except: return self.row[1] == 'RELIGION'
     def getOptionButton(self, i):
         i = int(i)
-        if self.row is not None and self.row[3] == 'religions' and 0 <= i < self.getNumOptions():
+        if self.row is not None and 0 <= i < self.getNumOptions() and self._religions():
             return _C().CyGlobalContext().getReligionInfo(i).getButton()
         return ""
-    def isGlobeviewRequired(self): return bool(self.row and self.row[4])
-    def shouldCitiesZoom(self): return bool(self.row and self.row[5])
+    def isGlobeviewRequired(self): return bool(self.row and self.row[5])
+    def shouldCitiesZoom(self): return bool(self.row and self.row[6])
     def needsPlayerFilter(self): return False
     def registerGlobeLayer(self): pass
 
 _NONE = CyGlobeLayer()
 
 def layers():
-    if not LAYERS: LAYERS.extend([CyGlobeLayer(r) for r in _DLL])
+    """The DLL's layers, then the EXE's own. Asked once there is a game."""
+    if not LAYERS:
+        rows = []
+        try:
+            for r in _U().globe_layers().split(u"\x02"):
+                f = r.split(u"\x03")
+                if len(f) >= 7: rows.append((int(f[0]), str(f[1]), str(f[2]), str(f[3]), int(f[4]), f[5] == u"1", f[6] == u"1"))
+        except:
+            import sys
+            if LOG[0]: LOG[0]("globe layers: %s" % str(sys.exc_info()[1])[:200])
+        if not rows: return [CyGlobeLayer(r) for r in _EXE]          # no game yet: ask again
+        LAYERS.extend([CyGlobeLayer(r) for r in rows + list(_EXE)])
+        if LOG[0]: LOG[0]("globe layers from the DLL: %s" % " ".join(["%s(%d)" % (l.getName(), l.getNumOptions()) for l in LAYERS]))
     return LAYERS
 
 def layer(i):
     try: i = int(i)
     except: return _NONE
-    if 0 <= i < len(layers()): return LAYERS[i]
+    l = layers()
+    if 0 <= i < len(l): return l[i]
     return _NONE
 
 def current(): return layer(CURRENT[0])
@@ -111,6 +124,7 @@ def _changed():
         name = current().getName()
         for k in ICONS.keys(): L.VIEW[ICONS[k]] = name == k
         L._view['at'] = -99.0; L._view['bonus'] = None
+        _paint['at'] = -99.0
         C = _C()
         C.CyInterface().setDirty(C.InterfaceDirtyBits.GlobeInfo_DIRTY_BIT, True)
         C.CyInterface().setDirty(C.InterfaceDirtyBits.GlobeLayer_DIRTY_BIT, True)
@@ -127,7 +141,7 @@ def set_current(i):
     if i == CURRENT[0]: return
     CURRENT[0] = i
     if LOG[0]: LOG[0]("globe layer %d %s" % (i, current().getName()))
-    if i >= 0 and LAYERS[i].isGlobeviewRequired():
+    if i >= 0 and current().isGlobeviewRequired():
         import cv4_saves, cv4_hud_live
         if not cv4_saves.FAR[0]: cv4_hud_live.far_view(True)
     _changed()
@@ -161,19 +175,91 @@ def widget(wt, d1):
     if wt == int(W.WIDGET_GLOBELAYER_OPTION): set_option(d1); return True
     return False
 
+HELP = 100004           # widget number that marks the help of a sign on the map (layer_overlay.cpp)
+
 def help(wt, d1):
-    """Help of a layer's button: the EXE's, not the DLL's. None: not ours."""
+    """Help of a layer's button: the EXE's, not the DLL's. Or of a sign of the
+    layer on the map: CvPlotIndicatorData.m_strHelpText. None: not ours."""
+    if wt == HELP: return sign_help(d1)
     if wt != int(_C().WidgetTypes.WIDGET_GLOBELAYER): return None
     return layer(d1).helpText()
 
 def shows_bonus(i):
     """The resource layer's choice, as CvPlayer::getResourceLayerColors():
-    everything; general (neither happy nor healthy); luxuries; food."""
+    everything; general (neither happy nor healthy); luxuries; food. Only used
+    when the DLL could not be asked (lines() gave nothing)."""
     l = current()
     if l.getName() != 'RESOURCES' or l.getCurrentOption() == 0: return True
     b = _C().CyGlobalContext().getBonusInfo(i)
     happy = b.getHappiness() != 0; healthy = b.getHealth() != 0
     return (not happy and not healthy, happy and not healthy, healthy and not happy)[l.option - 1]
+
+# ---- what the current layer paints -------------------------------------------
+# For the engine, among the lines about the map (cv4_ipc.h, "LAYER"). Asked from
+# the DLL again when the layer, its option, the turn or the player is another
+# one, and every few seconds while it shows (units move).
+# The serial is never one an earlier game of this engine used.
+_paint = {'key': None, 'at': -99.0, 'body': "", 'serial': int(time.time()) % 100000000, 'signs': 0}
+
+def _build(l):
+    C = _C(); g = C.CyGame(); m = C.CyMap()
+    import cv4_hud_live as L
+    raw = _U().globe_layer(l.getType(), l.getCurrentOption())
+    me = g.getActiveTeam(); gc = C.CyGlobalContext()
+    out = []; pictures = {}; n = -1
+    for r in raw.split(u"\n"):
+        f = r.split(u"\t")
+        if f[0] == u"C" and len(f) >= 5:
+            out.append("LAYERC\t%s\t%s\t%s\t%s\n" % (str(f[1]), str(f[2]), str(f[3]), str(f[4])))
+        elif f[0] == u"I" and len(f) >= 9:
+            n += 1
+            x = int(f[1]); y = int(f[2]); colour = str(f[3]); flags = int(f[5])
+            if x < 0 or y < 0: continue
+            if flags & 2:
+                # m_bTestEnemyVisibility (the "enemies in our land" choice): the EXE's test.
+                # Taken as: a unit we are at war with, on our own land. Its colour is meant
+                # to be red (the DLL sets one part of it three times).
+                p = m.plot(x, y); o = int(f[6])
+                if p.isNone() or p.getTeam() != me or o < 0: continue
+                t = gc.getPlayer(o).getTeam()
+                if t == me or not gc.getTeam(me).isAtWar(t): continue
+                colour = "ff0000"
+            t = L.texture(str(f[8]), "")
+            if t not in pictures:
+                pictures[t] = len(pictures)
+                out.append("LAYERT\t%d\t%s\n" % (pictures[t], t))
+            out.append("LAYERI\t%d\t%d\t%d\t%s\t%s\t%d\n" % (n, x, y, colour, str(f[4]), pictures[t]))
+    _paint['signs'] = n + 1
+    return "".join(out)
+
+def lines():
+    """'' when no layer of the DLL is chosen, or when it could not be asked."""
+    l = current()
+    if l.isNone() or l.getType() < 0:
+        _paint['key'] = None; _paint['body'] = ""
+        return ""
+    C = _C(); g = C.CyGame()
+    key = (l.getName(), l.getCurrentOption(), g.getGameTurn(), g.getActivePlayer())
+    now = time.time()
+    if key != _paint['key'] or abs(now - _paint['at']) > 3:
+        _paint['at'] = now
+        try: body = _build(l)
+        except:
+            import sys
+            if LOG[0]: LOG[0]("globe layer %s: %s" % (l.getName(), str(sys.exc_info()[1])[:200]))
+            _paint['key'] = None; _paint['body'] = ""
+            return ""
+        if body != _paint['body'] or key[:2] != (_paint['key'] or ())[:2]:
+            _paint['serial'] += 1
+            if LOG[0] and key != _paint['key']:
+                LOG[0]("globe layer %s option %d paints %d signs, %d bytes" % (key[0], key[1], _paint['signs'], len(body)))
+        _paint['key'] = key; _paint['body'] = body
+    return "LAYER\t%d\t%s\t%d\n%s" % (_paint['serial'], l.getName(), l.getCurrentOption(), _paint['body'])
+
+def sign_help(n):
+    """The help text of a sign of the current layer (CvPlotIndicatorData.m_strHelpText)."""
+    try: return _U().globe_help(int(n))
+    except: return u""
 
 class CyGlobeLayerManager(object):
     def __getattr__(self, n):

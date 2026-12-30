@@ -7,6 +7,7 @@
  * Our world uses 1.0 per plot, retail uses 180. Camera distances here are in
  * plots; multiply by kUnitsPerPlot to compare with a retail number. */
 #pragma once
+#include <algorithm>
 #include <bx/math.h>
 #include <math.h>
 
@@ -84,5 +85,76 @@ inline float cityBarOffset(float distPlots)
         { 700.0f, 90.0f }, { 5000.0f, 35.0f }, { 5001.0f, 35.0f }, { 5002.0f, 35.0f } };
     return zoomKeys(key, distPlots);
 }
+
+/* The globe of the far view. From 6400 units out (DF_GLOBE_MORPH, CIV4DetailManager.xml) the
+ * original rolls a map that wraps one way into part of a barrel: its code at 0x4519f0 (maps
+ * that wrap east-west) and 0x4510e0 (north-south), with the strength 0.43 * the fader (0x46baf0).
+ *   across the wrap:   the map's width W covers the angle 2 pi m of a circle of radius R = W / (2 pi m)
+ *   along the other:   an arc of 0.7 pi m in all, of radius H / (0.7 pi m), bulging outwards in the
+ *                      middle, made smaller where the bulge would pass R * f (0x4526d0, 0x4507e0)
+ *   heights:           along the surface's normal
+ * and the barrel touches the flat map at the point looked at, so that point stays where it is
+ * (the original moves its camera instead, 0x4675d0: the same picture).
+ * Positions are in plots, the map centred on the origin. The same sums are in shaders/globe.sh. */
+struct Globe
+{
+    /* [0] x: 0 flat, 1 rolled about the north-south line, 2 about the east-west line; y: 1/R; z: R; w: the arc's radius
+     * [1] x: arc angle per plot, y: cos and z: sin of half the arc, w: half the arc
+     * [2] xy: half the map's size, across and along
+     * [3] where the point looked at lies on the barrel
+     * [4..6] east, up and north there; w of them: the point looked at, on the flat map */
+    float u[7][4] = {};
+
+    bool on() const { return u[0][0] > 0.5f; }
+
+    /* Height included; `across` is counted from the map's edge. */
+    void surface(float across, float h, float along, float out[3]) const
+    {
+        const float a = across * u[0][1], b = along * u[1][0] - u[1][3];
+        const float sa = sinf(a), ca = cosf(a), sb = sinf(b), cb = cosf(b), half = sinf(0.5f * a);
+        const float dr = u[0][3] * (cb - u[1][1]) + h * cb;
+        out[0] = (u[0][2] + dr) * sa;
+        out[1] = dr * ca - 2.0f * u[0][2] * half * half;
+        out[2] = u[0][3] * (sb + u[1][2]) + h * sb;
+    }
+
+    /* m: 0.43 * DF_GLOBE_MORPH; the map's size; the point looked at; which way the map wraps. */
+    void set(float m, float mapW, float mapH, float lookX, float lookZ, bool wrapsNorthSouth)
+    {
+        *this = Globe();
+        if (m <= 1e-5f || mapW <= 0.0f || mapH <= 0.0f) return;
+        const float W = wrapsNorthSouth ? mapH : mapW, H = wrapsNorthSouth ? mapW : mapH;
+        const float fx = wrapsNorthSouth ? lookZ : lookX, fz = wrapsNorthSouth ? lookX : lookZ;
+        const float R = W / (2.0f * kPi * m), k = 0.7f * kPi * m;
+        const float f = std::max(0.1f, std::min(2.0f, 0.209424f - 0.005584f * (W / H - 1.0f)));
+        const float bulge = H / k * (1.0f - cosf(0.5f * k));
+        const float s = std::max(0.01f, std::min(1.0f, R * f / bulge));
+        u[0][0] = wrapsNorthSouth ? 2.0f : 1.0f; u[0][1] = 1.0f / R; u[0][2] = R; u[0][3] = s * H / k;
+        u[1][0] = k / H; u[1][1] = cosf(0.5f * k); u[1][2] = sinf(0.5f * k); u[1][3] = 0.5f * k;
+        u[2][0] = 0.5f * W; u[2][1] = 0.5f * H;
+        surface(fx + 0.5f * W, 0.0f, fz + 0.5f * H, u[3]);
+        const float a = (fx + 0.5f * W) / R, b = (fz + 0.5f * H) * k / H - 0.5f * k;
+        const float sa = sinf(a), ca = cosf(a), sb = sinf(b), cb = cosf(b);
+        const float east[3] = { ca, -sa, 0.0f }, up[3] = { cb * sa, cb * ca, sb }, north[3] = { -sb * sa, -sb * ca, cb };
+        for (int i = 0; i < 3; ++i) { u[4][i] = east[i]; u[5][i] = up[i]; u[6][i] = north[i]; }
+        u[4][3] = fx; u[5][3] = 0.0f; u[6][3] = fz;
+    }
+
+    /* A place of the flat world, on the barrel. The world goes round: the place is taken in
+     * the copy of the world that is nearest to the point looked at. */
+    void bend(float& x, float& y, float& z) const
+    {
+        if (!on()) return;
+        const bool turned = u[0][0] > 1.5f;
+        float g[3];
+        const float wide = 2.0f * u[2][0], rel = (turned ? z : x) - u[4][3];
+        surface(rel - wide * floorf(rel / wide + 0.5f) + u[4][3] + u[2][0], y, (turned ? x : z) + u[2][1], g);
+        for (int i = 0; i < 3; ++i) g[i] -= u[3][i];
+        const float e = u[4][3] + g[0] * u[4][0] + g[1] * u[4][1] + g[2] * u[4][2];
+        const float n = u[6][3] + g[0] * u[6][0] + g[1] * u[6][1] + g[2] * u[6][2];
+        y = g[0] * u[5][0] + g[1] * u[5][1] + g[2] * u[5][2];
+        x = turned ? n : e; z = turned ? e : n;
+    }
+};
 
 } // namespace cv4engine

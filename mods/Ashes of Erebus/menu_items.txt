@@ -1,0 +1,5 @@
+# Entries a mod adds to the main menu, one per line, tab separated:
+#   id   label or TXT_KEY   module   function   arguments (Python, optional)
+# A mod can bring its own list: Cv4MenuItems.txt in the mod folder. This one is
+# for Ashes of Erebus, which has none.
+halloffame	Hall of Fame	CvScreensInterface	showHallOfFame	(False,)

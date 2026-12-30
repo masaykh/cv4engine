@@ -317,6 +317,7 @@ struct RawArt
     std::vector<uint8_t> variants[16];
     std::vector<std::string> tiles[16];     /* features that tile on plot corners */
     bool played = false;                    /* features: <bAnimated> and no tile art */
+    bool symbol = false;                    /* features: one model on the plot (no tile art, not river art) */
 };
 
 static std::map<std::string, RawArt> readBonusArtDefs(const pugi::xml_document& doc)
@@ -359,6 +360,7 @@ static std::map<std::string, RawArt> readFeatureArtDefs(const pugi::xml_document
         if (first) a.nif = first.child_value("ModelFile");
         if (a.nif.empty()) a.nif = n.child_value("Model");
         a.played = atoi(n.child_value("bAnimated")) != 0 && !strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_NONE");
+        a.symbol = !strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_NONE") && atoi(n.child_value("bRiverArt")) == 0;
         /* Ice: a piece for every set of plots round a corner that have it. */
         if (!strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_HALF_TILING")) {
             for (pugi::xml_node p : pieces.children("FeatureArtPiece")) {
@@ -639,10 +641,16 @@ bool ArtDb::load()
     /* Animated features the plain model drawing cannot show: shapes that turn to
      * the camera, or no shapes at all. The effect player takes them. */
     mFeatureEffects.clear();
+    mFeatureSymbol.assign(mFeatures.size(), 0);
+    std::vector<uint8_t> featureStill(mFeatures.size(), 0);
     for (size_t i = 0; i < featInfos.size() && i < mFeatures.size(); ++i) {
         auto raw = featArt.find(featInfos[i].artDefTag);
         ArtInfo& f = mFeatures[i];
-        if (raw == featArt.end() || !raw->second.played || f.nif.empty() || !f.shaderNif.empty()) continue;
+        if (raw != featArt.end()) { mFeatureSymbol[i] = raw->second.symbol; featureStill[i] = raw->second.symbol && !raw->second.played; }
+        /* One that is not animated is shown the same way, standing still, if it is
+         * all see-through shapes turned to the camera (blessed lands). */
+        const bool still = featureStill[i] != 0;
+        if (raw == featArt.end() || !(raw->second.played || still) || f.nif.empty() || !f.shaderNif.empty()) continue;
         /* A solid body (a ruin with smoke over it) stays a lit model. */
         bool turns = false, shapes = false, solid = false;
         try {
@@ -659,8 +667,9 @@ bool ArtDb::load()
             }
         } catch (...) { continue; }
         if (shapes && (!turns || solid)) continue;
+        if (still && !shapes) continue;
         EffectArt a;
-        a.nif = f.nif; a.scale = f.fScale > 0 ? f.fScale : 1.0f;
+        a.nif = f.nif; a.scale = f.fScale > 0 ? f.fScale : 1.0f; a.still = still;
         mFeatureEffects[(int)i] = a;
         fprintf(stderr, "[artdb] feature %s is played as an effect (%s)\n", featInfos[i].type.c_str(), turns ? "faces the camera" : "no shapes");
         f.nif.clear();
@@ -678,6 +687,7 @@ bool ArtDb::load()
                 a.nif = !mFeatures[i].shaderNif.empty() ? mFeatures[i].shaderNif : mFeatures[i].nif;
                 if (mFeatureEffects.count((int)i)) a.nif = mFeatureEffects[(int)i].nif;
                 a.scale = mFeatures[i].fScale > 0 ? mFeatures[i].fScale : 1.0f;
+                a.still = featureStill[i] != 0;
                 if (!a.nif.empty()) mPlotEffects[type] = a;
                 break;
             }

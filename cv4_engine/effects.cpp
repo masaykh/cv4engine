@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -105,7 +106,10 @@ const float kPlot = kUnitsPerPlot;
 const float kLongest = 5.0f;            /* seconds; some effects loop for ever */
 const size_t kMostParticles = 160;      /* per system */
 const size_t kMostLive = 160;
-const size_t kMostHeld = 600;
+const size_t kLargeShape = 200;         /* vertices */
+const size_t kMostLarge = 250000;       /* vertices of large shapes in one frame; the frame has room for 700000 of everything */
+const size_t kMostHeld = 1500;         /* a far view of a land all mist or haunted holds some 500; what gives
+                                        * out first is the frame's room for vertices, see flush() in draw() */
 
 inline bool fine(float f) { return f == f && fabsf(f) < 1e30f; }
 inline Vector3 mix(const Vector3& a, const Vector3& b, float u) { return a + (b - a) * u; }
@@ -211,6 +215,7 @@ struct Paint {
 
 struct Mesh {
     int bone = 0;
+    bool turned = false;               /* under a node that faces the camera */
     Paint paint;
     std::vector<Vector3> pos;
     std::vector<TexCoord> uv, uv2;
@@ -576,9 +581,10 @@ struct EffectModel {
         if (!d || d->GetVertices().empty()) return;
         std::string low = g->GetName();
         for (char& c : low) c = (char)tolower((unsigned char)c);
-        if (low.find("shadow") != std::string::npos) return;
+        if (low.find("shadow") != std::string::npos && !shadows) return;
         Mesh m;
         m.bone = bone;
+        for (int b = bone; b >= 0; b = bones[(size_t)b].parent) m.turned |= bones[(size_t)b].billboard >= 0;
         paint(m.paint, props, g->GetName(), nif, find);
         m.pos = d->GetVertices();
         if (d->GetUVSetCount() > 0) {
@@ -637,7 +643,7 @@ struct EffectModel {
         }
         meshes.push_back(std::move(m));
     }
-    bool own = false, particlesOnly = false;
+    bool own = false, particlesOnly = false, shadows = false;
     std::vector<std::string> anchors;
     /* The nodes nearest above everything shown whose place the unit's skeleton
      * can tell: named, the only one of that name, and not turned to the camera. */
@@ -797,7 +803,7 @@ struct EffectModel {
         std::vector<NiObjectRef> all = ReadNifList(a.nif);
         const NifRelease release(all);
         if (all.empty()) return false;
-        own = a.own; particlesOnly = a.particles;
+        own = a.own; particlesOnly = a.particles; shadows = a.shadows;
         const std::string& clip = a.kf.empty() ? a.gate : a.kf;
         if (!clip.empty()) try {
             if (NiControllerSequenceRef q = DynamicCast<NiControllerSequence>(ReadNifTree(clip))) {
@@ -895,6 +901,9 @@ struct Effects::Live {
     std::vector<Run> runs;
     std::vector<Matrix44> bones;
     bool held = false, seen = false, fresh = false;
+    float light = 1.0f;                /* held ones: dimmed where the player does not see the plot now */
+    bool lean = false;                 /* this frame: without its large shapes, see draw() */
+    float depth = 0;
     std::vector<Matrix44> nodes;       /* of a unit's own model */
     const std::vector<Matrix44>* placedNodes() const { return model->own ? &nodes : nullptr; }
     /* missiles */
@@ -925,7 +934,8 @@ float Effects::random()
 
 EffectModel* Effects::model(const EffectArt& a)
 {
-    const std::string name = (a.particles ? a.nif + "#particles" : a.own ? a.nif + "#own" : a.nif) + (a.gate.empty() ? "" : "#" + a.gate);
+    const std::string name = (a.particles ? a.nif + "#particles" : a.own ? a.nif + "#own" : a.nif) + (a.gate.empty() ? "" : "#" + a.gate)
+                           + (a.shadows ? "#shadows" : "");
     auto it = mModels.find(name);
     if (it != mModels.end()) return it->second.get();
     std::unique_ptr<EffectModel> m(new EffectModel);
@@ -1002,14 +1012,14 @@ const std::vector<std::string>* Effects::nodesOf(const EffectArt& a)
     return m ? &m->anchors : nullptr;
 }
 
-void Effects::hold(const std::string& key, const EffectArt& a, const EffectPlace& at, const std::vector<const EffectPlace*>* nodes)
+void Effects::hold(const std::string& key, const EffectArt& a, const EffectPlace& at, const std::vector<const EffectPlace*>* nodes, float light)
 {
     auto it = mHeld.find(key);
     Live* l = it == mHeld.end() ? nullptr : it->second;
     if (!l) {
-        if (mHeld.size() >= kMostHeld) return;
         EffectModel* m = model(a);
         if (!m) return;
+        if (mHeld.size() >= kMostHeld) { ++mRefusing; return; }
         std::unique_ptr<Live> n(new Live);
         l = n.get();
         l->model = m; l->art = &a; l->over = 1e9f; l->held = l->fresh = true;
@@ -1018,6 +1028,7 @@ void Effects::hold(const std::string& key, const EffectArt& a, const EffectPlace
         mHeld[key] = l;
     }
     l->seen = true;
+    l->light = light;
     l->root = matrixOf(at, a.own ? 1.0f : a.scale);
     if (nodes) {
         l->nodes.resize(l->model->anchors.size(), l->root);
@@ -1040,6 +1051,8 @@ void Effects::follow(const std::string& key, const EffectPlace& at)
 void Effects::update(float dt)
 {
     dt = std::min(dt, 0.1f);
+    if (mRefusing && !mRefused) fprintf(stderr, "[fx] more effects to hold than the %zu there is room for: %zu left out\n", kMostHeld, mRefusing);
+    mRefused = mRefusing; mRefusing = 0;
     std::vector<std::pair<std::string, EffectPlace>> hits;
     for (auto it = mHeld.begin(); it != mHeld.end(); ) {
         if (it->second->seen) { it->second->seen = false; ++it; continue; }
@@ -1050,8 +1063,8 @@ void Effects::update(float dt)
         Live& l = *ptr;
         const float rate = l.flies ? 1.0f : l.art->rate > 0 ? l.art->rate : 1.0f;
         /* A new one that stays has been burning for a while already. */
-        for (int pass = l.fresh ? 16 : 1; pass > 0; --pass) {
-        const float d = pass > 1 ? 0.1f : dt * rate;
+        for (int pass = l.fresh && !l.art->still ? 16 : 1; pass > 0; --pass) {
+        const float d = l.art->still ? 0.0f : pass > 1 ? 0.1f : dt * rate;
         l.fresh = false;
         l.t += d;
         if (l.flies && !l.landed) {
@@ -1144,8 +1157,10 @@ void Effects::update(float dt)
 
 void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const float* view)
 {
-    mParticles = 0;
+    mParticles = 0; mVertices = 0;
     if (mLive.empty()) return;
+    static const bool audit = getenv("CV4_FX_AUDIT") != nullptr;
+    const auto began = std::chrono::steady_clock::now();
     if (!bgfx::isValid(mWhite)) {
         const uint32_t w = 0xffffffffu;
         mWhite = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(&w, 4));
@@ -1180,13 +1195,14 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
         }
         ix.swap(out);
     };
-    auto flush = [&](const Paint& p, float t, bool drape = false, float base = 0.0f) {
+    auto flush = [&](const Paint& p, float t, bool drape = false, float base = 0.0f, bool upright = false) {
         /* The shader adds the ground under each vertex. Large flat shapes need
-         * more points to follow it. */
+         * more points to follow it; a sheet that stands facing the camera does not. */
         if (drape) {
-            for (int i = ix.size() <= 3 * 32 ? 3 : ix.size() <= 3 * 200 ? 1 : 0; i > 0; --i) finer();
+            if (!upright) for (int i = ix.size() <= 3 * 32 ? 3 : ix.size() <= 3 * 200 ? 1 : 0; i > 0; --i) finer();
             for (GV& g : v) g.y -= base;
         }
+        mVertices += v.size();
         const uint32_t nv = (uint32_t)v.size(), ni = (uint32_t)ix.size();
         const bgfx::VertexLayout& nl = NifModel::vertexLayout();
         if (nv && ni && bgfx::getAvailTransientVertexBuffer(nv, nl) == nv && bgfx::getAvailTransientIndexBuffer(ni, true) == ni) {
@@ -1207,7 +1223,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
             if (drape) { g.conform = true; g.pull = 0.05f; }
             NifModel::bindGround(g);
             bgfx::submit(NifModel::view(), prog);
-        }
+        } else if (nv && ni) ++mUndrawn;
         v.clear(); ix.clear();
     };
     auto shade = [](const Paint& p, float t) {
@@ -1216,12 +1232,31 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
         if (p.alpha.on()) c.a = p.alpha.at(t);
         return c; };
 
+    /* From the farthest to the nearest, as see-through things must be drawn. And
+     * a whole land of haunted woods seen from far up is more than a frame has room
+     * for (every dead tree is built anew each frame): then the farthest are drawn
+     * without their large shapes, and keep their sheets and glows. */
+    std::vector<Live*> order;
+    order.reserve(mLive.size());
     for (auto& ptr : mLive) {
         Live& l = *ptr;
+        l.depth = fabsf(l.root[3][0] / kPlot * view[2] + l.root[3][2] / kPlot * view[6] + l.root[3][1] / kPlot * view[10] + view[14]);
+        order.push_back(&l);
+    }
+    std::stable_sort(order.begin(), order.end(), [](const Live* a, const Live* b) { return a->depth > b->depth; });
+    size_t large = 0;
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        size_t mine = 0;
+        for (const Mesh& me : (*it)->model->meshes) if (me.pos.size() > kLargeShape) mine += me.pos.size();
+        (*it)->lean = mine && large + mine > kMostLarge;
+        if (!(*it)->lean) large += mine;
+    }
+    for (Live* lp : order) {
+        Live& l = *lp;
         const EffectModel& m = *l.model;
         m.pose(l.t, l.root, face, l.bones, l.placedNodes());
         if (l.t <= l.over) for (const Mesh& me : m.meshes) {
-            if (!m.visible(me.bone, l.t)) continue;
+            if (!m.visible(me.bone, l.t) || (l.lean && me.pos.size() > kLargeShape)) continue;
             const Color4 c = shade(me.paint, l.t);
             if (me.paint.blend && c.a < 0.004f) continue;
             const Matrix44& w = l.bones[(size_t)me.bone];
@@ -1243,6 +1278,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
                     q = Color4(std::min(1.f, e.r + 0.9f * k.r), std::min(1.f, e.g + 0.9f * k.g), std::min(1.f, e.b + 0.9f * k.b), k.a);
                 }
                 else if (i < me.col.size()) { q.r *= me.col[i].r; q.g *= me.col[i].g; q.b *= me.col[i].b; q.a *= me.col[i].a; }
+                q.r *= l.light; q.g *= l.light; q.b *= l.light;
                 float tu = i < me.uv.size() ? me.uv[i].u : 0, tv = i < me.uv.size() ? me.uv[i].v : 0;
                 moved(uv[0], tu, tv);
                 put(placed(w, p), q, tu, tv);
@@ -1253,7 +1289,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
                 }
             }
             for (uint16_t i : me.idx) ix.push_back(i);
-            flush(me.paint, l.t, l.art->drape && !NifModel::picture(), l.root[3][2] / kPlot);
+            flush(me.paint, l.t, l.art->drape && !NifModel::picture(), l.root[3][2] / kPlot, me.turned);
         }
         for (size_t i = 0; i < l.runs.size(); ++i) {
             const System& s = m.systems[i];
@@ -1267,6 +1303,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
                 if (s.fade > 0 && p.life - p.age < s.fade) r *= std::max(0.0f, p.life - p.age) / s.fade;
                 Color4 c = s.colours.empty() ? s.colour : sample(s.colours, p.age / p.life);
                 c.a *= base.a;
+                c.r *= l.light; c.g *= l.light; c.b *= l.light;
                 const Vector3 o = s.world ? p.p : placed(home, p.p);
                 const float cs = cosf(p.angle) * r, sn = sinf(p.angle) * r;
                 const Vector3 a = right * cs + up * sn, b = up * cs - right * sn;
@@ -1278,6 +1315,16 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
             flush(s.paint, l.t);
         }
     }
+    if (mUndrawn && !mToldUndrawn) {
+        mToldUndrawn = true;
+        fprintf(stderr, "[fx] no room left in this frame for %zu shapes of %zu effects (%zu vertices drawn): some are missing\n",
+                mUndrawn, mLive.size(), mVertices);
+    }
+    mUndrawn = 0;
+    static int frames = 0;
+    if (audit && (++frames == 5 || frames % 300 == 0))
+        fprintf(stderr, "[fx-audit] frame %d: %zu playing (%zu held), %zu particles, %zu vertices, %.2f ms to draw\n", frames, mLive.size(),
+                mHeld.size(), mParticles, mVertices, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
 }
 
 } // namespace cv4engine

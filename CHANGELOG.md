@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.2.1
+
+**New**
+
+- The map is a stack of layers, and a mod's own plot data is one more layer in it: the
+  plot effects of *Ashes of Erebus* are the first. Which effect is drawn on the ground,
+  standing on its plot or over the units, with what model or effect, and what it hides
+  on its plot, is said in a file, not in the program. A mod has nothing to change for
+  it. What is special about one mod now lives in `mods\<its folder>` beside the
+  program. See [MAP_LAYERS.md](https://github.com/masaykh/cv4engine/blob/main/docs/MAP_LAYERS.md). ([#37](https://github.com/masaykh/cv4engine/issues/37))
+- The globe: far out, a map that wraps east to west (or north to south) rolls up, with
+  stars behind it and the clouds' shadows on it, once the game knows the world is
+  round, as in the original. A click on it centres the view there. ([#20](https://github.com/masaykh/cv4engine/issues/20))
+- The layers of the far view draw what the mod's rules say: units, resources, culture,
+  trade and religion, as colours over the land and signs on the plots, with the
+  choices of each layer (food, luxuries, ...). The resource and unit signs of the near
+  view are the same ones. The strategy layer can only be chosen so far. ([#20](https://github.com/masaykh/cv4engine/issues/20))
+- The view can be turned with the mod's keys (*Ashes of Erebus*: Ctrl+Left and
+  Ctrl+Right by an eighth, Shift+Left and Shift+Right by a little). Zooming out stops
+  where the original stops.
+- A sleeping or fortified group shows the white light beside its flag.
+
+**Fixed**
+
+- Parts of a model that should turn to the camera did not: the cloud of the Wandering
+  Castle of the Eternal Blizzard was a pale band of flat sheets, the glow of Sirona's
+  Beacon a few stripes. ([#24](https://github.com/masaykh/cv4engine/issues/24))
+- A plot effect replaces the plot's own feature (scrub, oasis) instead of standing in
+  it; effects are dimmed on land that is known but not in sight; storms and blizzards
+  have their shadow on the ground; a screen full of effects no longer loses some.
+  ([#31](https://github.com/masaykh/cv4engine/issues/31))
+- The scroll bars of the city screen's lists were not drawn. ([#19](https://github.com/masaykh/cv4engine/issues/19))
+- The options window in a game: the same size on every tab, Restore Defaults and Exit
+  side by side, the sound tab with upright sliders as in the original. ([#36](https://github.com/masaykh/cv4engine/issues/36))
+- The globe button beside the small map said that the globe view is not there. ([#20](https://github.com/masaykh/cv4engine/issues/20))
+- Trait screen: a name meant for the program was printed over the list. ([#3](https://github.com/masaykh/cv4engine/issues/3))
+
+**Known**
+
+- Spinning the globe with the arrow keys or by dragging has not been tried much; the
+  globe has no ice caps and no light of its own yet.
+- Whether flames, mist and sandstorm look as in the original is still open: pictures
+  of them from the original game are welcome. ([#31](https://github.com/masaykh/cv4engine/issues/31))
+
 ## 0.2.0
 
 Most of this release answers the reports on GitHub; each line names its issue. Thank you for them.

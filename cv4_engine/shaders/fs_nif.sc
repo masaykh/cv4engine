@@ -1,6 +1,7 @@
-$input v_normal, v_color0, v_texcoord0, v_fogUv
+$input v_normal, v_color0, v_texcoord0, v_fogUv, v_seam
 
 #include <bgfx_shader.sh>
+#include "globe_fs.sh"
 
 SAMPLER2D(s_texColor, 0);
 SAMPLER2D(s_team, 2);
@@ -17,6 +18,7 @@ uniform vec4 u_ground;   /* z: 0 = sunlit prop, 1 = unit, 2 = unlit. w: 1 = unde
 
 void main()
 {
+    GLOBE_SEAM();
     vec4 tex = texture2D(s_texColor, v_texcoord0);
     if (u_material.w > 1.5) {
         /* A dark map changes the colour only; how solid it is comes from the base. */

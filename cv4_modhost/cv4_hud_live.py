@@ -1352,21 +1352,26 @@ def view_lines():
     for b in ('Grid', 'Yields', 'ResourceIcons', 'UnitIcons', 'BareMap'):
         if VIEW[b]: mask |= bit
         bit *= 2
-    if not mask: return ""
-    s = "VIEW\t%d\n" % mask
-    if VIEW['ResourceIcons']:
+    # What the chosen layer of the far view paints, as the DLL says it (cv4_globe.lines()):
+    # then the engine shows the DLL's signs and not its own resource and unit icons.
+    import cv4_globe
+    layer = cv4_globe.lines()
+    if layer: mask &= ~12
+    if not mask: return layer
+    s = layer + "VIEW\t%d\n" % mask
+    if mask & 4:
         if _view['bonus'] is None:
             g = GC[0]
             import cv4_globe
             _view['bonus'] = "".join(["ICON\tb\t%d\t%s\n" % (i, texture(g.getBonusInfo(i).getButton(), ""))
                                       for i in xrange(g.getNumBonusInfos()) if cv4_globe.shows_bonus(i)])
         s += _view['bonus']
-    if VIEW['Yields'] or VIEW['UnitIcons']:
+    if mask & 10:
         # Worked out anew now and then, not with every change of the interface.
         if abs(time.time() - _view['at']) > 3:
             _view['yields'] = _view['units'] = ""
             if VIEW['Yields']: _view['yields'] = _yields()
-            if VIEW['UnitIcons']: _view['units'] = _unit_icons()
+            if mask & 8: _view['units'] = _unit_icons()
             _view['at'] = time.time()
         s += _view['yields'] + _view['units']
     return s
@@ -1436,7 +1441,7 @@ def command(verb, a, b, c, d):
             elif a == cv4_options.HELP: help_text(d, cv4_options.help(b, c))
             else:
                 import cv4_globe
-                t = cv4_globe.help(a, b)
+                t = cv4_globe.help(a, b)          # a layer's button, or a sign of the layer on the map
                 if t is None: t = U.help(a, b, c)
                 help_text(d, t)
         elif verb == 'menu' and _wb_page(): pass

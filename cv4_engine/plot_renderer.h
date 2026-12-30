@@ -27,8 +27,15 @@ struct PlotList
     std::vector<Plot> plots;
     std::map<int, std::string> improvements, bonuses;     /* index -> XML type */
     std::map<int, Owner> owners;                          /* -1 = unclaimed land */
-    std::map<int, std::string> effects;                   /* index -> PLOT_EFFECT_X */
-    std::vector<std::pair<int, int>> effectPlots;         /* plot, effect index */
+    /* A layer of the mod's own plot data (map_layers.h): its values' names, and what
+     * each revealed plot has. The plot effects of Ashes of Erebus are one. */
+    struct Layer {
+        std::string name;
+        std::map<int, std::string> types;                 /* value -> PLOT_EFFECT_X */
+        std::vector<std::pair<int, int>> plots;           /* plot, value */
+    };
+    std::vector<Layer> layers;
+    Layer& layer(int index) { if ((size_t)index >= layers.size()) layers.resize((size_t)index + 1); return layers[(size_t)index]; }
     std::vector<int> enemies;                             /* plots where an enemy stands on the player's land */
 };
 PlotList parsePlots(const char* text, size_t len);
@@ -62,6 +69,13 @@ public:
     /* Plot effects (a mod's flames, mists, haunted lands) of the plots the last
      * update() saw: each plays its feature's model for as long as this is called. */
     void holdEffects(Effects& fx, ArtDb& art, const TerrainHeight& ground);
+    /* True where a plot effect's model stands in for the plot's own feature model
+     * (CvPlot::updateFeatureSymbol of the mod's DLL: one symbol per plot, and the
+     * effect's wins). Tile art such as trees is not a symbol and stays. */
+    bool hidesFeature(int plot) const { return plot >= 0 && (size_t)plot < mEffectPlot.size() && mEffectPlot[(size_t)plot]; }
+    /* How bright effects are on plots explored but not in sight now: the fog's
+     * value while it is on, else 1. */
+    float unseenLight = 1.0f;
 
     /* True when the layout already shows it, so the fixed model must not. */
     bool showsImprovement(int plot) const { return plot < (int)mShown.size() && (mShown[(size_t)plot] & 1); }
@@ -90,7 +104,10 @@ private:
     bool                            mAnyTiling = false;
     size_t                          mTileMap = 0;
     int                             mTileFrame = 0;
-    struct EffectAt { int plot; float x, z; const std::string* type; const EffectArt* art = nullptr; };
+    struct EffectAt { int plot; float x, z; const std::string* type; const EffectArt* art = nullptr; bool unseen = false;
+                      int band = 1; float lift = 0; };       /* band: LayerValue::Band; lift: plots above the ground */
+    std::map<std::string, EffectArt> mLayerArt;              /* a layer value's own model, by "file|scale" */
+    std::vector<uint8_t>            mEffectPlot; /* by plot: has an effect with a model */
     std::vector<EffectAt>           mEffects;   /* in view */
     std::vector<EffectAt>           mEnemies;   /* in view; no type */
     int mFrame = 0;

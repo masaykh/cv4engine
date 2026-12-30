@@ -1,6 +1,7 @@
-$input v_normal, v_color1, v_color2, v_color3, v_texcoord0, v_texcoord1, v_fogUv
+$input v_normal, v_color1, v_color2, v_color3, v_texcoord0, v_texcoord1, v_fogUv, v_seam
 
 #include <bgfx_shader.sh>
+#include "globe_fs.sh"
 
 /* Civ4 mask-piece terrain blend.
  *
@@ -97,6 +98,7 @@ vec3 overlayRaised(vec3 ground, float piece255, int t, vec2 muv, vec2 wuv)
 
 void main()
 {
+    GLOBE_SEAM();
     int t0 = int(floor(v_color1.x * 255.0 + 0.5));   /* NW */
     int t1 = int(floor(v_color1.y * 255.0 + 0.5));   /* NE */
     int t2 = int(floor(v_color1.z * 255.0 + 0.5));   /* SE */

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!-- The layers of the map, lowest first. Each is drawn over the ones before it.
+     These are the original's; a mod adds its own in mods/<its folder>/map_layers.xml
+     (or brings Cv4MapLayers.xml itself). See docs/MAP_LAYERS.md. -->
+<MapLayers>
+    <Layer name="TERRAIN"      order="0"/>
+    <Layer name="GROUND"       order="100"/>
+    <Layer name="RIVERS"       order="200"/>
+    <Layer name="ROUTES"       order="300"/>
+    <Layer name="FEATURES"     order="400"/>
+    <Layer name="IMPROVEMENTS" order="500"/>
+    <Layer name="RESOURCES"    order="600"/>
+    <Layer name="CITIES"       order="700"/>
+    <Layer name="UNITS"        order="800"/>
+    <Layer name="SIGNS"        order="900"/>
+</MapLayers>

@@ -1,4 +1,5 @@
 #include "plot_renderer.h"
+#include "map_layers.h"
 #include "asset_roots.h"
 #include "nif_release.h"
 #include <niflib.h>
@@ -35,15 +36,24 @@ PlotList parsePlots(const char* text, size_t len)
         } else if (kind == "O") {
             int i; PlotList::Owner o;
             if (f >> i >> o.era >> o.style) out.owners[i] = o;
-        } else if (kind == "E") {
+        } else if (kind == "L") {
             int i; std::string t;
-            if (f >> i >> t) out.effects[i] = t;
+            if (f >> i >> t && i >= 0 && i < 64) out.layer(i).name = t;
+        } else if (kind == "T") {
+            int i, v; std::string t;
+            if (f >> i >> v >> t && i >= 0 && i < 64) out.layer(i).types[v] = t;
+        } else if (kind == "V") {
+            int i, at, v;
+            if (f >> i >> at >> v && i >= 0 && i < 64) out.layer(i).plots.push_back({ at, v });
+        } else if (kind == "E") {                      /* as written before layers: plot effects alone */
+            int i; std::string t;
+            if (f >> i >> t) { out.layer(0).name = "PLOT_EFFECTS"; out.layer(0).types[i] = t; }
         } else if (kind == "G") {
             int at;
             if (f >> at) out.enemies.push_back(at);
         } else if (kind == "X") {
             int at, e;
-            if (f >> at >> e) out.effectPlots.push_back({ at, e });
+            if (f >> at >> e) { out.layer(0).name = "PLOT_EFFECTS"; out.layer(0).plots.push_back({ at, e }); }
         } else if (kind == "P") {
             PlotList::Plot p; int fl = 0;
             if (!(f >> p.index >> p.improvement >> p.bonus >> p.owner >> fl >> p.yield)) continue;
@@ -74,12 +84,49 @@ void PlotRenderer::update(const std::shared_ptr<const PlotList>& list, const std
 {
     mVisible.clear();
     mEffects.clear();
+    ArtDb* effectArt = mPieces ? mPieces->art() : nullptr;
+    mEffectPlot.assign(map.size(), 0);
+    /* The mod's own layers (map_layers.h): each value says in which band it is drawn,
+     * with what, under which fog rule, and what it hides on its plot. */
     if (list && gridW > 0 && map.size() == (size_t)gridW * gridH)
-        for (const auto& e : list->effectPlots) {
-            auto it = list->effects.find(e.second);
-            if (it == list->effects.end() || e.first < 0 || e.first >= (int)map.size()) continue;
-            const int x = e.first % gridW, y = e.first / gridW;
-            if (seen(x, y)) mEffects.push_back({ e.first, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, &it->second });
+        for (const PlotList::Layer& layer : list->layers) {
+            const MapLayer* rules = mapLayer(layer.name);
+            static const MapLayer plain;                 /* a layer no file describes: stands on its plot */
+            if (!rules) rules = &plain;
+            for (const auto& e : layer.plots) {
+                auto it = layer.types.find(e.second);
+                if (it == layer.types.end() || e.first < 0 || e.first >= (int)map.size()) continue;
+                const LayerValue& how = rules->value(it->second);
+                const EffectArt* art = nullptr;
+                if (effectArt && !how.effect.empty()) art = effectArt->effect(how.effect);
+                else if (effectArt && !how.model.empty()) {
+                    const std::string key = how.model + "|" + std::to_string(how.scale);
+                    auto made = mLayerArt.find(key);
+                    if (made == mLayerArt.end()) {
+                        EffectArt a; a.nif = effectArt->resolve(how.model); a.scale = how.scale;
+                        made = mLayerArt.emplace(key, a).first;
+                    }
+                    if (!made->second.nif.empty()) art = &made->second;
+                }
+                else if (effectArt) art = effectArt->plotEffect(it->second);     /* the feature its info names */
+                if (!art) continue;
+                const bool inSight = (map[(size_t)e.first].flags & 1) != 0;
+                if (how.fog == LayerValue::Visible && !inSight) continue;
+                if (how.hidesLayer("FEATURES")) mEffectPlot[(size_t)e.first] = 1;
+                const int x = e.first % gridW, y = e.first / gridW;
+                if (seen(x, y)) mEffects.push_back({ e.first, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, &it->second, art,
+                                                     !inSight, (int)how.band, how.band == LayerValue::Overhead ? how.height : 0.0f });
+                /* For tests: what was decided for each value, once for each new set of them. */
+                static const bool told = getenv("CV4_ENGINE_CONTROL") != nullptr;
+                if (told) {
+                    static std::map<int, std::string> said;
+                    char b[600];
+                    snprintf(b, sizeof b, "%s %s band %d lift %.2f fog %d hides-features %d art %s", layer.name.c_str(), it->second.c_str(),
+                             (int)how.band, how.band == LayerValue::Overhead ? how.height : 0.0f, (int)how.fog,
+                             how.hidesLayer("FEATURES") ? 1 : 0, art->nif.size() > 60 ? art->nif.c_str() + art->nif.size() - 60 : art->nif.c_str());
+                    if (said[e.first] != b) { said[e.first] = b; fprintf(stderr, "[layers] plot %d,%d: %s\n", x, y, b); }
+                }
+            }
         }
     /* Features that are played, not built: storm clouds, mists, flames. */
     if (!mPlayedKnown && mPieces && mPieces->art()) {
@@ -93,9 +140,10 @@ void PlotRenderer::update(const std::shared_ptr<const PlotList>& list, const std
     if (mAnyPlayed && gridW > 0 && map.size() == (size_t)gridW * gridH)
         for (size_t i = 0; i < map.size(); ++i) {
             const uint8_t f = map[i].feature;
-            if (f >= mPlayed.size() || !mPlayed[f]) continue;
+            if (f >= mPlayed.size() || !mPlayed[f] || mEffectPlot[i]) continue;
             const int x = (int)i % gridW, y = (int)i / gridW;
-            if (seen(x, y)) mEffects.push_back({ (int)i, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, nullptr, mPlayed[f] });
+            if (seen(x, y)) mEffects.push_back({ (int)i, -0.5f * gridW + x + 0.5f, -0.5f * gridH + y + 0.5f, nullptr, mPlayed[f],
+                                                 !(map[i].flags & 1) });
         }
     mEnemies.clear();
     if (list && gridW > 0 && map.size() == (size_t)gridW * gridH)
@@ -366,17 +414,22 @@ void PlotRenderer::holdEffects(Effects& fx, ArtDb& art, const TerrainHeight& gro
         if (!a) continue;
         EffectPlace at;
         at.x = e.x; at.z = e.z;
-        at.y = ground.at(e.x, e.z);                       /* over water: on its surface */
-        /* On land its shapes follow the ground: the mist's sheets lie exactly on it. */
-        static std::map<const EffectArt*, EffectArt> draped;
-        const bool wet = ground.ground(e.x, e.z) < TerrainHeight::kWater;
-        if (!wet) {
-            auto it = draped.find(a);
-            if (it == draped.end() || it->second.nif != a->nif) { EffectArt d = *a; d.drape = true; it = draped.insert_or_assign(a, d).first; }
+        at.y = ground.at(e.x, e.z) + e.lift;              /* over water: on its surface; overhead: above the units */
+        /* On land its shapes follow the ground: the mist's sheets lie exactly on it.
+         * A cloud's soft shadow is part of these models (the original lays it on the
+         * ground; picture 2 of issue 24 shows it on the water under the cloud). */
+        static std::map<const EffectArt*, EffectArt> draped, afloat;
+        /* What is lifted over the units keeps its own shape; the rest lies on the land. */
+        const bool wet = ground.ground(e.x, e.z) < TerrainHeight::kWater || e.band == LayerValue::Overhead;
+        {
+            std::map<const EffectArt*, EffectArt>& copies = wet ? afloat : draped;
+            auto it = copies.find(a);
+            if (it == copies.end() || it->second.nif != a->nif) { EffectArt d = *a; d.drape = !wet; d.shadows = true; it = copies.insert_or_assign(a, d).first; }
             a = &it->second;
         }
+        const float light = e.unseen ? unseenLight : 1.0f;
         const std::string key = (wet ? "plotfxsea" : "plotfx") + std::to_string(e.plot) + (e.type ? *e.type : std::string("feature"));
-        fx.hold(key, *a, at);
+        fx.hold(key, *a, at, nullptr, light);
         const std::vector<Hung>& hung = hungOn(a->nif);
         for (size_t i = 0; i < hung.size(); ++i) {
             const EffectArt* b = art.attachable(hung[i].type);
@@ -385,7 +438,7 @@ void PlotRenderer::holdEffects(Effects& fx, ArtDb& art, const TerrainHeight& gro
             EffectPlace p = at;
             p.x += hung[i].x * k; p.z += hung[i].y * k; p.y += hung[i].z * k;
             for (int r = 0; r < 3; ++r) p.axis[r][r] = a->scale;      /* the model's size carries over */
-            fx.hold(key + "#" + std::to_string(i), *b, p);
+            fx.hold(key + "#" + std::to_string(i), *b, p, nullptr, light);
         }
     }
 }
@@ -394,7 +447,7 @@ void PlotRenderer::release()
 {
     for (auto& kv : mChunks) CityRenderer::destroy(kv.second.mesh);
     mChunks.clear(); mVisible.clear(); mShown.clear(); mList.reset();
-    mEffects.clear(); mEnemies.clear(); mEffectList.reset();
+    mEffects.clear(); mEnemies.clear(); mEffectList.reset(); mEffectPlot.clear();
     for (auto& kv : mTileChunks) CityRenderer::destroy(kv.second.mesh);
     mTileChunks.clear(); mTileMap = 0;
 }

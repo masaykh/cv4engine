@@ -156,6 +156,9 @@ public:
      * an animated one whose shapes turn to the camera (storm clouds, mist) or
      * that is nothing but what hangs on it (flames). Null for all others. */
     const EffectArt* featureEffect(int index) const;
+    /* A feature shown as one model on its plot (no tile art, not river art): the
+     * kind a plot effect's own model takes the place of. */
+    bool featureSymbol(int index) const { return index >= 0 && (size_t)index < mFeatureSymbol.size() && mFeatureSymbol[(size_t)index]; }
 
     /* Bare-filename texture lookup. Matches retail Civ4's behaviour: NIFs
      * reference textures by filename only (e.g. "Trees_1024.dds") and the
@@ -184,6 +187,7 @@ public:
 private:
     std::map<std::string, EffectArt> mEffects, mAttachables, mPlotEffects;
     std::map<int, EffectArt> mFeatureEffects;
+    std::vector<uint8_t> mFeatureSymbol;
     std::map<std::string, bool> mEffectsFound;
     std::string clipNamed(const std::string& kfm, const char* word);
 

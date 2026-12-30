@@ -1052,14 +1052,15 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tland = gc.getInfoTypeForString('IMPROVEMENT_LAND_WORKED')\n"
         "\tsea = gc.getInfoTypeForString('IMPROVEMENT_WATER_WORKED')\n"
         "\timps = {}; bons = {}; own = {}; rows = []\n"
-        "\tfxs = {}; fxOf = hasattr(C.CyPlot, 'getPlotEffectType')\n"      /* a mod's plot effects (AoE) */
+        /* Layers of a mod's own plot data (plot effects of Ashes of Erebus): cv4_layers.py. */
+        "\ttry:\n\t\timport cv4_layers\n\t\tlay = cv4_layers.sources(C)\n\texcept: lay = []\n"
         "\thostile = hasattr(C.CyUnit, 'isAlwaysHostile')\n"
         "\tfor n in xrange(m.numPlots()):\n"
         "\t\tp = m.plotByIndex(n)\n"
         "\t\tif not CV4_ALL and not p.isRevealed(t, False): continue\n"
-        "\t\tif fxOf:\n"
-        "\t\t\te = p.getPlotEffectType()\n"
-        "\t\t\tif e >= 0: fxs[e] = 1; rows.append('X %d %d\\n' % (n, e))\n"
+        "\t\tfor one in lay:\n"
+        "\t\t\te = one[1](p)\n"
+        "\t\t\tif e >= 0: one[2][e] = 1; rows.append('V %d %d %d\\n' % (one[0], n, e))\n"
         /* CvUnit::shouldShowEnemyGlow: an enemy that can fight, on the player's land. */
         "\t\tif p.getTeam() == t and p.isVisible(t, False):\n"
         "\t\t\tfor k in xrange(p.getNumUnits()):\n"
@@ -1086,7 +1087,7 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tf = open(r'@OUT@', 'wb')\n"
         "\tfor i in imps.keys(): f.write('I %d %s\\n' % (i, gc.getImprovementInfo(i).getType()))\n"
         "\tfor b in bons.keys(): f.write('R %d %s\\n' % (b, gc.getBonusInfo(b).getType()))\n"
-        "\tfor e in fxs.keys(): f.write('E %d %s\\n' % (e, gc.getPlotEffectInfo(e).getType()))\n"
+        "\tif lay: cv4_layers.names(f.write, lay, gc)\n"
         "\town[-1] = 1\n"
         "\tfor o in own.keys():\n"
         "\t\tq = o\n"

@@ -126,6 +126,7 @@ struct MapView {
     int mask = 0;
     std::map<int, std::string> bonus, unit;      /* index -> button */
     std::string yields;                          /* three characters per plot */
+    std::vector<std::vector<std::string>> layer; /* the LAYER... lines, for layer_overlay.cpp */
 };
 std::shared_ptr<const MapView> liveHudView();
 bool liveHudReady();                              /* a game's interface has arrived */
@@ -149,6 +150,8 @@ bool liveHudFarView(float& distance, float farAt, float usual);
 /* Degrees a script has turned the view about the upright axis (CyCamera.SetBaseTurn,
  * the TURN line); 0 = from the south, as the camera stands. Not used by the camera yet. */
 float liveHudBaseTurn();
+/* The game says the world is round (somebody sailed round it, or the team centres its map). */
+bool liveHudWorldRound();
 
 /* Help texts. Hover: true if the interface is under the mouse; `key` is the
  * request for its help, or empty. Help: call every frame with the key (or one

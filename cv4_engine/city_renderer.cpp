@@ -589,7 +589,7 @@ const CityRenderer::CityMesh* CityRenderer::mesh(const CityInfo& c, float wx, fl
     return &m;
 }
 
-void CityRenderer::draw(const CityMesh& m, bgfx::ProgramHandle prog, bgfx::UniformHandle sampler)
+void CityRenderer::draw(const CityMesh& m, bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, uint32_t depth)
 {
     if (!bgfx::isValid(m.vb)) return;
     static const float pull[3] = { 0.03f, 0.04f, 0.0f };
@@ -608,7 +608,7 @@ void CityRenderer::draw(const CityMesh& m, bgfx::ProgramHandle prog, bgfx::Unifo
         g.alphaRef = r.kind == 2 ? r.alphaRef : 0.0f;
         if (r.kind == 1) g.light = NifModel::LightNone;
         NifModel::bindGround(g);
-        bgfx::submit(0, prog);
+        bgfx::submit(0, prog, depth);
     }
 }
 

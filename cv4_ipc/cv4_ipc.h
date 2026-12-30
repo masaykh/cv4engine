@@ -195,7 +195,7 @@ typedef struct
     uint8_t  flags;           /* bit0=isVisible (per ACTIVE_TEAM), bit1=isRevealed,
                                * bit2=isNOfRiver (plot is north of a river: SOUTH edge),
                                * bit3=isWOfRiver (plot is west of a river: EAST edge),
-                               * bits 4-7 reserved */
+                               * bits 4-7 = CvPlot::getFeatureVariety (0..15; 0 without a feature) */
     int16_t  ownerPlayer;     /* CvPlot.m_eOwner (-1 = NONE) */
     int16_t  bonusType;       /* CvPlot.m_eBonusType (-1 = NONE) */
     int16_t  improvementType; /* CvPlot.m_eImprovementType (-1 = NONE) */
@@ -292,7 +292,9 @@ typedef struct
  *   P  plot  improvement  bonus  owner  flags  yield
  *   L  index  LAYER_NAME                 a layer of the mod's own plot data (docs/MAP_LAYERS.md)
  *   T  layer  value  TYPE                the name of one of its values (PLOT_EFFECT_FLAMES)
- *   V  layer  plot  value                what a revealed plot has in that layer
+ *   V  layer  plot  value                what a revealed plot has in that layer; for a plot not
+ *                                        revealed only a value whose rule is fog="always"
+ *   S  LAYER_NAME  0|1                   a layer the player can switch (switch="1"): is it shown
  *   (E index TYPE and X plot effect: the same for plot effects alone, as written before
  *   layers; still read, for old scene files)
  *   G  plot                              an enemy that can fight stands here, on the player's

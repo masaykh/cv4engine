@@ -10,7 +10,12 @@
     play.cmd Caveman2Cosmos
     play.cmd Caveman2Cosmos --console              with a window that shows the program's messages
 
-If the game is somewhere else, name the folder that contains `Beyond the Sword`:
+The game is found by itself in the Steam libraries and where the disc, download and
+GOG editions say they are installed. If it is none of these (a copied folder, another
+shop), a window asks you for its folder the first time: choose the game's folder or its
+`Beyond the Sword` folder. The choice is kept as `GameFolder` in `cv4_settings.json`;
+`play.cmd --choose-game` asks again. You can also name it yourself, the folder that
+contains `Beyond the Sword`:
 
     set "CIV4_DIR=D:\Games\Sid Meier's Civilization IV Beyond the Sword"
     play.cmd
@@ -54,15 +59,37 @@ Saves have the original format and go to the original's folder,
 their own, so they do not replace those of the original game. Keep a copy of a save
 that matters to you. `CV4_SAVE_DIR` names another folder.
 
-Settings are in `cv4_options.txt` beside the program.
+Settings are in `cv4_settings.json` beside the program, kept for each mod:
 
-`CheatCode = chipotle` in the original's `CivilizationIV.ini` turns on the testing
-keys, as in the original: Ctrl+Z shows the whole map, and a mod's own testing keys
-work (in *Ashes of Erebus* Ctrl+Shift+Z for auto play).
+```json
+{
+    "default": { "VIDEO_SIZE": "1280x720", "VOLUME_MUSIC": 12, "AutoSaveInterval": 4 },
+    "Ashes of Erebus": { "QUICK_MOVES_SPEED": 5 },
+    "Rhye's and Fall of Civilization": {}
+}
+```
+
+- `default` holds the settings. A part named after a mod's folder holds only what is
+  different for that mod; an empty one means the mod was played and changed nothing.
+- What you change in the program is written for you: the settings of the machine
+  (screen, sound, mouse, clock) under `default`, the options of play and your last
+  choices for a new game in the part of the mod you are in.
+- You can move a line by hand: a setting in a mod's part holds for that mod only,
+  and stays there.
+- The first time the program runs it makes the file from what you already have: the
+  `cv4_options.txt` of an earlier version, and from the original's
+  `CivilizationIV.ini` the screen mode and size, anti-aliasing, mouse scrolling, the
+  automatic saves (`AutoSaveInterval`, `MaxAutoSaves`) and `CheatCode`. After that
+  the `.ini` is not read again.
+
+`"CheatCode": "chipotle"` under `default` turns on the testing keys, as in the
+original: Ctrl+Z shows the whole map, and a mod's own testing keys work (in *Ashes of
+Erebus* Ctrl+Shift+Z for auto play).
 
 ## Problems
 
-- *Beyond the Sword was not found*: set `CIV4_DIR` as above.
+- *Beyond the Sword was not found*: start `play.cmd --choose-game` and choose its
+  folder, or set `CIV4_DIR` as above.
 - The program writes `cv4_modhost.log` beside itself, and `cv4_modhost_crash.dmp` when
   it crashes. The log is what helps in a report. It contains folder names of your
   computer: look through it before you post it. Do not post the `.dmp`, which is a

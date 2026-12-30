@@ -261,6 +261,17 @@ class CyEngine(object):
     def clearAreaBorderPlots(self, layer):
         import cv4_worldbuilder
         cv4_worldbuilder.unmark('area', layer)
+    # Layers of the map that scripts fill themselves (docs/MAP_LAYERS.md). The original
+    # has no such calls: a script asks hasattr(CyEngine(), 'setPlotLayer') first.
+    def setPlotLayer(self, layer, *plot_and_value):
+        import cv4_layer_push
+        return cv4_layer_push.set(layer, *plot_and_value)
+    def getPlotLayer(self, layer, *plot):
+        import cv4_layer_push
+        return cv4_layer_push.get(layer, *plot)
+    def clearPlotLayer(self, layer=None):
+        import cv4_layer_push
+        cv4_layer_push.clear(layer)
 
 def install(C, logger):
     LOG[0] = logger

@@ -19,8 +19,32 @@ static bx::DefaultAllocator g_alloc;
 /* bgfx takes a picture with all its smaller sizes, down to one pixel, or none.
  * Some of the game's files stop early (Great_Wall_256.dds has 3 of 9); the
  * rest would be whatever lies behind it. Returns the picture completed, or as it was. */
+/* A picture that is there but cannot be turned into a texture is shown purple, as
+ * the original shows what it could not draw: the fault is seen, on the right shape,
+ * and the log names the file. Only for what is a picture by its first bytes; a file
+ * of another kind, or none, gives no texture as before. Each call makes a texture
+ * of its own, for the caller to free like any other. */
+bgfx::TextureHandle unreadable_picture(const void* data, size_t size, const char* name, uint32_t* out_w, uint32_t* out_h)
+{
+    const uint8_t* b = (const uint8_t*)data;
+    const bool picture = data && size >= 8 && (memcmp(b, "DDS ", 4) == 0 || memcmp(b, "\x89PNG", 4) == 0);
+    if (!picture) return BGFX_INVALID_HANDLE;
+    static int told = 0;
+    if (told++ < 200) fprintf(stderr, "[tex] %s was found but cannot be drawn (%u bytes): shown purple\n", name && *name ? name : "a picture", (unsigned)size);
+    enum { N = 8 };
+    const bgfx::Memory* mem = bgfx::alloc(N * N * 4);
+    for (int i = 0; i < N * N; ++i) { mem->data[i * 4] = 0xff; mem->data[i * 4 + 1] = 0x00; mem->data[i * 4 + 2] = 0xff; mem->data[i * 4 + 3] = 0xff; }
+    if (out_w) *out_w = N;
+    if (out_h) *out_h = N;
+    return bgfx::createTexture2D(N, N, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE | BGFX_SAMPLER_NONE, mem);
+}
+
 bimg::ImageContainer* complete_mips(bimg::ImageContainer* ic, const void* file, size_t size)
 {
+    /* For tests: every Nth picture counts as one that cannot be read. */
+    static const int bad = getenv("CV4_BAD_TEXTURE") ? atoi(getenv("CV4_BAD_TEXTURE")) : 0;
+    static int seen = 0;
+    if (bad > 0 && ic && ++seen % bad == 0) { bimg::imageFree(ic); return nullptr; }
     /* bimg always reports the whole set; the file's header has the truth. */
     uint32_t stored = 0;
     if (size > 128 && memcmp(file, "DDS ", 4) == 0) memcpy(&stored, (const uint8_t*)file + 28, 4);
@@ -65,7 +89,7 @@ bgfx::TextureHandle load_texture_from_memory(const void* data, uint32_t size,
 {
     if (!data || !size) return BGFX_INVALID_HANDLE;
     bimg::ImageContainer* ic = complete_mips(bimg::imageParse(&g_alloc, data, size), data, size);
-    if (!ic) return BGFX_INVALID_HANDLE;
+    if (!ic) return unreadable_picture(data, size, "a picture from an archive", out_w, out_h);
     const bgfx::Memory* mem = bgfx::makeRef(ic->m_data, ic->m_size,
         [](void*, void* userData) {
             bimg::imageFree((bimg::ImageContainer*)userData);
@@ -130,7 +154,7 @@ bgfx::TextureHandle load_texture_crop_from_memory(const void* data, uint32_t siz
 {
     if (cols <= 0 || rows <= 0) return BGFX_INVALID_HANDLE;
     bimg::ImageContainer* ic = bimg::imageParse(&g_alloc, data, size);
-    if (!ic) return BGFX_INVALID_HANDLE;
+    if (!ic) return unreadable_picture(data, size, "a sheet of pictures", out_w, out_h);
     bimg::ImageContainer* rgba = ic;
     if (ic->m_format != bimg::TextureFormat::RGBA8) {
         rgba = picture_rgba8(&g_alloc, *ic);
@@ -183,11 +207,13 @@ bgfx::TextureHandle load_texture_from_file(const char* path,
     fclose(f);
 
     bimg::ImageContainer* ic = complete_mips(bimg::imageParse(&g_alloc, data, (uint32_t)sz), data, (size_t)sz);
-    free(data);
     if (!ic) {
-        fprintf(stderr, "[tex] parse failed: %s\n", path);
-        return BGFX_INVALID_HANDLE;
+        const bgfx::TextureHandle purple = unreadable_picture(data, (size_t)sz, path, out_w, out_h);
+        free(data);
+        if (!bgfx::isValid(purple)) fprintf(stderr, "[tex] parse failed: %s\n", path);
+        return purple;
     }
+    free(data);
 
     const bgfx::Memory* mem = bgfx::makeRef(ic->m_data, ic->m_size,
         [](void*, void* userData) {

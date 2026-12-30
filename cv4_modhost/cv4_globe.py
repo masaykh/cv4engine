@@ -85,6 +85,40 @@ class CyGlobeLayer(object):
 
 _NONE = CyGlobeLayer()
 
+class SwitchLayer(CyGlobeLayer):
+    """A layer of the map that the player can turn off and on (docs/MAP_LAYERS.md,
+    switch="1"): a button in the far view's row whose list has one line, the layer's
+    label, in the colour of the chosen option while the layer is shown. A click on the
+    line switches it. Texts and the button's style are the layer file's."""
+    def __init__(self, number, one):
+        CyGlobeLayer.__init__(self, (-100 - number, one['name'], one['label'] or one['name'], one['button'], 1, True, False))
+    def _label(self):
+        t = self.row[2]
+        if t[:8] == 'TXT_KEY_': return _text(t) or unicode(t)
+        return unicode(t)
+    def helpText(self): return self._label()
+    def getOptionName(self, i):
+        if int(i) == 0: return self._label()
+        return u""
+    def getCurrentOption(self):
+        import cv4_layers
+        if cv4_layers.shown(self.row[1]): return 0
+        return -1
+    def flip(self):
+        import cv4_layers
+        cv4_layers.show(self.row[1], not cv4_layers.shown(self.row[1]))
+        if LOG[0]: LOG[0]("map layer %s shown %d" % (self.row[1], cv4_layers.shown(self.row[1])))
+
+def _switches():
+    try:
+        import cv4_layers
+        s = cv4_layers.switches()
+        return [SwitchLayer(i, s[i]) for i in range(len(s))]
+    except:
+        import sys
+        if LOG[0]: LOG[0]("map layer switches: %s" % str(sys.exc_info()[1])[:200])
+        return []
+
 def layers():
     """The DLL's layers, then the EXE's own. Asked once there is a game."""
     if not LAYERS:
@@ -96,8 +130,8 @@ def layers():
         except:
             import sys
             if LOG[0]: LOG[0]("globe layers: %s" % str(sys.exc_info()[1])[:200])
-        if not rows: return [CyGlobeLayer(r) for r in _EXE]          # no game yet: ask again
-        LAYERS.extend([CyGlobeLayer(r) for r in rows + list(_EXE)])
+        if not rows: return [CyGlobeLayer(r) for r in _EXE] + _switches()          # no game yet: ask again
+        LAYERS.extend([CyGlobeLayer(r) for r in rows + list(_EXE)] + _switches())
         if LOG[0]: LOG[0]("globe layers from the DLL: %s" % " ".join(["%s(%d)" % (l.getName(), l.getNumOptions()) for l in LAYERS]))
     return LAYERS
 
@@ -152,6 +186,9 @@ def toggle(i):
 
 def set_option(i):
     l = current(); i = int(i)
+    if isinstance(l, SwitchLayer):
+        if i == 0: l.flip(); _changed()
+        return
     if l.isNone() or not 0 <= i < l.getNumOptions() or i == l.option: return
     l.option = i
     if LOG[0]: LOG[0]("globe layer %s option %d" % (l.getName(), i))

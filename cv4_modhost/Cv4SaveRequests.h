@@ -9,6 +9,7 @@
  * see restart_host() in main.cpp. */
 #ifndef CV4_SAVE_REQUESTS_H
 #define CV4_SAVE_REQUESTS_H
+#include "../cv4_ipc/cv4_settings.h"
 #include "Cv4DllProc.h"
 #include <string>
 #include <utility>
@@ -41,31 +42,107 @@ inline std::string folder()
 /* "Mods\\<name>\\", as it stands in a save. */
 inline std::string& modName() { static std::string s; return s; }
 
-/* A number from the original's settings file. */
-inline int setting(const char* key, int preset)
+/* Our settings file (cv4_ipc/cv4_settings.h) and the section of the mod that runs. */
+inline std::string& settingsFile() { static std::string s; return s; }
+inline std::string& settingsMod()  { static std::string s; return s; }
+
+/* The original's settings file, "" in a test (tests must not depend on the player's). */
+inline std::string iniFile()
 {
-    if (getenv("CV4_SAVE_DIR")) return preset;
+    if (const char* e = getenv("CV4_INI")) return e;        /* a test's own */
+    if (getenv("CV4_SAVE_DIR")) return "";
     std::string p = folder();
     const size_t cut = p.rfind("\\Saves\\");
-    if (cut == std::string::npos) return preset;
-    p = p.substr(0, cut) + "\\CivilizationIV.ini";
-    return (int)GetPrivateProfileIntA("CONFIG", key, preset, p.c_str());
+    return cut == std::string::npos ? "" : p.substr(0, cut) + "\\CivilizationIV.ini";
 }
 
-/* "CheatCode = chipotle" in the original's settings file turns the testing keys on
- * (Ctrl+Z shows the whole map; the mod's own keys, such as auto play, follow).
- * CV4_CHEATS=1 does the same for tests, which have no settings file. */
+/* At the start: makes our settings file the first time, quietly, from what the player
+ * already has - our old cv4_options.txt beside it (all of it, under "default") and then
+ * the original's CivilizationIV.ini for what that did not say - and gives the mod that
+ * runs its section, empty: "played, nothing of its own". */
+inline void settingsStart(const std::string& file, const std::string& mod)
+{
+    settingsFile() = file; settingsMod() = mod;
+    cv4cfg::Doc doc;
+    int r = cv4cfg::load(file, doc);
+    bool changed = false;
+    if (r < 0) {
+        const std::string bad = file + ".bad";
+        remove(bad.c_str());
+        rename(file.c_str(), bad.c_str());
+        fprintf(stderr, "[settings] %s could not be read: kept as %s, starting anew\n", file.c_str(), bad.c_str());
+        doc.sections.clear(); r = 0;
+    }
+    if (r == 0) {
+        cv4cfg::Section& def = doc.def();
+        const size_t cut = file.find_last_of("\\/");
+        const std::string old = (cut == std::string::npos ? std::string() : file.substr(0, cut + 1)) + "cv4_options.txt";
+        int fromOld = 0, fromIni = 0;
+        if (FILE* f = fopen(old.c_str(), "rb")) {
+            char b[1024];
+            while (fgets(b, sizeof b, f)) {
+                std::string l = b;
+                while (!l.empty() && (l[l.size() - 1] == '\n' || l[l.size() - 1] == '\r' || l[l.size() - 1] == ' ')) l.erase(l.size() - 1);
+                const size_t s = l.find(' ');
+                if (s == std::string::npos || s == 0) continue;
+                def[l.substr(0, s)] = l.substr(s + 1); ++fromOld;
+            }
+            fclose(f);
+        }
+        const std::string ini = iniFile();
+        if (!ini.empty() && GetFileAttributesA(ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            struct Ini {
+                static std::string text(const std::string& ini, const char* key)
+                { char b[128] = { 0 }; GetPrivateProfileStringA("CONFIG", key, "", b, sizeof b, ini.c_str()); return b; }
+                static int num(const std::string& ini, const char* key) { return (int)GetPrivateProfileIntA("CONFIG", key, 0, ini.c_str()); }
+            };
+            /* Kept under the original's own names: what we read as it reads it. */
+            static const char* const same[] = { "AutoSaveInterval", "MaxAutoSaves", "CheatCode", 0 };
+            for (int i = 0; same[i]; ++i) {
+                const std::string v = Ini::text(ini, same[i]);
+                if (!v.empty() && !(v == "0" && !strcmp(same[i], "CheatCode")) && !def.count(same[i])) { def[same[i]] = v; ++fromIni; }
+            }
+            /* What we have a setting of our own for. */
+            char b[64];
+            if (!def.count("VIDEO_FULLSCREEN")) { def["VIDEO_FULLSCREEN"] = Ini::num(ini, "FullScreen") ? "1" : "0"; ++fromIni; }
+            if (!def.count("MOUSE_SCROLLING"))  { def["MOUSE_SCROLLING"]  = Ini::num(ini, "MouseScrolling") ? "1" : "0"; ++fromIni; }
+            const int w = Ini::num(ini, "ScreenWidth"), h = Ini::num(ini, "ScreenHeight"), aa = Ini::num(ini, "AntiAliasing");
+            if (!def.count("VIDEO_SIZE") && w >= 800 && h >= 600) { sprintf(b, "%dx%d", w, h); def["VIDEO_SIZE"] = b; ++fromIni; }
+            if (!def.count("VIDEO_SAMPLES") && (aa == 2 || aa == 4 || aa == 8 || aa == 16)) { sprintf(b, "%d", aa); def["VIDEO_SAMPLES"] = b; ++fromIni; }
+        }
+        fprintf(stderr, "[settings] first run: %s made (%d from cv4_options.txt, %d from CivilizationIV.ini)\n", file.c_str(), fromOld, fromIni);
+        changed = true;
+    }
+    if (!mod.empty() && !doc.sections.count(mod)) { doc.sections[mod]; changed = true; }
+    /* The game's folder, when the player was asked for it (play.cmd): kept, so that
+     * they are asked once. It is a setting of the machine. */
+    if (getenv("CV4_GAME_FOLDER_ASKED") && getenv("CIV4_DIR") && doc.def()["GameFolder"] != getenv("CIV4_DIR")) {
+        doc.def()["GameFolder"] = getenv("CIV4_DIR"); changed = true;
+        fprintf(stderr, "[settings] the game's folder is kept: %s\n", getenv("CIV4_DIR"));
+    }
+    if (changed && !cv4cfg::save(file, doc)) fprintf(stderr, "[settings] can't write %s\n", file.c_str());
+}
+
+/* A number the original keeps in CivilizationIV.ini, under the same name in our file. */
+inline int setting(const char* key, int preset)
+{
+    cv4cfg::Doc doc;
+    if (settingsFile().empty() || cv4cfg::load(settingsFile(), doc) != 1) return preset;
+    const std::string* v = cv4cfg::find(doc, settingsMod(), key);
+    return v ? atoi(v->c_str()) : preset;
+}
+
+/* "CheatCode": "chipotle" in our settings file (taken over from the original's
+ * CivilizationIV.ini at the first run) turns the testing keys on (Ctrl+Z shows the
+ * whole map; the mod's own keys, such as auto play, follow). CV4_CHEATS=1 does the
+ * same for tests. */
 inline bool cheatCode()
 {
     if (const char* e = getenv("CV4_CHEATS")) return atoi(e) != 0;
-    if (getenv("CV4_SAVE_DIR")) return false;
-    std::string p = folder();
-    const size_t cut = p.rfind("\\Saves\\");
-    if (cut == std::string::npos) return false;
-    p = p.substr(0, cut) + "\\CivilizationIV.ini";
-    char b[64] = { 0 };
-    GetPrivateProfileStringA("CONFIG", "CheatCode", "", b, sizeof b, p.c_str());
-    return lstrcmpiA(b, "chipotle") == 0;
+    cv4cfg::Doc doc;
+    if (settingsFile().empty() || cv4cfg::load(settingsFile(), doc) != 1) return false;
+    const std::string* v = cv4cfg::find(doc, settingsMod(), "CheatCode");
+    return v && lstrcmpiA(v->c_str(), "chipotle") == 0;
 }
 
 } /* namespace cv4saves */

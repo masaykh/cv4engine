@@ -22,7 +22,9 @@ public:
     bool init(const std::string& riverXml, const std::function<bgfx::TextureHandle(const char* path, bool base)>& load);
     /* Rebuilds only what changed. `flood` is the flood plain feature, -1 for none. */
     void build(int w, int h, const cv4_plot_snap* plots, const TerrainHeight& ground, int flood);
-    void drawRivers(bgfx::ProgramHandle nifProg, bgfx::UniformHandle nifSampler);
+    /* `floodDepth`, `riverDepth`: where each comes among the map's see-through things
+     * (mapLayerDepth of GROUND and RIVERS); -1 = that one is not drawn. */
+    void drawRivers(bgfx::ProgramHandle nifProg, bgfx::UniformHandle nifSampler, int floodDepth = 0, int riverDepth = 0);
     void drawSea(double seconds);
     /* One of the game's wave models per beach piece. `file` finds a game file. */
     void drawWaves(const std::vector<WorldRenderer::Shore>& shores, double seconds,

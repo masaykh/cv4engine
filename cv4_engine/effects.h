@@ -38,6 +38,8 @@ struct EffectArt {
 struct EffectPlace {
     float x = 0, y = 0, z = 0;
     float axis[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    unsigned layer = 0;            /* for hold(): mapLayerDepth() of the map layer it belongs to, if that
+                                    * is not among the things that stand (map_layers.h); 0 = stands */
 };
 
 struct EffectModel;

@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.2.2
+
+**New**
+
+- Settings are kept in `cv4_settings.json`, for each mod: `default` holds them, and a
+  part named after a mod holds only what is different for that mod (empty: played,
+  nothing changed). Settings of the machine (screen, sound, mouse, clock) are written
+  under `default`, the options of play and the last choices for a new game in the
+  part of the mod you are in. The first run makes the file by itself from the
+  `cv4_options.txt` of an earlier version and from the original's
+  `CivilizationIV.ini` (screen, anti-aliasing, mouse scrolling, automatic saves,
+  `CheatCode`); after that the `.ini` is not read again, so the cheat code is now
+  `"CheatCode": "chipotle"` under `default`, or in one mod's part to have the testing
+  keys in that mod only. See [PLAY.md](https://github.com/masaykh/cv4engine/blob/main/docs/PLAY.md). ([#39](https://github.com/masaykh/cv4engine/issues/39))
+- A game that is not from Steam is found too: the disc, download and GOG editions
+  where their installers say, and if the game is nowhere a window asks for its folder
+  once. `play.cmd --choose-game` asks again.
+- What is special about one mod is in a folder of its own, `mods\<mod>`: values
+  (`mod.json`), its layers of the map, its menu entries, a script for what only code
+  can mend. A folder can say which other mods it is for, so a whole family of mods
+  shares one. Nothing about a single mod is left in the programs.
+  See [mods/README.md](https://github.com/masaykh/cv4engine/blob/main/cv4_engine/mods/README.md).
+- The compiled scripts (`.pyc`) no longer appear in the mod's and the game's folders:
+  they are kept in `mods\<mod>\pyc`.
+- Map layers, the rest ([#37](https://github.com/masaykh/cv4engine/issues/37)): a layer value can be a picture or a tint on the ground,
+  can have a sound, can show on land never seen (`fog="always"`), and can take its
+  look from any feature, improvement or effect; a layer can be switched off and on
+  by the player in the far view; scripts can fill a layer themselves with
+  `CyEngine().setPlotLayer(layer, plot, value)`; the original's own ten layers can be
+  hidden, switched and moved from a mod's file.
+  See [MAP_LAYERS.md](https://github.com/masaykh/cv4engine/blob/main/docs/MAP_LAYERS.md).
+- A map script of the engine, *RenderTest*, for every mod and the game itself: every
+  terrain, feature, resource, improvement and unit once, a city for every
+  civilization with all its buildings, on a map just large enough. For checking how
+  things are drawn. In the game's Python: `RenderTest.where('UNIT_WARRIOR')`.
+- A picture that is there but cannot be drawn, and a model's part whose texture is
+  missing, are shown purple, as in the original, and the log names the file.
+
+**Fixed**
+
+- Plot effects are drawn over roads, improvements, trees, city buildings and units
+  on their plot; before, roads and leaves were painted on top of them. ([#47](https://github.com/masaykh/cv4engine/issues/47))
+- Forests, jungles and other woods fill their plots and join up; only the north-west
+  quarter of each plot had trees. Evergreen and snowy forests show their own trees
+  (every forest was drawn leafy). ([#44](https://github.com/masaykh/cv4engine/issues/44))
+- Parts of unit models were missing: the head and wings of Condatis, the wings of the
+  Blood Dragon, the horns of the Dawn Dragon, the props of Lurker and Swarmling. Six
+  improvements were not drawn at all for the same reason (Abbey, Priory, Fortified
+  Abbey, Remnants of Patria, Carnivean's Camp). ([#43](https://github.com/masaykh/cv4engine/issues/43))
+- Fire and other effects that are part of a unit's model have their size (the Pyre
+  Zombie burns); units that are an effect and nothing else are played as one (the
+  Severed Soul). ([#43](https://github.com/masaykh/cv4engine/issues/43), [#46](https://github.com/masaykh/cv4engine/issues/46))
+- Glows on resources and improvements are drawn: mana glows in its colour. ([#45](https://github.com/masaykh/cv4engine/issues/45))
+- An improvement or resource whose model is only an effect (the smoke, ash) is shown.
+- A random civilization or leader was the same in every game. ([#40](https://github.com/masaykh/cv4engine/issues/40))
+- A player who comes to life in the middle of a game (Minister Koun) had no border.
+  ([#42](https://github.com/masaykh/cv4engine/issues/42))
+- Custom Game: a map script's own options could stay away for good when the first
+  answer about them was lost; the screen asks again now. ([#41](https://github.com/masaykh/cv4engine/issues/41))
+
+**Known**
+
+- A screen full of forest is drawn about a tenth slower than before.
+- A layer value's sound has not been heard by anyone yet; the switch of an original
+  layer in the far view has not been looked at.
+- Not tried with Caveman2Cosmos and Rhye's and Fall since the changes to forests,
+  model parts and settings.
+
 ## 0.2.1
 
 **New**

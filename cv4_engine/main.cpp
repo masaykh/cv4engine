@@ -33,6 +33,7 @@
 #include "shot_capture.h"
 #include "view_math.h"
 #include "plot_renderer.h"
+#include "map_layers.h"
 #include "city_renderer.h"
 #include "water_renderer.h"
 #include <array>
@@ -53,6 +54,7 @@
 #include <bx/allocator.h>
 #include <bimg/decode.h>
 bimg::ImageContainer* complete_mips(bimg::ImageContainer* ic, const void* file, size_t size);      /* texture_loader.cpp */
+bgfx::TextureHandle unreadable_picture(const void* data, size_t size, const char* name, uint32_t* out_w, uint32_t* out_h);   /* texture_loader.cpp */
 static bgfx::TextureHandle load_dds_file(const std::string& path)
 {
     if (path.empty()) return BGFX_INVALID_HANDLE;
@@ -64,7 +66,7 @@ static bgfx::TextureHandle load_dds_file(const std::string& path)
     fclose(fp);
     static bx::DefaultAllocator alloc;
     bimg::ImageContainer* img = complete_mips(bimg::imageParse(&alloc, buf.data(), (uint32_t)sz), buf.data(), (size_t)sz);
-    if (!img) return BGFX_INVALID_HANDLE;
+    if (!img) return unreadable_picture(buf.data(), (size_t)sz, path.c_str(), nullptr, nullptr);
     const bgfx::Memory* mem = bgfx::makeRef(img->m_data, img->m_size,
         [](void*, void* user) { bimg::imageFree((bimg::ImageContainer*)user); }, img);
     return bgfx::createTexture2D(
@@ -1136,6 +1138,7 @@ int main(int argc, char** argv)
             if (strcmp(argv[i], "--scene") == 0) { scenePath = argv[++i]; continue; }
             if (strcmp(argv[i], "--shot")  == 0) { shotPath  = argv[++i]; continue; }
             /* From modhost: the folders of the mod and the games, the settings file. */
+            if (strcmp(argv[i], "--quirks") == 0) { const std::string q = slashes(argv[++i]); cv4engine::modFolderGiven() = q.empty() ? "-" : q; continue; }
             if (strcmp(argv[i], "--root") == 0) { cv4engine::assetFolders().mod  = slashes(argv[++i]); continue; }
             if (strcmp(argv[i], "--bts")  == 0) { cv4engine::assetFolders().bts  = slashes(argv[++i]); continue; }
             if (strcmp(argv[i], "--base") == 0) { cv4engine::assetFolders().base = slashes(argv[++i]); continue; }
@@ -1228,7 +1231,12 @@ int main(int argc, char** argv)
     {
         const char* base = SDL_GetBasePath();   /* incl. trailing slash */
         const std::string here = base ? base : "";
-        cv4engine::settingsOpen(optionsFile.empty() ? here + "../cv4_modhost/cv4_options.txt" : optionsFile);
+        {
+            std::string mod = cv4engine::assetFolders().mod;
+            while (!mod.empty() && (mod.back() == '/' || mod.back() == '\\')) mod.pop_back();
+            cv4engine::settingsMod(mod.substr(mod.find_last_of("/\\") + 1));
+        }
+        cv4engine::settingsOpen(optionsFile.empty() ? here + "../cv4_modhost/cv4_settings.json" : optionsFile);
         if (!cv4engine::menuLoad(here + "data/main_menu.xml")) {
             fprintf(stderr, "[engine] no menu definition — exiting\n");
             SDL_Quit();
@@ -2531,7 +2539,7 @@ int main(int argc, char** argv)
             }
             auto ensureModelByPath = [&](const std::string& path, float fScale,
                                          bgfx::TextureHandle overrideTex = BGFX_INVALID_HANDLE,
-                                         const std::string& cacheKey = std::string())
+                                         const std::string& cacheKey = std::string(), bool unit = false)
                 -> cv4engine::NifModel* {
                 if (path.empty()) return nullptr;
                 const std::string& key = cacheKey.empty() ? path : cacheKey;
@@ -2566,6 +2574,7 @@ int main(int argc, char** argv)
                 auto m = std::make_unique<cv4engine::NifModel>();
                 m->setUpAxis(true);
                 m->setKeepAnimated(key.compare(0, 5, "land:") == 0);
+                m->setEffectsApart(unit);     /* its glows: by the effect player, see fxOf() */
                 {   /* Forests and the like: single trees can be cut. */
                     std::string low = path;
                     for (char& ch : low) { if (ch >= 'A' && ch <= 'Z') ch += 32; if (ch == '\\') ch = '/'; }
@@ -2783,7 +2792,7 @@ int main(int argc, char** argv)
                 const std::string key = ai->typeName + "#" + std::to_string(phase);
                 auto cached = nifCache.find(key);
                 if (cached != nifCache.end()) return cached->second.get();
-                cv4engine::NifModel* m = ensureModelByPath(path, ai->fScale, BGFX_INVALID_HANDLE, key);
+                cv4engine::NifModel* m = ensureModelByPath(path, ai->fScale, BGFX_INVALID_HANDLE, key, true);
                 if (m && !ai->kfm.empty()) {
                     std::string idle = resolveUnitKf(ai->kfm, path, {"_md_idle.kf", "_idle.kf"});
                     if (idle.empty()) idle = artDb.unitClip(ai->kfm, cv4engine::ClipIdle, 0);
@@ -2820,6 +2829,12 @@ int main(int argc, char** argv)
                 }
                 return m;
             };
+            /* Which of the map's own layers are drawn (map_layers.h): a mod's file may hide one
+             * or let the player switch it. The terrain and the sea are always there. */
+            const struct LayerOn { bool ground, rivers, routes, features, improvements, resources, cities, units, signs; } layerOn = {
+                cv4engine::mapLayerShown("GROUND"), cv4engine::mapLayerShown("RIVERS"), cv4engine::mapLayerShown("ROUTES"),
+                cv4engine::mapLayerShown("FEATURES"), cv4engine::mapLayerShown("IMPROVEMENTS"), cv4engine::mapLayerShown("RESOURCES"),
+                cv4engine::mapLayerShown("CITIES"), cv4engine::mapLayerShown("UNITS"), cv4engine::mapLayerShown("SIGNS") };
             /* Rivers with their flood plains, then the sea over them. */
             {
                 waterRenderer.init(artDb.resolve("XML/Art/CIV4RiverModelInfos.xml"), [&](const char* rel, bool base) -> bgfx::TextureHandle {
@@ -2835,7 +2850,8 @@ int main(int argc, char** argv)
                 }();
                 floodPlain = flood;
                 waterRenderer.build(gridW, gridH, plots.data(), worldRenderer.height(), flood);
-                waterRenderer.drawRivers(nifProg, nifTexSampler);
+                waterRenderer.drawRivers(nifProg, nifTexSampler, layerOn.ground ? (int)cv4engine::mapLayerDepth("GROUND") : -1,
+                                         layerOn.rivers ? (int)cv4engine::mapLayerDepth("RIVERS") : -1);
                 waterRenderer.drawSea(SDL_GetTicks() / 1000.0);
             }
             /* Waves running up the beaches, each made for one beach piece. */
@@ -2940,7 +2956,18 @@ int main(int argc, char** argv)
                     if (path.empty()) { missing[{kind, idx, "EMPTY_PATH"}]++; return; }
                     auto it = nifCache.find(path);
                     if (it == nifCache.end() || !it->second) { missing[{kind, idx, "LOAD_FAILED"}]++; return; }
-                    if (!it->second->hasGeom())              { missing[{kind, idx, "NO_GEOMETRY"}]++; return; }
+                    if (!it->second->hasGeom()) {
+                        /* A model that is only an effect (a plume of smoke as an improvement)
+                         * is played by the effect player: see submitAt(). */
+                        if (!effectsReady) {
+                            effectsReady = true;
+                            effects.init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
+                        }
+                        cv4engine::EffectArt probe;
+                        probe.nif = ai->nif; probe.own = probe.particles = true;
+                        if (!effects.nodesOf(probe)) missing[{kind, idx, "NO_GEOMETRY"}]++;
+                        return;
+                    }
                 };
                 for (const cv4_plot_snap& p : plots) {
                     if (p.feature         != 255) classify("FEATURE",     p.feature,         artDb.feature(p.feature));
@@ -3245,7 +3272,8 @@ int main(int argc, char** argv)
                         drapeI.insert(drapeI.end(), { p, p+1, p+uint32_t(n)+2, p, p+uint32_t(n)+2, p+uint32_t(n)+1 });
                     }
             };
-            auto flushDraped = [&](bgfx::TextureHandle tex, float pull) {
+            /* `depth`: where it comes among the map's see-through things (mapLayerDepth, map_layers.h). */
+            auto flushDraped = [&](bgfx::TextureHandle tex, float pull, uint32_t depth) {
                 const bgfx::VertexLayout& nl = cv4engine::NifModel::vertexLayout();
                 const uint32_t nv = (uint32_t)drapeV.size(), ni = (uint32_t)drapeI.size();
                 if (nv && bgfx::isValid(tex) && bgfx::isValid(nifProg)
@@ -3265,7 +3293,7 @@ int main(int argc, char** argv)
                     cv4engine::NifModel::Ground g;
                     g.conform = true; g.pull = pull; g.light = cv4engine::NifModel::LightNone;
                     cv4engine::NifModel::bindGround(g);
-                    bgfx::submit(0, nifProg);
+                    bgfx::submit(0, nifProg, depth);
                     ++drawn;
                 }
                 drapeV.clear(); drapeI.clear();
@@ -3275,7 +3303,7 @@ int main(int argc, char** argv)
                 const float h = 0.5f * cellSize;
                 addDraped({cx-h, cx+h, cx+h, cx-h}, {cz-h, cz-h, cz+h, cz+h},
                           {0, 1, 1, 0}, {0, 0, 1, 1}, 0xffffffffu, 8);
-                flushDraped(tex, 0.03f);
+                flushDraped(tex, 0.03f, cv4engine::mapLayerDepth("GROUND"));
             };
             /* Blob shadows: the quad named by the unit's <ShadowDef>, drawn in
              * one batch per texture after all units are placed. */
@@ -3358,7 +3386,7 @@ int main(int argc, char** argv)
                         else put(m);
                     }
                 }
-                flushDraped(borderTex, 0.03f);
+                flushDraped(borderTex, 0.03f, cv4engine::mapBorderDepth());
             }
             if (!effectsReady) {
                 effectsReady = true;
@@ -3441,8 +3469,15 @@ int main(int argc, char** argv)
                         to[k] = &e;
                     }
                     if (it.art.own) {
+                        /* Where the model's own origin is, with its size and turn: what is not
+                         * placed by a node of its own hangs there (art define's fScale included). */
                         cv4engine::EffectPlace root; root.x = w[12]; root.z = w[14];
-                        root.y = w[13] + (ground ? worldRenderer.height().at(root.x, root.z) : 0.0f);
+                        root.y = w[13] + m->yShift() * w[5] + (ground ? worldRenderer.height().at(root.x, root.z) : 0.0f);
+                        const float ms = m->scale() * K;
+                        for (int r = 0; r < 3; ++r) {                    /* east, north, up */
+                            const int c = r == 0 ? 0 : r == 1 ? 8 : 4;
+                            root.axis[r][0] = w[c] * ms; root.axis[r][2] = w[c + 1] * ms; root.axis[r][1] = w[c + 2] * ms;
+                        }
                         fxTo.hold(key + "#" + std::to_string(i), it.art, root, &to);
                     } else if (!to.empty() && to[0]) fxTo.hold(key + "#" + std::to_string(i), it.art, *to[0]);
                 }
@@ -3455,14 +3490,38 @@ int main(int argc, char** argv)
             const bool bare = (mapView->mask & cv4engine::MapView::Bare) != 0;
             if (bgfx::isValid(nifProg) && !bare) {
                 plotRenderer.unseenLight = g_fog.active() ? cv4engine::FogOfWar::kSeen : 1.0f;
-                plotRenderer.update(plotList, plots, gridW, gridH, worldRenderer.height(),
+                plotRenderer.inView = [&](int x, int y) { return onScreen(worldOffX + (x + 0.5f) * cellSize, worldOffZ + (y + 0.5f) * cellSize); };
+                /* A hidden layer of the map's own: the land is laid out without it. */
+                std::shared_ptr<const cv4engine::PlotList> landList = plotList;
+                if (plotList && (!layerOn.improvements || !layerOn.resources || !layerOn.units)) {
+                    static std::shared_ptr<const cv4engine::PlotList> from, made;
+                    static int madeFor = -1;
+                    const int without = (layerOn.improvements ? 0 : 1) | (layerOn.resources ? 0 : 2) | (layerOn.units ? 0 : 4);
+                    if (from != plotList || madeFor != without) {
+                        auto copy = std::make_shared<cv4engine::PlotList>(*plotList);
+                        copy->plots.clear();
+                        if (without & 4) copy->enemies.clear();        /* the mark under an enemy on the player's land */
+                        for (cv4engine::PlotList::Plot p : plotList->plots) {
+                            if (without & 1) { p.improvement = -1; p.worked = p.irrigated = false; }
+                            if (without & 2) p.bonus = -1;
+                            if (p.improvement >= 0 || p.bonus >= 0) copy->plots.push_back(p);
+                        }
+                        from = plotList; made = copy; madeFor = without;
+                    }
+                    landList = made;
+                }
+                static std::vector<cv4_plot_snap> noFeatures;
+                if (!layerOn.features) { noFeatures = plots; for (cv4_plot_snap& q : noFeatures) q.feature = 255; }
+                plotRenderer.update(landList, layerOn.features ? plots : noFeatures, gridW, gridH, worldRenderer.height(),
                     [&](int x, int y) {
                         return g_fog.showsPlot(plots[(size_t)y * gridW + x])
                             && onScreen(worldOffX + (x + 0.5f) * cellSize, worldOffZ + (y + 0.5f) * cellSize);
                     }, shotPath ? 1e9 : 6.0);
                 plotRenderer.holdEffects(effects, artDb, worldRenderer.height());
+                plotRenderer.drawGround(nifProg, nifTexSampler);     /* a mod's layers: pictures and colours on the ground */
                 for (const auto* ch : plotRenderer.visible()) {
-                    plotRenderer.draw(*ch, nifProg, nifTexSampler);
+                    /* A chunk without plots of its own is of features that tile (ice). */
+                    cityRenderer.draw(ch->mesh, nifProg, nifTexSampler, cv4engine::mapLayerDepth(ch->members.empty() ? "FEATURES" : "IMPROVEMENTS"));
                     for (size_t gi = 0; gi < ch->goals.size(); ++gi) {
                         const auto& g = ch->goals[gi];
                         if (!g_fog.showsPlot(plots[(size_t)g.plot]) || !onScreen(g.x, g.z)) continue;
@@ -3483,7 +3542,7 @@ int main(int argc, char** argv)
                                                 g.play >= 0 ? g.play : landClipOf(g.plot, g.wild), g.plot);
                             nif = it->second;
                         }
-                        if (!m || !m->hasGeom()) continue;
+                        if (!m || (!m->hasGeom() && fxOf(m, nif, true).items.empty())) continue;
                         const float a = -g.rot * cv4engine::kPi / 180.0f;
                         const float co = cosf(a) * g.scale, si = sinf(a) * g.scale;
                         const float w[16] = {
@@ -3507,6 +3566,7 @@ int main(int argc, char** argv)
             static std::map<int, std::vector<cv4engine::NifModel::Cut>> clearings, clearingsNext;
             static unsigned clearFrame = 0;
             static const bool noCuts = getenv("CV4_NO_CUTS") != nullptr;      /* for measuring */
+            static const bool oneTreePiece = getenv("CV4_ONE_TREE_PIECE") != nullptr;   /* for comparing: the first piece on the plot's middle */
             const bool gather = !noCuts && clearFrame++ % 16 == 0;
             if (!noCuts && clearFrame % 16 == 2) { clearings.swap(clearingsNext); clearingsNext.clear(); }
             auto clear = [&](float x, float z, float r) {
@@ -3538,7 +3598,9 @@ int main(int argc, char** argv)
                                         float pull = 0.03f,
                                         int light = cv4engine::NifModel::LightSun,
                                         const cv4engine::ArtInfo* art = nullptr) {
-                        if (!m || !m->hasGeom()) return;
+                        if (!m) return;
+                        /* A model without shapes may still be an effect: smoke, as an improvement or a resource. */
+                        if (!m->hasGeom() && !(art && !fxOf(m, art->nif, true).items.empty())) return;
                         /* Non-uniform world-space scale + Y-axis CW rotation.
                          * The rotation is CW looking down (matches the
                          * connection-mask rotMask90CW convention used by
@@ -3568,20 +3630,19 @@ int main(int argc, char** argv)
                     if (p.feature != 255 && !(plotRenderer.hidesFeature((int)i) && artDb.featureSymbol(p.feature))) {
                         const cv4engine::ArtInfo* fai = artDb.feature(p.feature);
                         if (p.feature == floodPlain && waterRenderer.ok()) {}
-                        else if (featureIsDecal(fai))
-                            submitGroundDecal(featureDecalTex(fai), cx, cz, plotY);
-                        else if (!bare)
+                        else if (featureIsDecal(fai)) { if (layerOn.ground) submitGroundDecal(featureDecalTex(fai), cx, cz, plotY); }
+                        else if (!bare && layerOn.features && !(fai && !fai->trees.empty() && !oneTreePiece))   /* trees: below, on the corners */
                             submitAt(ensureModel(fai), 0.0f, 1.0f, 1.0f, 0.0f, 0.03f,
                                      cv4engine::NifModel::LightNone, fai);   /* retail trees are unlit */
                     }
-                    if (p.bonusType != -1 && !bare && !plotRenderer.showsBonus((int)i))
+                    if (p.bonusType != -1 && !bare && layerOn.resources && !plotRenderer.showsBonus((int)i))
                         submitAt(ensureLandArt(artDb.bonus(p.bonusType), (int)i, true),
                                  0.0f, cv4engine::kPropScale, cv4engine::kPropScale, 0.0f, 0.03f,
                                  cv4engine::NifModel::LightSun, artDb.bonus(p.bonusType));
                     /* Improvements (farms, cottages, mines, etc.) and routes
                      * (roads, railroads) — render after features so they sit
                      * on top of grass/tile texture. */
-                    if (p.improvementType >= 0 && !bare && !plotRenderer.showsImprovement((int)i))
+                    if (p.improvementType >= 0 && !bare && layerOn.improvements && !plotRenderer.showsImprovement((int)i))
                         submitAt(ensureLandArt(artDb.improvement(p.improvementType), (int)i, false),
                                  0.0f, cv4engine::kPropScale, cv4engine::kPropScale, 0.0f, 0.03f,
                                  cv4engine::NifModel::LightSun, artDb.improvement(p.improvementType));
@@ -3591,7 +3652,7 @@ int main(int argc, char** argv)
                      * valid rotation angles. Build the plot's 8-bit
                      * "neighbours-with-same-route" mask, ask artDb for a
                      * matching model + rotation, then submit at that rot. */
-                    if (p.routeType >= 0) {
+                    if (p.routeType >= 0 && layerOn.routes) {
                         auto sameRoute = [&](int dgx, int dgy) -> bool {
                             int nx = gx + dgx, ny = gy + dgy;
                             if (nx < 0 || ny < 0 || nx >= (int)gridW || ny >= (int)gridH) return false;
@@ -3621,6 +3682,37 @@ int main(int argc, char** argv)
                                      /*rotation*/ (float)rotDeg,
                                      /*pull*/     0.06f);
                         }
+                    }
+                }
+                /* Forests and the like stand on the corners between plots: a model one
+                 * plot wide for each kind of trees round a corner, with trees in the
+                 * quarters of the plots that have that kind (PlotRenderer::treePieces). */
+                if (!bare && layerOn.features && !oneTreePiece) {
+                    static std::map<std::string, std::string> treeFiles;      /* game path -> file */
+                    static std::vector<cv4engine::NifModel::Cut> treeCuts;
+                    for (const auto& t : plotRenderer.treePieces(artDb, plots, (int)gridW, (int)gridH,
+                             [&](const cv4_plot_snap& q) { return g_fog.showsPlot(q); })) {
+                        const float x = worldOffX + t.cx * cellSize, z = worldOffZ + t.cy * cellSize;
+                        if (!onScreen(x, z)) continue;
+                        auto f = treeFiles.find(*t.file);
+                        if (f == treeFiles.end()) f = treeFiles.emplace(*t.file, artDb.resolve(*t.file)).first;
+                        cv4engine::NifModel* m = ensureModelByPath(f->second, t.scale);
+                        if (!m || !m->hasGeom()) continue;
+                        const float w[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  x, -m->yShift(), z, 1 };
+                        cv4engine::NifModel::Ground g;
+                        g.conform = true; g.pull = 0.03f; g.light = cv4engine::NifModel::LightNone;   /* retail trees are unlit */
+                        treeCuts.clear();
+                        bool lit = false;
+                        for (int k = 0; k < t.count; ++k) {
+                            auto it = clearings.find(t.plots[k]);
+                            if (it != clearings.end()) treeCuts.insert(treeCuts.end(), it->second.begin(), it->second.end());
+                            lit |= g_fog.showsUnits(plots[(size_t)t.plots[k]]);
+                        }
+                        if (!treeCuts.empty()) g.cuts = &treeCuts;
+                        clearFor(m, w);
+                        m->render(w, nifProg, nifTexSampler, BGFX_INVALID_HANDLE, &g);
+                        if (lit) holdFixture(m, f->second, "trees" + std::to_string(t.feature) + "/" + std::to_string(t.cy * ((int)gridW + 1) + t.cx), w, true);
+                        ++drawn;
                     }
                 }
             }
@@ -3662,7 +3754,7 @@ int main(int argc, char** argv)
             /* The Great Wall: along the edge of its owner's land, wherever more
              * land of the same landmass lies beyond. A plot's edge takes four
              * segments between two towers (37 of 180 units each). */
-            if (cities && bgfx::isValid(nifProg)) for (const cv4engine::CityInfo& c : *cities) {
+            if (cities && layerOn.cities && bgfx::isValid(nifProg)) for (const cv4engine::CityInfo& c : *cities) {
                 if (!c.greatWall || c.x < 0 || c.y < 0 || c.x >= (int)gridW || c.y >= (int)gridH) continue;
                 static const std::string segFile = artDb.resolve("Art/Structures/Buildings/Great_Wall/Great_Wall_1Unit.nif");
                 static const std::string towFile = artDb.resolve("Art/Structures/Buildings/Great_Wall/Great_Wall_Tower.nif");
@@ -3718,7 +3810,7 @@ int main(int argc, char** argv)
                                             [&](float x, float z) { return worldRenderer.height().at(x, z); });
             /* Names on the map, below the city bars. Like those they do not
              * grow past their size at the normal zoom. */
-            if (cityViewX < 0 && !bare) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
+            if (cityViewX < 0 && !bare && layerOn.signs) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
                 if (s.x < 0 || s.y < 0 || s.x >= (int)gridW || s.y >= (int)gridH) continue;
                 if (!g_fog.showsPlot(plots[(size_t)s.y * gridW + s.x])) continue;
                 const float x = worldOffX + (s.x + 0.5f) * cellSize, z = worldOffZ + (s.y + 0.5f) * cellSize;
@@ -3735,7 +3827,7 @@ int main(int argc, char** argv)
                 }
                 cityRenderer.drawSign(s.text, frame, (0.5f + 0.5f * cl[0] / cl[3]) * W, (0.5f - 0.5f * cl[1] / cl[3]) * H, k);
             }
-            if (cities && bgfx::isValid(nifProg)) {
+            if (cities && layerOn.cities && bgfx::isValid(nifProg)) {
                 std::vector<const cv4engine::CityInfo*> bars;
                 for (const cv4engine::CityInfo& c : *cities) {
                     if (c.x < 0 || c.y < 0 || c.x >= (int)gridW || c.y >= (int)gridH) continue;
@@ -3769,7 +3861,7 @@ int main(int argc, char** argv)
                     const auto* cm = cityRenderer.mesh(c, cx, cz, worldRenderer.height(), feeds);
                     if (!cm) continue;
                     for (const auto& q : cm->cuts) clear(q.x, q.z, q.r);
-                    cityRenderer.draw(*cm, nifProg, nifTexSampler);
+                    cityRenderer.draw(*cm, nifProg, nifTexSampler, cv4engine::mapLayerDepth("CITIES"));
                     int bi = 0;
                     for (const auto& b : cm->buildings) {
                         ++bi;
@@ -3885,7 +3977,7 @@ int main(int argc, char** argv)
                         dl->AddText(ImGui::GetFont(), size, p, IM_COL32(255, 255, 255, 255), t.c_str());
                     }
                 }
-                if (bgfx::isValid(ringTex)) flushDraped(ringTex, 0.06f);
+                if (bgfx::isValid(ringTex)) flushDraped(ringTex, 0.06f, cv4engine::kDrawSky - 1);      /* over all that is painted on the ground */
             }
             /* Far out the original fades in its layer of clouds (issue #20). CIV4DetailManager.xml,
              * DF_SKY (Beyond the Sword's file): nothing up to 6000 units from the camera, all of it from 6400 on. The art is
@@ -3946,7 +4038,7 @@ int main(int argc, char** argv)
                     cv4engine::NifModel::Ground g;
                     g.light = cv4engine::NifModel::LightNone;       /* the fog of war hides them like the land */
                     cv4engine::NifModel::bindGround(g);
-                    bgfx::submit(0, nifProg);
+                    bgfx::submit(0, nifProg, cv4engine::kDrawSky);
                 }
             }
             /* The stars behind a round world (ART_GLOBEVIEW_NIGHTSKY: one ball with NightSky.dds on it,
@@ -4275,7 +4367,7 @@ int main(int argc, char** argv)
                 /* The player's own units on each plot, for the lights by the flag: id, moves. */
                 std::map<uint32_t, std::vector<std::pair<int, int>>> stacks;
                 for (const cv4_unit_snap& u : units) {
-                    if (bare || farUnits) break;
+                    if (bare || farUnits || !layerOn.units) break;
                     if (u.x < 0 || u.y < 0 || u.x >= (int)gridW || u.y >= (int)gridH) continue;
                     const uint32_t pidx = (uint32_t)u.y * gridW + (uint32_t)u.x;
                     if (pidx >= plots.size() || !g_fog.showsUnits(plots[pidx])) continue;
@@ -4425,7 +4517,7 @@ int main(int argc, char** argv)
 
                 /* Units that are walking, fighting or doing something once. */
                 for (const auto& sh : unitActors.shown()) {
-                    if (bare || farUnits) break;
+                    if (bare || farUnits || !layerOn.units) break;
                     const cv4engine::UnitState& u = *sh.unit;
                     if (!onScreen(sh.x, sh.z)) continue;
                     const int gx = (int)floorf(sh.x - worldOffX), gy = (int)floorf(sh.z - worldOffZ);
@@ -4719,7 +4811,7 @@ int main(int argc, char** argv)
                                      | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA));
                         NifModel::Ground hg; hg.light = NifModel::LightNone; hg.fog = false;
                         NifModel::bindGround(hg);
-                        bgfx::submit(0, nifProg);
+                        bgfx::submit(0, nifProg, cv4engine::kDrawMarks);
                     }
                 }
                 if (!dots.empty()) {
@@ -4786,7 +4878,7 @@ int main(int argc, char** argv)
                                      | BGFX_STATE_MSAA);
                         NifModel::Ground dg; dg.pull = 0.05f; dg.light = NifModel::LightNone; dg.fog = false;
                         NifModel::bindGround(dg);
-                        bgfx::submit(0, nifProg);
+                        bgfx::submit(0, nifProg, cv4engine::kDrawMarks);
                     }
                 }
                 /* Authentic Civ4 selection ring: small pulsing ground circle at
@@ -4807,7 +4899,7 @@ int main(int argc, char** argv)
                     (void)selRY;
                     addDraped({selRX-r, selRX+r, selRX+r, selRX-r}, {selRZ-r, selRZ-r, selRZ+r, selRZ+r},
                               {0, 1, 1, 0}, {0, 0, 1, 1}, 0xffffffffu, 6);
-                    flushDraped(selCircleTex, 0.05f);
+                    flushDraped(selCircleTex, 0.05f, cv4engine::kDrawMarks);
                 }
                 /* As authored: size 1, 60% opacity. The faint blobs of people and
                  * animals barely show that way, so those are drawn stronger. */
@@ -4825,7 +4917,7 @@ int main(int argc, char** argv)
                         }
                         addDraped(px, pz, q.u, q.v, small ? 0xffffffffu : 0x99ffffffu, 3);
                     }
-                    flushDraped(st.second, 0.04f);
+                    flushDraped(st.second, 0.04f, cv4engine::kDrawMarks);
                 }
                 static int lastUnitsDrawn = -1;
                 if (unitsDrawn != lastUnitsDrawn) {
@@ -5014,6 +5106,11 @@ int main(int argc, char** argv)
                             if (k < flyFar) { flyFar = k; cry = f.scape; at = { (f.x + 0.5f - 0.5f * W) * cv4engine::kUnitsPerPlot, 0, (f.y + 0.5f - 0.5f * H_) * cv4engine::kUnitsPerPlot }; }
                         }
                         if (!cry.empty()) audio.hold("patrol/" + cry, cry, (1 - flyFar) * land, &at);
+                        /* What a mod's layers let be heard (map_layers.h, sound=): within three plots. */
+                        for (const auto& s : plotRenderer.sounds(cx, cy, 3.0f)) {
+                            const cv4engine::Audio::Point from{ (s.x - 0.5f * W) * cv4engine::kUnitsPerPlot, 0, (s.y - 0.5f * H_) * cv4engine::kUnitsPerPlot };
+                            audio.hold("layer/" + s.script, s.script, (1 - s.dist) * land, &from);
+                        }
                         /* The plot looked at, once it has been so for half a second. */
                         const int px = ((((int)floorf(cx)) % W) + W) % W, py = std::max(0, std::min(H_ - 1, (int)floorf(cy)));
                         const int here = snd.land[(size_t)py * W + px] - '0';

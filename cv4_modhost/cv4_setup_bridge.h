@@ -19,6 +19,7 @@
 #ifndef CV4_MODHOST_SETUP_BRIDGE_H
 #define CV4_MODHOST_SETUP_BRIDGE_H
 
+#include "Cv4ModQuirks.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
@@ -138,6 +139,8 @@ inline bool initEnv(const std::string& hostDir,
     src += "    sys.modules['Cv4Env'] = _e\n";
     src += "_e.host_dir  = " + pyQuote(hostDir)  + "\n";
     src += "_e.mod_root  = " + pyQuote(modRoot)  + "\n";
+    src += "_e.quirks_dir = " + pyQuote(cv4mods::folder()) + "\n";     /* our folder for this mod, or '' */
+    src += "_e.quirks_own = " + pyQuote(cv4mods::own()) + "\n";        /* the one it gets when there is none */
     src += "_e.bts_root  = " + pyQuote(btsRoot)  + "\n";
     src += "_e.base_root = " + pyQuote(baseRoot) + "\n";
     src += "_e.dll       = " + pyQuote(dllPath()) + "\n";

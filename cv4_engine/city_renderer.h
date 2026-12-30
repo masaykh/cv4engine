@@ -82,7 +82,8 @@ public:
     /* The city's mesh, rebuilt when the city or the ground under it changed. */
     const CityMesh* mesh(const CityInfo& c, float wx, float wz, const TerrainHeight& ground,
                          const SourceWeight& source = nullptr);
-    void draw(const CityMesh& m, bgfx::ProgramHandle prog, bgfx::UniformHandle sampler);
+    /* `depth`: where its see-through pieces come among the map's (mapLayerDepth, map_layers.h). */
+    void draw(const CityMesh& m, bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, uint32_t depth = 0);
     void release();
 
     /* The billboard, painted under the interface. (sx, sy) is where its local

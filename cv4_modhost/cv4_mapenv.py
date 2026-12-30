@@ -141,6 +141,13 @@ if _os is not None:
             _d = _r + _sub
             if _os.path.isdir(_d) and _d not in _mapdirs:
                 _mapdirs.append(_d)
+    # What the host has registered besides: the engine's own map scripts, last.
+    try:
+        _have = [_x.replace('\\', '/').rstrip('/').lower() for _x in _mapdirs]
+        for _d in Cv4Env.map_dirs:
+            _d = _os.path.normpath(_d).replace('\\', '/')
+            if _os.path.isdir(_d) and _d.rstrip('/').lower() not in _have: _mapdirs.append(_d); _have.append(_d.rstrip('/').lower())
+    except Exception: pass
     for _d in _mapdirs:
         if _d not in _front:
             _front.append(_d)

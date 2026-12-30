@@ -316,6 +316,7 @@ struct RawArt
     uint8_t     blend[16]   = {0};
     std::vector<uint8_t> variants[16];
     std::vector<std::string> tiles[16];     /* features that tile on plot corners */
+    std::vector<ArtInfo::Pieces> trees;     /* features of trees: the same for each variety */
     bool played = false;                    /* features: <bAnimated> and no tile art */
     bool symbol = false;                    /* features: one model on the plot (no tile art, not river art) */
 };
@@ -375,6 +376,24 @@ static std::map<std::string, RawArt> readFeatureArtDefs(const pugi::xml_document
             bool any = false;
             for (const auto& t : a.tiles) any |= !t.empty();
             if (any) a.nif.clear();
+        }
+        /* Trees: the same pieces, and a set of them for each variety. */
+        if (!strcmp(n.child_value("TileArtType"), "TILE_ART_TYPE_TREES")) {
+            bool any = false;
+            for (pugi::xml_node v : n.children("FeatureVariety")) {
+                ArtInfo::Pieces set;
+                for (pugi::xml_node p : v.child("FeatureArtPieces").children("FeatureArtPiece")) {
+                    int mask = 0;
+                    std::istringstream words(p.child_value("Connections"));
+                    for (std::string w; words >> w; )
+                        mask |= w == "NW" ? 1 : w == "NE" ? 2 : w == "SE" ? 4 : w == "SW" ? 8 : 0;
+                    if (!mask) continue;
+                    for (pugi::xml_node f : p.children("ModelFile"))
+                        if (*f.child_value()) { set.of[mask].push_back(f.child_value()); any = true; }
+                }
+                a.trees.push_back(set);
+            }
+            if (!any) a.trees.clear();      /* no piece names a quarter: one model on the plot, as before */
         }
         if (!type.empty()) out[type] = a;
     }
@@ -458,6 +477,38 @@ const EffectArt* ArtDb::plotEffect(const std::string& type) const
 {
     auto it = mPlotEffects.find(type);
     return it == mPlotEffects.end() ? nullptr : &it->second;
+}
+
+const EffectArt* ArtDb::layerArt(const std::string& xml, const std::string& type, const std::string& kind, const std::string& tag)
+{
+    const std::string key = xml + '|' + type + '|' + kind + '|' + tag;
+    auto made = mLayerArt.find(key);
+    if (made != mLayerArt.end()) return made->second.nif.empty() ? nullptr : &made->second;
+    EffectArt& a = mLayerArt[key];
+    auto file = mLayerXml.find(xml);
+    if (file == mLayerXml.end()) {
+        /* <Civ4XInfos><XInfos><XInfo><Type>..</Type><TAG>..</TAG>: every entry's own tags. */
+        file = mLayerXml.emplace(xml, std::map<std::string, std::map<std::string, std::string>>()).first;
+        for (const auto& d : openModularXml(mRoots, xml))
+            for (pugi::xml_node list : d->document_element().children())
+                for (pugi::xml_node e : list.children()) {
+                    const std::string t = e.child_value("Type");
+                    if (t.empty()) continue;
+                    for (pugi::xml_node c : e.children()) if (*c.child_value()) file->second[t][c.name()] = c.child_value();
+                }
+    }
+    std::string names;
+    auto entry = file->second.find(type);
+    if (entry != file->second.end()) { auto v = entry->second.find(tag); if (v != entry->second.end()) names = v->second; }
+    if (names.empty()) names = tag;          /* not a tag of the entry: the name itself (feature:FEATURE_X) */
+    if (kind == "effect") { if (const EffectArt* e = effect(names)) a = *e; }
+    else if (kind == "feature" || kind == "improvement") {
+        const std::map<std::string, EffectArt>& looks = kind == "feature" ? mFeatureLooks : mImprovementLooks;
+        auto l = looks.find(names);
+        if (l != looks.end()) a = l->second;
+    }
+    if (a.nif.empty()) fprintf(stderr, "[layers] %s: <%s> names %s, which is no %s with a model\n", type.c_str(), tag.c_str(), names.c_str(), kind.c_str());
+    return a.nif.empty() ? nullptr : &a;
 }
 
 const EffectArt* ArtDb::attachable(const std::string& type)
@@ -626,6 +677,7 @@ bool ArtDb::load()
                 ai.kfm         = resolve(r.kfm);
                 ai.fScale      = r.fScale;
                 for (int k = 0; k < 16; ++k) ai.tiles[k] = r.tiles[k];
+                ai.trees       = r.trees;
                 ai.shadowNif   = resolve(r.shadowNif);
                 ai.shadowScale = r.shadowScale;
                 ai.detail      = resolve(r.detail);
@@ -674,6 +726,16 @@ bool ArtDb::load()
         fprintf(stderr, "[artdb] feature %s is played as an effect (%s)\n", featInfos[i].type.c_str(), turns ? "faces the camera" : "no shapes");
         f.nif.clear();
     }
+    /* Every feature by its type, for a map layer's art="feature:TAG" (layerArt). */
+    mFeatureLooks.clear(); mImprovementLooks.clear(); mLayerArt.clear(); mLayerXml.clear();
+    for (size_t i = 0; i < featInfos.size() && i < mFeatures.size(); ++i) {
+        EffectArt a;
+        a.nif = !mFeatures[i].shaderNif.empty() ? mFeatures[i].shaderNif : mFeatures[i].nif;
+        if (mFeatureEffects.count((int)i)) a.nif = mFeatureEffects[(int)i].nif;
+        a.scale = mFeatures[i].fScale > 0 ? mFeatures[i].fScale : 1.0f;
+        a.still = featureStill[i] != 0;
+        if (!a.nif.empty()) mFeatureLooks[featInfos[i].type] = a;
+    }
     /* A plot effect is drawn as the feature its <DefaultFeatureGraphics> names
      * (CvPlot::updateFeatureSymbol in the mod's DLL). */
     mPlotEffects.clear();
@@ -696,6 +758,12 @@ bool ArtDb::load()
     merge(bonusInfos,  bonusArt,  mBonuses);
     merge(terrInfos,   terrArt,   mTerrains);
     merge(impInfos,    impArt,    mImprovements);
+    for (size_t i = 0; i < impInfos.size() && i < mImprovements.size(); ++i) {       /* for layerArt */
+        EffectArt a;
+        a.nif = !mImprovements[i].shaderNif.empty() ? mImprovements[i].shaderNif : mImprovements[i].nif;
+        a.scale = mImprovements[i].fScale > 0 ? mImprovements[i].fScale : 1.0f;
+        if (!a.nif.empty()) mImprovementLooks[impInfos[i].type] = a;
+    }
     merge(routeInfos,  routeArt,  mRoutes);
 
     /* Units: CIV4UnitInfos.xml (Type + nested Early/Middle/LateArtDefineTag) →

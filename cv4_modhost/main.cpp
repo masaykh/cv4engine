@@ -19,6 +19,7 @@
 #include "cv4_ipc.h"
 #include "Cv4SaveLoad.h"
 #include "Cv4ProgramDir.h"
+#include "Cv4ModQuirks.h"
 
 /* Generated client stubs + Utility facade + host-local iface impls. */
 
@@ -338,7 +339,13 @@ static int run_python(const char* script)
 /* A civilization and leader for each slot that wants a random one. AoE's
  * CvGame::init picks them itself; the standard rules leave it to the EXE. No
  * civilization or leader comes twice while there are others. */
-static bool pick_random_civs(HMODULE h, void* globals, void* ic, int activeSlots)
+/* `early`: before CvGame::init, as the original's program does it, and only for
+ * players with neither a civilization nor a leader. Rules that fill the gaps
+ * themselves in init (Ashes of Erebus) do it with a generator that is not seeded
+ * yet, and gave everyone the same civilization in every game (issue #40). What is
+ * half chosen (a mod's "random good leader") is left to the rules, and to the
+ * second call after init. */
+static bool pick_random_civs(HMODULE h, void* globals, void* ic, int activeSlots, bool early = false)
 {
     typedef int   (__thiscall *SlotGet)(void*, int);
     typedef void  (__thiscall *SlotSet)(void*, int, int);
@@ -378,6 +385,7 @@ static bool pick_random_civs(HMODULE h, void* globals, void* ic, int activeSlots
         if (status != pathA::SS_TAKEN && status != pathA::SS_COMPUTER) continue;
         int civ = getCiv(ic, s), leader = getLeader(ic, s);
         if (civ >= 0 && leader >= 0) continue;
+        if (early && (civ >= 0 || leader >= 0)) continue;
         for (int again = 0; civ < 0 && again < 2; ++again) {
             std::vector<int> may;
             for (int c = 0; c < nc; ++c) {
@@ -388,14 +396,14 @@ static bool pick_random_civs(HMODULE h, void* globals, void* ic, int activeSlots
             }
             if (!may.empty()) civ = may[(size_t)rand() % may.size()];
         }
-        if (civ < 0) return false;
+        if (civ < 0) { if (early) continue; return false; }
         for (int again = 0; leader < 0 && again < 2; ++again) {
             std::vector<int> may;
             for (int l = 0; l < nl; ++l)
                 if (leads(civInfo(globals, civ), l) && (again || !leaderUsed[(size_t)l])) may.push_back(l);
             if (!may.empty()) leader = may[(size_t)rand() % may.size()];
         }
-        if (leader < 0) return false;
+        if (leader < 0) { if (early) continue; return false; }
         civUsed[(size_t)civ] = leaderUsed[(size_t)leader] = 1;
         setCiv(ic, s, civ); setLeader(ic, s, leader);
         fprintf(stderr, "[start] slot %d: random civilization %d, leader %d\n", s, civ, leader);
@@ -513,6 +521,26 @@ static void assign_player_colors(HMODULE h, void* globals, void* ic, int activeS
  * where a fault would take the game with it. A slot that faults is simply
  * marked invalid.
  */
+/* Has any player's colour changed since this was last asked? */
+static bool player_colors_changed(HMODULE h)
+{
+    typedef void* (__cdecl *GetPlayerFn)(int);
+    typedef int (__thiscall *GetIntFn)(void*);
+    static GetPlayerFn getPlayer = (GetPlayerFn)cv4::proc(h, "?getPlayerNonInl@CvPlayerAI@@SAAAV1@W4PlayerTypes@@@Z");
+    static GetIntFn getPlayerColor = (GetIntFn)cv4::proc(h, "?getPlayerColor@CvPlayer@@QBE?AW4PlayerColorTypes@@XZ");
+    static std::vector<int> last;
+    if (!getPlayer || !getPlayerColor) return false;
+    std::vector<int> now((size_t)pathA::kMaxSlots, -1);
+    for (int s = 0; s < pathA::kMaxSlots; ++s) {
+        __try { if (void* p = getPlayer(s)) now[(size_t)s] = getPlayerColor(p); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { now[(size_t)s] = -1; }
+    }
+    if (now == last) return false;
+    const bool first = last.empty();
+    last = now;
+    return !first;
+}
+
 static void post_player_colors(cv4_ipc_conn* c, HMODULE h, void* globals)
 {
     typedef void* (__cdecl   *GetPlayerFn)(int);
@@ -1053,11 +1081,16 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tsea = gc.getInfoTypeForString('IMPROVEMENT_WATER_WORKED')\n"
         "\timps = {}; bons = {}; own = {}; rows = []\n"
         /* Layers of a mod's own plot data (plot effects of Ashes of Erebus): cv4_layers.py. */
-        "\ttry:\n\t\timport cv4_layers\n\t\tlay = cv4_layers.sources(C)\n\texcept: lay = []\n"
+        "\ttry:\n\t\timport cv4_layers\n\t\tlay = cv4_layers.sources(C); dark = cv4_layers.unrevealed(lay)\n\texcept: lay = []; dark = []\n"
         "\thostile = hasattr(C.CyUnit, 'isAlwaysHostile')\n"
         "\tfor n in xrange(m.numPlots()):\n"
         "\t\tp = m.plotByIndex(n)\n"
-        "\t\tif not CV4_ALL and not p.isRevealed(t, False): continue\n"
+        /* A plot the player has not revealed: only what a layer shows there all the same (fog="always"). */
+        "\t\tif not CV4_ALL and not p.isRevealed(t, False):\n"
+        "\t\t\tfor one in dark:\n"
+        "\t\t\t\te = one[1](p)\n"
+        "\t\t\t\tif e >= 0 and cv4_layers.always(one, e, gc): one[2][e] = 1; rows.append('V %d %d %d\\n' % (one[0], n, e))\n"
+        "\t\t\tcontinue\n"
         "\t\tfor one in lay:\n"
         "\t\t\te = one[1](p)\n"
         "\t\t\tif e >= 0: one[2][e] = 1; rows.append('V %d %d %d\\n' % (one[0], n, e))\n"
@@ -1087,7 +1120,7 @@ static void post_plot_snapshot(cv4_ipc_conn* c, bool verbose)
         "\tf = open(r'@OUT@', 'wb')\n"
         "\tfor i in imps.keys(): f.write('I %d %s\\n' % (i, gc.getImprovementInfo(i).getType()))\n"
         "\tfor b in bons.keys(): f.write('R %d %s\\n' % (b, gc.getBonusInfo(b).getType()))\n"
-        "\tif lay: cv4_layers.names(f.write, lay, gc)\n"
+        "\ttry: cv4_layers.names(f.write, lay, gc)\n\texcept: pass\n"
         "\town[-1] = 1\n"
         "\tfor o in own.keys():\n"
         "\t\tq = o\n"
@@ -1207,11 +1240,11 @@ static void read_slots(HMODULE h, void* globals)
     CountFn count = (CountFn)cv4::proc(h, "?getMaxCivPlayers@CvGlobals@@QBEHXZ");
     TypeFn  type  = (TypeFn)cv4::proc(h, "?getInfoTypeForString@CvGlobals@@QBEHPBD_N@Z");
     if (!count || !type) return;
-    const bool aoe = type(globals, "CIVILIZATION_ORC", true) >= 0 && type(globals, "CIVILIZATION_DEMON", true) >= 0;
+    /* What our folder for the mod says (cv4_engine/mods/<mod>/mod.json). */
     pathA::kMaxCivSlots = pathA::kOrcSlot = count(globals);
-    pathA::kBarbs    = aoe ? 3 : 1;
+    pathA::kBarbs    = cv4mods::number("game", "barbarian_players", 1);
     pathA::kMaxSlots = pathA::kMaxCivSlots + pathA::kBarbs;
-    Cv4PythonFacade::xpScale()   = aoe ? 100 : 1;
+    Cv4PythonFacade::xpScale()   = cv4mods::number("game", "experience_scale", 1);
     cv4::save_shape().civs       = pathA::kMaxCivSlots;
     cv4::save_shape().players    = pathA::kMaxSlots;
     cv4::save_shape().playerRead = 64;      /* the same in the DLLs checked (AoE, Rhye) */
@@ -1248,6 +1281,7 @@ struct PlotCalls {
     typedef int   (__thiscall *IntOf)(void*, int);
     typedef void* (__thiscall *At)(void*, int);
     Int gridW, gridH, terrain, feature, improvement, route, owner;
+    Int featureVariety;      /* may be missing: then every feature is of its first variety */
     Yes wrapX, wrapY, peak, hills, water, northOfRiver, westOfRiver;
     IntOf bonus; At at; bool ok;
 };
@@ -1266,6 +1300,7 @@ static const PlotCalls& plot_calls()
     CV4_PLOT(at,    "?plotByIndex@CvMap@@QBEPAVCvPlot@@H@Z");
     CV4_PLOT(terrain, "?getTerrainType@CvPlot@@QBE?AW4TerrainTypes@@XZ");
     CV4_PLOT(feature, "?getFeatureType@CvPlot@@QBE?AW4FeatureTypes@@XZ");
+    *(void**)&f.featureVariety = (void*)cv4::proc(h, "?getFeatureVariety@CvPlot@@QBEHXZ");
     CV4_PLOT(bonus,   "?getBonusType@CvPlot@@QBE?AW4BonusTypes@@W4TeamTypes@@@Z");
     CV4_PLOT(improvement, "?getImprovementType@CvPlot@@QBE?AW4ImprovementTypes@@XZ");
     CV4_PLOT(route,   "?getRouteType@CvPlot@@QBE?AW4RouteTypes@@XZ");
@@ -1324,6 +1359,10 @@ static int post_map_snapshot(cv4_ipc_conn* c, void* pMap, bool verbose)
         uint8_t f = 0;
         if (riverS) f |= 0x04; /* river on S edge */
         if (riverE) f |= 0x08; /* river on E edge */
+        if (eFeature >= 0 && f_.featureVariety) {      /* which of the feature's looks: bits 4-7 */
+            const int v = f_.featureVariety(p);
+            f |= (uint8_t)((v < 0 ? 0 : v > 15 ? 15 : v) << 4);
+        }
         snaps[i].flags           = f;
         snaps[i].ownerPlayer     = (int16_t)eOwner;
         snaps[i].bonusType       = (int16_t)eBonus;
@@ -1463,42 +1502,16 @@ static void resolve_type_defines(HMODULE h, void* globals, bool forSave)
             { "DEEP_WATER_TERRAIN",           "TERRAIN_OCEAN"            },
             { "SHALLOW_WATER_TERRAIN",        "TERRAIN_COAST"            },
             { "GLOBAL_WARMING_TERRAIN",       "TERRAIN_DESERT"           },
-            /* Promotions (CvPlayer::addFreeUnit + unit-event paths) */
-            { "STARTING_SETTLER_PROMOTION",   "PROMOTION_STARTING_SETTLER" },
-            { "GREAT_COMMANDER_PROMOTION",    "PROMOTION_GREAT_COMMANDER"  },
-            { "HIDDEN_NATIONALITY_PROMOTION", "PROMOTION_HIDDEN_NATIONALITY"},
-            { "MUTATED_PROMOTION",            "PROMOTION_MUTATED"          },
-            { "POISONED_PROMOTION",           "PROMOTION_POISONED"         },
-            { "WITHDRAW_PROMOTION",           "PROMOTION_WINDED"           },
-            { "NULL_PROMOTION",               "PROMOTION_NO_PROMOTION"     },
-            /* The rest of what the DLL reads with getDefineINT although the
-             * XML holds text: such a read returns a pointer, and using it as
-             * an index crashes (updateShroudedUnits, claimFort). Complete as
-             * of 2026-12-28, by comparing the GlobalDefines files of all four
-             * layers and the modules with every getDefineINT in the DLL. */
-            { "PROMOTION_INVISIBLE_SHROUD",   "PROMOTION_SHROUDED"         },
-            { "MISCAST_PROMOTION",            "PROMOTION_BURNOUT"          },
-            { "MIST_FEATURE",                 "FEATURE_MIST"               },
-            { "FLAMES_FEATURE",               "FEATURE_FLAMES"             },
-            { "FLAMES_EXPIRE_EFFECT",         "FEATURE_FOREST_BURNT"       },
-            { "FLAMES_SPREAD_EFFECT",         "IMPROVEMENT_SMOKE"          },
-            { "BONUS_MANA",                   "BONUS_MANA"                 },
-            { "BONUSCLASS_MANA",              "BONUSCLASS_MANA"             },
+            /* What the original's rules read with getDefineINT although the XML
+             * holds text: such a read returns a pointer, and using it as an index
+             * crashes. A mod's own ones are in its mod.json ("text_defines"). */
             { "CAPITAL_BUILDINGCLASS",        "BUILDINGCLASS_PALACE"        },
-            { "COMMANDER_UNITCLASS",          "UNITCLASS_COMMANDER"         },
-            { "FORT_COMMANDER_UNITCLASS",     "UNITCLASS_FORT_COMMANDER"    },
-            { "SLAVE_UNITCLASS",              "UNITCLASS_SLAVE"             },
-            { "WORKER_UNITCOMBAT",            "UNITCOMBAT_WORKER"           },
             { "DEFAULT_SPECIALISTCLASS",      "SPECIALISTCLASS_CITIZEN"     },
-            { "EQUIPMENT_HOLDER",             "EQUIPMENT_CONTAINER"         },
             { "INITIAL_CITY_ROUTE_TYPE",      "ROUTE_ROAD"                  },
             { "LAND_IMPROVEMENT",             "IMPROVEMENT_LAND_WORKED"     },
             { "WATER_IMPROVEMENT",            "IMPROVEMENT_WATER_WORKED"    },
             { "RUINS_IMPROVEMENT",            "IMPROVEMENT_CITY_RUINS"      },
             { "NUKE_FEATURE",                 "FEATURE_FALLOUT"             },
-            { "RANDOM_CIVILIZATION",          "CIVILIZATION_RANDOM"         },
-            { "SPECIALUNIT_BIRD",             "SPECIALUNIT_BIRD"            },
-            { "SPECIALUNIT_SPELL",            "SPECIALUNIT_SPELL"           },
         };
         for (auto& p : pairs) {
             int idx = getInfoType(globals, p.type, true);
@@ -1506,6 +1519,12 @@ static void resolve_type_defines(HMODULE h, void* globals, bool forSave)
             fprintf(stderr, "[start] %s = %s (idx %d)\n",
                     p.def, p.type, idx);
         }
+        if (const cv4cfg::Section* own = cv4mods::part("text_defines"))
+            for (cv4cfg::Section::const_iterator p = own->begin(); p != own->end(); ++p) {
+                const int idx = getInfoType(globals, p->second.c_str(), true);
+                setDefineINT(globals, p->first.c_str(), idx);
+                fprintf(stderr, "[start] %s = %s (idx %d)\n", p->first.c_str(), p->second.c_str(), idx);
+            }
         /* A new game has set these already, from the setup screen. */
         if (forSave) {
             struct { const char* def; const char* type; } standard[] = {
@@ -1516,25 +1535,23 @@ static void resolve_type_defines(HMODULE h, void* globals, bool forSave)
                 { "STANDARD_TURNTIMER",      "TURNTIMER_MEDIUM"      },
                 { "STANDARD_CALENDAR",       "CALENDAR_DEFAULT"      },
                 { "STANDARD_HANDICAP",       "HANDICAP_NOBLE"        },
-                { "ORC_CIVILIZATION",        "CIVILIZATION_ORC"      },
-                { "ORC_LEADER",              "LEADER_ORC"            },
-                { "ANIMAL_CIVILIZATION",     "CIVILIZATION_ANIMAL"   },
-                { "ANIMAL_LEADER",           "LEADER_ANIMAL"         },
-                { "DEMON_CIVILIZATION",      "CIVILIZATION_DEMON"    },
-                { "DEMON_LEADER",            "LEADER_DEMON"          },
-                { "BARBARIAN_CIVILIZATION",  "CIVILIZATION_ORC"      },
-                { "BARBARIAN_LEADER",        "LEADER_ORC"            },
+                { "BARBARIAN_CIVILIZATION",  "CIVILIZATION_BARBARIAN" },
+                { "BARBARIAN_LEADER",        "LEADER_BARBARIAN"      },
             };
+            /* The mod's own (mod.json, "text_defines_of_a_save") come after the
+             * original's and so win: a mod may name its barbarians otherwise. */
+            std::vector<std::pair<std::string, std::string> > all;
+            for (auto& p : standard) all.push_back(std::make_pair(std::string(p.def), std::string(p.type)));
+            if (const cv4cfg::Section* own = cv4mods::part("text_defines_of_a_save"))
+                for (cv4cfg::Section::const_iterator p = own->begin(); p != own->end(); ++p) all.push_back(*p);
             typedef int (__thiscall *GetFn)(void*, const char*);
             GetFn getDefine = (GetFn)cv4::proc(h, "?getDefineINT@CvGlobals@@QBEHPBD@Z");
-            for (auto& p : standard) {
-                int idx = getInfoType(globals, p.type, true);
-                if (idx < 0 && !strcmp(p.def, "BARBARIAN_CIVILIZATION")) idx = getInfoType(globals, "CIVILIZATION_BARBARIAN", true);
-                if (idx < 0 && !strcmp(p.def, "BARBARIAN_LEADER"))       idx = getInfoType(globals, "LEADER_BARBARIAN", true);
+            for (auto& p : all) {
+                const int idx = getInfoType(globals, p.second.c_str(), true);
                 /* A mod with other names has made its own a number already. */
-                const int own = getDefine ? getDefine(globals, p.def) : -1;
+                const int own = getDefine ? getDefine(globals, p.first.c_str()) : -1;
                 if (idx < 0 && own > 0 && own < 10000) continue;
-                setDefineINT(globals, p.def, idx);
+                setDefineINT(globals, p.first.c_str(), idx);
             }
         }
     }
@@ -1934,9 +1951,11 @@ int main(int argc, char** argv)
     const char* bts_root  = btsDir.c_str();
     const char* base_root = baseDir.c_str();
     /* The player's settings, shared by both programs. */
-    std::string options = home_file("cv4_options.txt");
+    std::string options = home_file("cv4_settings.json");
     for (int i = 1; i + 1 < argc; ++i) if (strcmp(argv[i], "--options") == 0) options = argv[i + 1];
     cv4bridge::optionsPath() = options;
+    cv4saves::settingsStart(options, cv4cfg::modOf(modDir));
+    cv4mods::open(home_file(""), cv4cfg::modOf(modDir), modDir);
     if (cv4saves::cheatCode()) { Cv4UtilityFacade::cheats() = 1; fprintf(stderr, "[modhost] cheat code set: testing keys on\n"); }
     {
         std::string d = cv4saves::folder();
@@ -1947,7 +1966,7 @@ int main(int argc, char** argv)
     for (int i = 1; i + 1 < argc; ++i) if (strcmp(argv[i], "--home") == 0) home = argv[i + 1];
     char self[MAX_PATH] = "";
     GetModuleFileNameA(NULL, self, sizeof self);
-    const std::string engineArgs = std::string(" --root \"") + mod_root + "\" --bts \"" + bts_root + "\" --base \"" + base_root + "\" --options \"" + options
+    const std::string engineArgs = std::string(" --root \"") + mod_root + "\" --bts \"" + bts_root + "\" --base \"" + base_root + "\" --quirks \"" + cv4mods::folder() + "\" --options \"" + options
                                  + "\" --host \"" + self + "\" --home \"" + home + "\"";
 
     std::string otherMod;       /* the folder of the mod to change to */
@@ -2064,6 +2083,16 @@ int main(int argc, char** argv)
      * pythonMapExists() -- which gates CvInitCore's custom-map-option
      * refresh -- and the setup-screen enumeration. */
     cv4bridge::registerMapDirs(mod_root, bts_root, base_root);
+    /* The engine's own map scripts, for every mod and the game without one:
+     * `maps` beside the programs (in the source tree cv4_engine/maps). They come
+     * last, so a mod's script of the same name wins. */
+    {
+        const std::string own[2] = { home_file("maps"), home_file("..\\cv4_engine\\maps") };
+        for (int i = 0; i < 2; ++i) {
+            const DWORD a = GetFileAttributesA(own[i].c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) { cv4_util_add_map_dir(own[i].c_str()); break; }
+        }
+    }
     cv4_util_set_roots(mod_root, bts_root, base_root);
     /* CRITICAL: Pre-load python24.dll AND initialize Python (Py_NoSiteFlag=1,
      * Py_Initialize, create CvPythonExtensions module) BEFORE LoadLibrary on
@@ -3097,9 +3126,10 @@ int main(int argc, char** argv)
                                  * has to come after init(), not before. */
                                 /* Without a script the DLL makes an all-grass
                                  * world; use the mod's own continents instead. */
-                                if (GP.script.empty() &&
-                                    cv4_util_find_map_script("ErebusContinent", 0, 0))
-                                    GP.script = "ErebusContinent";
+                                const std::string* usual = cv4mods::text("game", "map_script");
+                                if (GP.script.empty() && usual &&
+                                    cv4_util_find_map_script(usual->c_str(), 0, 0))
+                                    GP.script = *usual;
                                 else if (GP.script.empty() && cv4_util_find_map_script("Continents", 0, 0))
                                     GP.script = "Continents";
                                 map_script_ready(GP.script.c_str(), h, globals, iface, menuUi);
@@ -3155,6 +3185,7 @@ int main(int argc, char** argv)
                                 /* CvGame::init via CvGlobals::getGame(). */
                                 game = getGame(globals);
                                 fprintf(stderr, "[start] CvGame = %p\n", game);
+                                pick_random_civs(h, globals, ic, activeSlots, true);
                                 STEPCALL("CvGame::init", cvgInit(game, GP_OR(handicap, pathA::HANDICAP_NOBLE)));
                                 /* Players the DLL has brought to life in there (the animals and
                                  * Neanderthals of Caveman2Cosmos) are ready: not to be touched below. */
@@ -3548,6 +3579,11 @@ int main(int argc, char** argv)
                                                     GetExceptionCode());
                                         }
                                     }
+                                    /* A player may come to life in the middle of a game, or take
+                                     * another colour (a leader who breaks away, a civilization
+                                     * that returns): the engine needs the colours again, or that
+                                     * player's borders are not drawn at all (issue #42). */
+                                    if (tick % 70 == 35 && player_colors_changed(h)) post_player_colors(c, h, globals);
                                     if (hot || tick % 7 == 5) {
                                         __try { post_city_snapshot(c, tick % 70 == 5); }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {

@@ -1,7 +1,10 @@
 <?xml version="1.0"?>
 <!-- The layers of the map, lowest first. Each is drawn over the ones before it.
      These are the original's; a mod adds its own in mods/<its folder>/map_layers.xml
-     (or brings Cv4MapLayers.xml itself). See docs/MAP_LAYERS.md. -->
+     (or brings Cv4MapLayers.xml itself). See docs/MAP_LAYERS.md.
+     A mod's file may name one of these to hide it (hidden="1"), to let the player
+     switch it (switch="1"), or to give it another place (order, after, before).
+     TERRAIN is always drawn. -->
 <MapLayers>
     <Layer name="TERRAIN"      order="0"/>
     <Layer name="GROUND"       order="100"/>

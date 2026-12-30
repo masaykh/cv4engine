@@ -15,5 +15,7 @@ __pycache__/
 /cv4_engine/_fpk_cache/
 /cv4_modhost/_rules/
 /cv4_modhost/cv4_options.txt
+/cv4_modhost/cv4_settings.json*
 /cv4_modhost/*.tsv
 /cv4_modhost/ui_*.txt
+/cv4_engine/mods/*/pyc/

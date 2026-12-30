@@ -883,9 +883,16 @@ def snapshot():
 
 # ---- driver --------------------------------------------------------------------
 
+QUIET_LAST = [None]
 def popup_lines():
     """The open pop-up window, layout in cv4_ipc.h."""
     s = U.popup()
+    if s and cv4_popup.quiet():
+        # Passed over unseen; one that does not go away on OK is shown after all.
+        serial = int(s.split(u"\x02")[0].split(u"\x03")[0])
+        if QUIET_LAST[0] != serial:
+            QUIET_LAST[0] = serial; U.popup_click(serial, -1)
+            return ""
     p = cv4_popup.current()
     if not s or getattr(p, "first", 0): return script_popup()
     parts = s.split(u"\x02")

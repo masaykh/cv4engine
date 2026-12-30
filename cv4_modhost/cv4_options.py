@@ -27,6 +27,7 @@ VOLUMES = (('VOLUME_MASTER', 'TXT_KEY_OPTIONS_MASTERVOLUME'), ('VOLUME_MUSIC', '
            ('VOLUME_AMBIENCE', 'TXT_KEY_OPTIONS_AMBIENCEVOLUME'), ('VOLUME_INTERFACE', 'TXT_KEY_OPTIONS_INTERFACEVOLUME'))
 STOPS = 20
 LEVEL = [16, 19, 19, 19, 19, 19]     # as cv4_engine/main.cpp
+USUAL_LEVEL = tuple(LEVEL)
 NO_MOVIES = [0]        # GRAPHICOPTION_NO_MOVIES, for the film screens
 TAB = [0]              # the tab that shows: 0 Game, 1 Graphics, 2 Audio, 3 Other
 SIZE = [800, 600]      # the window, as the original's script sets it (read in hook())
@@ -61,20 +62,34 @@ def _info(i): return _C().CyGlobalContext().getPlayerOptionsInfoByIndex(i)
 # The main menu's Settings page (cv4_engine/settings.cpp) keeps its lines there
 # too: they are read into OTHER and left as they are.
 OTHER = {}
+def _mod():
+    """The section of the mod that runs: its folder's name."""
+    try:
+        import Cv4Env
+        return Cv4Env.mod_root.replace('\\', '/').rstrip('/').split('/')[-1]
+    except: return ''
+
+def _doc():
+    """The settings file as it is now, {} when it is not there or cannot be read."""
+    import cv4_settings
+    try: return cv4_settings.load(FILE[0]) or {}
+    except: log("settings file not understood: %s" % str(sys.exc_info()[1])); return None
+
 def read():
+    """What holds for this mod: "default" with the mod's own part on top."""
+    import cv4_settings
     CHOSEN.clear(); OTHER.clear(); PUT.clear()
-    try: f = open(FILE[0])
-    except IOError: return
+    doc = _doc()
+    if not doc: return
     names = {}
     for i in range(_count()): names[_info(i).getType()] = i
-    for l in f.readlines():
-        p = l.split()
-        if len(p) >= 2: OTHER[p[0]] = l.split(None, 1)[1].strip()
-        if len(p) == 2 and p[0] in names: CHOSEN[names[p[0]]] = int(p[1] == '1')
-        if len(p) == 2 and p[0] == 'GRAPHICOPTION_NO_MOVIES': NO_MOVIES[0] = int(p[1] == '1')
+    for k, v in cv4_settings.merged(doc, _mod()).items():
+        v = str(v).strip()
+        OTHER[k] = v
+        if k in names: CHOSEN[names[k]] = int(v == '1')
+        if k == 'GRAPHICOPTION_NO_MOVIES': NO_MOVIES[0] = int(v == '1')
         for i in range(6):
-            if len(p) == 2 and p[0] == VOLUMES[i][0] and p[1].isdigit(): LEVEL[i] = min(STOPS - 1, int(p[1]))
-    f.close()
+            if k == VOLUMES[i][0] and v.isdigit(): LEVEL[i] = min(STOPS - 1, int(v))
 
 def write():
     try:
@@ -84,18 +99,21 @@ def write():
         for i in range(6): mine.append((VOLUMES[i][0], LEVEL[i]))
         ks = PUT.keys(); ks.sort()
         mine += [(k, PUT[k]) for k in ks if k != 'GRAPHICOPTION_NO_MOVIES']
-        old = []
-        try: old = open(FILE[0]).read().splitlines()
-        except IOError: pass
-        left = dict(mine); out = []
-        for l in old:
-            k = (l.split() + [''])[0]
-            if left.has_key(k): l = "%s %d" % (k, left.pop(k))
-            out.append(l)
-        out += ["%s %d" % (k, v) for k, v in mine if left.has_key(k)]
-        f = open(FILE[0], 'w')
-        f.write("\n".join(out) + "\n")
-        f.close()
+        # The file as it is now (the engine writes it too), with ours put in: a
+        # setting of the machine under "default", any other in this mod's part.
+        import cv4_settings
+        doc = _doc()
+        if doc is None: return                 # a file we cannot read is not replaced
+        mod = _mod()
+        # What the file does not name and we hold at its usual value stays unnamed:
+        # a mod's part says only what the player changed for it.
+        usual = {'GRAPHICOPTION_NO_MOVIES': 0}
+        for i in range(6): usual[VOLUMES[i][0]] = USUAL_LEVEL[i]
+        now = cv4_settings.merged(doc, mod); before = cv4_settings.text_of(doc)
+        for k, v in mine:
+            if not now.has_key(k) and usual.get(k) == int(v): continue
+            cv4_settings.put(doc, mod, k, int(v))
+        if cv4_settings.text_of(doc) != before: cv4_settings.save(FILE[0], doc)
     except: log("not saved: %s" % str(sys.exc_info()[1]))
 
 def send_volumes():
@@ -447,7 +465,7 @@ def alarm():
 
 def install(C, folder, logger):
     """Before the mod's modules copy the names."""
-    FILE[0] = os.path.join(folder, "cv4_options.txt"); LOG[0] = logger
+    FILE[0] = os.path.join(folder, "cv4_settings.json"); LOG[0] = logger
     try:
         import Cv4Env
         if Cv4Env.options: FILE[0] = Cv4Env.options

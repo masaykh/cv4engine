@@ -93,9 +93,11 @@ def _enumerate_map_scripts():
     import Cv4Env
     own = Cv4Env.mod_root.replace('\\', '/').rstrip('/').lower() + '/'
     limit = _own_maps_only()
+    # The engine's own map scripts (RenderTest) are offered with every mod.
+    engine = [os.path.normpath(Cv4Env.host_dir + x).lower() for x in ('/maps', '/../cv4_engine/maps')]
     for d in _map_dirs():
         # A mod without any map of its own still gets the public ones.
-        if limit and order and not d.replace('\\', '/').lower().startswith(own): break
+        if limit and order and not d.replace('\\', '/').lower().startswith(own) and os.path.normpath(d).lower() not in engine: continue
         try:
             names = os.listdir(d)
         except Exception:

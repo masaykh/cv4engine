@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!-- Ashes of Erebus: its plot effects (flames, mist, haunted and blessed lands, storms)
+     as a layer of their own. See docs/MAP_LAYERS.md for what each word means.
+     Any effect not named here looks like the feature its <DefaultFeatureGraphics> names
+     and replaces the plot's own feature symbol, as the mod's rules have it (trees stay).
+     It is drawn over all that is on its plot: roads, improvements, trees, city buildings
+     and units (band "overhead"; height 0 leaves it on the ground, where the art puts it). -->
+<MapLayers>
+    <Layer name="PLOT_EFFECTS" after="UNITS">
+        <Source plot="getPlotEffectType" count="getNumPlotEffectInfos" info="getPlotEffectInfo"/>
+        <Default band="overhead" height="0" art="feature:DefaultFeatureGraphics" fog="revealed" hides="FEATURES"/>
+    </Layer>
+</MapLayers>

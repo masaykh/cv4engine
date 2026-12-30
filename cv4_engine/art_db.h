@@ -38,6 +38,14 @@ struct ArtInfo
      * `nif` is empty then: no single model in the middle of a plot. */
     std::vector<std::string> tiles[16];
     bool tiled() const { for (const auto& t : tiles) if (!t.empty()) return true; return false; }
+    /* Features with <TileArtType>TILE_ART_TYPE_TREES (forest, jungle): built the
+     * same way, from models one plot wide that stand on the corners between plots
+     * and carry trees only in the quarters named by <Connections>. One entry for
+     * each <FeatureVariety>, the masks and game paths as in `tiles`. A plot is
+     * filled by the four pieces on its corners; `nif` (the first piece) alone is
+     * a quarter of a plot. */
+    struct Pieces { std::vector<std::string> of[16]; };
+    std::vector<Pieces> trees;
     std::string shadowNif;          /* <ShadowDef>: blob shadow quad (units) */
     float       shadowScale = 1.0f;
     std::string runLoop, runEnd;    /* units: what is heard while they move, and as they stop */
@@ -152,6 +160,11 @@ public:
     /* CIV4PlotEffectInfos.xml (mods that have it): the model of the feature a
      * plot effect is drawn as, by PLOT_EFFECT_X. Null if it has none. */
     const EffectArt* plotEffect(const std::string& type) const;
+    /* A map layer's art="kind:TAG" (map_layers.h): what the tag TAG of the entry
+     * `type` in the info file `xml` (under Assets/XML) names. kind: "feature" (a
+     * FEATURE_X: its model), "improvement" (an IMPROVEMENT_X: its model), "effect"
+     * (an EFFECT_X of CIV4EffectInfos.xml). Null if there is no such thing. */
+    const EffectArt* layerArt(const std::string& xml, const std::string& type, const std::string& kind, const std::string& tag);
     /* A feature that is played like an effect instead of standing as a model:
      * an animated one whose shapes turn to the camera (storm clouds, mist) or
      * that is nothing but what hangs on it (flames). Null for all others. */
@@ -186,6 +199,8 @@ public:
 
 private:
     std::map<std::string, EffectArt> mEffects, mAttachables, mPlotEffects;
+    std::map<std::string, EffectArt> mFeatureLooks, mImprovementLooks, mLayerArt;     /* by type; by what was asked */
+    std::map<std::string, std::map<std::string, std::map<std::string, std::string>>> mLayerXml;   /* file, type, tag */
     std::map<int, EffectArt> mFeatureEffects;
     std::vector<uint8_t> mFeatureSymbol;
     std::map<std::string, bool> mEffectsFound;

@@ -197,6 +197,24 @@ def _hud_started(loaded):
         import cv4_saves
         cv4_saves.started(loaded)
     except: _clog("saves ERR %s" % sys.exc_info()[1])
+    # A map script may have things to place that need a running game (the engine's
+    # RenderTest): its cv4AfterStart() is called once a new game on it has begun.
+    if not loaded:
+        try:
+            _ms = sys.modules.get(C.CyMap().getMapScriptName())
+            if _ms is not None and hasattr(_ms, 'cv4AfterStart'):
+                import cv4_popup, time
+                # What it places is not news: a map with every hero and wonder on it
+                # would open hundreds of announcements and films. Nothing new is
+                # shown while it works and for a while after (the rules tell the
+                # scripts of it a little later).
+                cv4_popup.QUIET[0] = time.time() + 600
+                try: _ms.cv4AfterStart()
+                finally: cv4_popup.QUIET[0] = time.time() + 12
+                _clog("map script's cv4AfterStart ran")
+        except:
+            import traceback
+            _clog("map script's cv4AfterStart ERR %s" % traceback.format_exc()[-1200:])
     try:
         import CvEventInterface
         if loaded: CvEventInterface.onEvent(('OnLoad', '', 0, 0, 0, 0, 0, 0))
@@ -593,6 +611,16 @@ try:
         import CvMainInterface as MI
         MI.CyGInterfaceScreen = _ScreenCls
         cv4_options.hook()
+        # What only code can mend for this one mod: host.py in our folder for it
+        # (cv4_engine/mods/README.md). It runs with the mod's scripts loaded.
+        try:
+            import cv4_layers, os as _osq
+            _own = cv4_layers.folder() + '/host.py'
+            if cv4_layers.folder() and _osq.path.isfile(_own):
+                execfile(_own, {'__name__': 'cv4_mod_host', '__file__': _own, 'C': C})
+                out.append("  the mod's host.py ran")
+        except:
+            ei = sys.exc_info(); out.append("  the mod's host.py FAILED %s: %s" % (ei[0].__name__, str(ei[1])[:160]))
         # Modules keep the translator they saw at import time.
         for _m in sys.modules.values():
             if _m is not None and hasattr(_m, 'CyTranslator') and _m is not C:

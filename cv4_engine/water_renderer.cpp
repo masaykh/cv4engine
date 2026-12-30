@@ -214,11 +214,11 @@ void WaterRenderer::build(int w, int h, const cv4_plot_snap* plots, const Terrai
     fprintf(stderr, "[water] rivers: %zu corners, %d without a fitting piece\n", v.size() / ((kCells + 1) * (kCells + 1)), missing);
 }
 
-void WaterRenderer::drawRivers(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler)
+void WaterRenderer::drawRivers(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, int floodDepth, int riverDepth)
 {
     if (!bgfx::isValid(prog)) return;
-    const auto one = [&](const Mesh& m, bgfx::TextureHandle tex, float pull) {
-        if (!bgfx::isValid(m.vb) || !bgfx::isValid(tex)) return;
+    const auto one = [&](const Mesh& m, bgfx::TextureHandle tex, float pull, int depth) {
+        if (!bgfx::isValid(m.vb) || !bgfx::isValid(tex) || depth < 0) return;
         bgfx::setVertexBuffer(0, m.vb); bgfx::setIndexBuffer(m.ib);
         bgfx::setTexture(0, sampler, tex);
         bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LEQUAL | BGFX_STATE_MSAA
@@ -226,10 +226,10 @@ void WaterRenderer::drawRivers(bgfx::ProgramHandle prog, bgfx::UniformHandle sam
         NifModel::Ground g;
         g.conform = true; g.pull = pull; g.light = NifModel::LightNone;
         NifModel::bindGround(g);
-        bgfx::submit(0, prog);
+        bgfx::submit(0, prog, (uint32_t)depth);
     };
-    one(mFlood, mFloodTex, 0.02f);
-    one(mRivers, mRiverTex, 0.025f);
+    one(mFlood, mFloodTex, 0.02f, floodDepth);
+    one(mRivers, mRiverTex, 0.025f, riverDepth);
 }
 
 void WaterRenderer::drawSea(double seconds)

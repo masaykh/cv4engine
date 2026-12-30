@@ -6,10 +6,20 @@
 import _cv4ui as U
 
 FIRST = 1000000            # serials of ours; the host counts its own from 1
+# Until this time (time.time()) nothing new is shown: pop-ups, the rules' own
+# windows and screens that come up are passed over. Set after a map script has
+# filled a map with everything there is (ui_bootstrap, cv4AfterStart).
+QUIET = [0.0]
+def quiet():
+    import time
+    return time.time() < QUIET[0]
+
 class Queue(list):
     """Tells the host how many are waiting: no leader calls before they are read."""
     def _tell(self): U.diplo('wait', len(self), 0, 0)
-    def append(self, p): self._own(p); list.append(self, p); self._tell()
+    def append(self, p):
+        if quiet(): return
+        self._own(p); list.append(self, p); self._tell()
     def insert(self, i, p): self._own(p); list.insert(self, i, p); self._tell()
     def _own(self, p):
         """Hot seat: a window belongs to whoever sat here when it came up."""

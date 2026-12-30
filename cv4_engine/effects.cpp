@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include "effects.h"
+#include "map_layers.h"
 #include "nif_model.h"
 #include "view_math.h"
 
@@ -64,6 +65,7 @@
 #include <obj/NiAlphaController.h>
 #include <obj/NiMaterialColorController.h>
 #include <obj/NiUVController.h>
+#include <obj/NiStringExtraData.h>
 #include <obj/NiTextureTransformController.h>
 #include <obj/NiGeomMorpherController.h>
 #include <obj/NiFlipController.h>
@@ -194,6 +196,7 @@ struct Paint {
     bgfx::TextureHandle texture = BGFX_INVALID_HANDLE, over = BGFX_INVALID_HANDLE;
     int   overUv = 0;                  /* its uv set */
     bool  blend = false, writeZ = false;
+    bool  zTest = true;                /* NiZBufferProperty: false = the art draws it over whatever is there */
     int   src = 6, dst = 7;
     float alphaRef = 0;
     Color4 colour = Color4(1, 1, 1, 1);
@@ -236,6 +239,11 @@ struct System {
     Color4 colour = Color4(1, 1, 1, 1);
     Channel<float> rate; Switch emits;
     float from = -1e9f, to = 1e9f;       /* old style systems: emission window */
+    /* Sizes and speeds are measured in the system's own space, places in the
+     * emitter's. How much larger the system's node is than its emitter, as the art
+     * stands: a candle's flame under a node scaled 80 times is a Pyre Zombie's
+     * fire, 80 times as large and as fast. Mostly 1. */
+    float sized = 1.0f;
     float grow = 0, fade = 0;
     std::vector<Key<Color4>> colours;  /* over a particle's life, 0..1 */
     float spin = 0, spinVar = 0, angle = 0, angleVar = 0; bool spinSign = false;
@@ -437,6 +445,7 @@ struct EffectModel {
     std::vector<System> systems;
     float length = 0;
     int longAxis = -1;                 /* of a missile's body: 0..2, -1 = none */
+    int attaches = 0;                  /* "ATTACH:node:type" lines: effects that hang on it, played by themselves */
 
     struct Link { std::string node, type; NiInterpolatorRef ip; Clock clock; };
     std::vector<Link> links;           /* from the KF, while loading */
@@ -571,6 +580,7 @@ struct EffectModel {
             if (f & 0x200) p.alphaRef = std::max(0.02f, a->GetTestThreshold() / 255.0f);
         }
         p.writeZ = !p.blend;
+        if (NiZBufferProperty* z = dynamic_cast<NiZBufferProperty*>(get("NiZBufferProperty"))) p.zTest = (z->GetFlags() & 1) != 0;
     }
 
     void geometry(NiAVObject* o, int bone, const Props& props, const std::string& nif, const Effects::TextureFinder& find)
@@ -630,16 +640,10 @@ struct EffectModel {
         }
         if (own && particlesOnly) return;
         if (own) {
-            /* The unit's own renderer shows all but the flat glows. */
-            Vector3 lo = m.pos[0], hi = lo;
-            for (const Vector3& v : m.pos) {
-                lo.x = std::min(lo.x, v.x); lo.y = std::min(lo.y, v.y); lo.z = std::min(lo.z, v.z);
-                hi.x = std::max(hi.x, v.x); hi.y = std::max(hi.y, v.y); hi.z = std::max(hi.z, v.z);
-            }
-            const Vector3 e = hi - lo;
-            const float least = std::min(e.x, std::min(e.y, e.z)), most = std::max(e.x, std::max(e.y, e.z));
-            const bool flat = most > 0.001f && least / most < 0.05f && least < 0.5f;
-            if (!flat || !m.paint.blend || (m.paint.src == 6 && m.paint.dst == 7) || !bgfx::isValid(m.paint.shown(0))) return;
+            /* The unit's own renderer shows all but its glows and the surfaces the
+             * art animates by itself: the same test there leaves them to us. */
+            if (!NifModel::playedApart(g)) return;
+            if (!bgfx::isValid(m.paint.shown(0)) && !bgfx::isValid(m.paint.over)) return;
         }
         meshes.push_back(std::move(m));
     }
@@ -757,6 +761,11 @@ struct EffectModel {
             }
         }
         if (!found || s.life <= 0) return;
+        {
+            auto whole = [&](int b) { float k = 1.0f; for (; b >= 0; b = bones[(size_t)b].parent) k *= bones[(size_t)b].scale; return k; };
+            const float mine = whole(s.bone), its = whole(s.emitter);
+            if (mine > 1e-6f && its > 1e-6f) s.sized = mine / its;
+        }
         paint(s.paint, props, ps->GetName(), nif, find);
         s.paint.blend = true; s.paint.writeZ = false;
         s.most = std::max<size_t>(4, std::min(s.most, kMostParticles));
@@ -821,6 +830,11 @@ struct EffectModel {
         } catch (const std::exception& e) { fprintf(stderr, "[fx] %s: %s\n", clip.c_str(), e.what()); }
         NiAVObject* root = nullptr;
         for (auto& o : all) if (NiAVObject* v = dynamic_cast<NiAVObject*>((NiObject*)o)) if (!v->GetParent()) { root = v; break; }
+        for (auto& o : all)
+            if (NiStringExtraData* x = dynamic_cast<NiStringExtraData*>((NiObject*)o)) {
+                const std::string text = x->GetData();
+                for (size_t at = text.find("ATTACH:"); at != std::string::npos; at = text.find("ATTACH:", at + 7)) ++attaches;
+            }
         if (!root) return false;
         std::vector<std::pair<NiAVObject*, Props>> leaves;
         walk(root, -1, Props(), leaves);
@@ -904,6 +918,8 @@ struct Effects::Live {
     float light = 1.0f;                /* held ones: dimmed where the player does not see the plot now */
     bool lean = false;                 /* this frame: without its large shapes, see draw() */
     float depth = 0;
+    unsigned layer = kDrawStanding;    /* where its see-through shapes come among the map's: map_layers.h */
+    bool ofLayer = false;              /* a value of a mod's map layer, standing or overhead: after the models' see-through parts */
     std::vector<Matrix44> nodes;       /* of a unit's own model */
     const std::vector<Matrix44>* placedNodes() const { return model->own ? &nodes : nullptr; }
     /* missiles */
@@ -942,7 +958,11 @@ EffectModel* Effects::model(const EffectArt& a)
     bool ok = false;
     std::string why;
     try { ok = m->load(a, mTexture); } catch (const std::exception& e) { why = e.what(); }
-    if (!a.own || ok || !why.empty()) fprintf(stderr, "[fx] %s: %s%s, %zu meshes, %zu particle systems, %.2f s\n", a.nif.c_str(), ok ? "loaded" : "FAILED",
+    /* A file that only carries others ("ATTACH:" lines, a village's camp fire) has
+     * nothing of its own to play and has not failed: those are played by themselves. */
+    const bool carrier = !ok && why.empty() && m->attaches > 0;
+    if (carrier) { if (!a.own) fprintf(stderr, "[fx] %s: nothing of its own to play, carries %d attached effect%s\n", a.nif.c_str(), m->attaches, m->attaches == 1 ? "" : "s"); }
+    else if (!a.own || ok || !why.empty()) fprintf(stderr, "[fx] %s: %s%s, %zu meshes, %zu particle systems, %.2f s\n", a.nif.c_str(), ok ? "loaded" : "FAILED",
             why.c_str(), m->meshes.size(), m->systems.size(), m->length);
     /* CV4_FX_AUDIT=1: what each shape of a loaded effect is drawn with. */
     static const bool audit = getenv("CV4_FX_AUDIT") != nullptr;
@@ -1029,6 +1049,8 @@ void Effects::hold(const std::string& key, const EffectArt& a, const EffectPlace
     }
     l->seen = true;
     l->light = light;
+    l->layer = at.layer ? at.layer : (unsigned)kDrawStanding;
+    l->ofLayer = at.layer >= kDrawStanding;
     l->root = matrixOf(at, a.own ? 1.0f : a.scale);
     if (nodes) {
         l->nodes.resize(l->model->anchors.size(), l->root);
@@ -1106,6 +1128,8 @@ void Effects::update(float dt)
             Matrix44 em = l.bones[(size_t)s.emitter];
             float k = scaleOf(em);
             if (!s.world) { em = em * home.Inverse(); k = scaleOf(em); }
+            k *= s.sized;
+            const float kv = s.sized;                              /* em's axes carry its own scale */
             const float ct = s.rate.clock.at(l.t);
             const bool making = l.t < l.over && (l.held || s.rate.clock.running(l.t)) && s.emits.on(l.t) && ct >= s.from && ct <= s.to
                              && l.model->visible(s.bone, l.t);
@@ -1121,11 +1145,20 @@ void Effects::update(float dt)
                 Live::P p;
                 p.p = placed(em, at);
                 p.v = turned(em, direction(s.dec + s.decVar * spread(), s.pan + s.panVar * spread()))
-                    * (s.speed + s.speedVar * spread());
+                    * ((s.speed + s.speedVar * spread()) * kv);
                 p.age = d * random(); p.life = std::max(0.03f, s.life + s.lifeVar * spread());
                 p.radius = std::max(0.0f, s.radius + s.radiusVar * spread()) * k;
                 p.angle = s.angle + s.angleVar * spread();
                 p.spin = s.spin + s.spinVar * spread();
+                {   /* CV4_FX_AUDIT=1: how large each system's particles come out, once */
+                    static const bool audit = getenv("CV4_FX_AUDIT") != nullptr;
+                    static std::map<const System*, bool> told;
+                    if (audit && !told[&s]) {
+                        told[&s] = true;
+                        fprintf(stderr, "[fx-audit] %s system %zu: emitter scale %.3f x %.2f, radius %.2f -> %.1f, speed %.1f -> %.1f\n",
+                                l.art->nif.c_str(), i, scaleOf(l.bones[(size_t)s.emitter]), s.sized, s.radius, p.radius, s.speed, length(p.v));
+                    }
+                }
                 if (s.spinSign && random() < 0.5f) p.spin = -p.spin;
                 run.p.push_back(p);
             }
@@ -1137,7 +1170,7 @@ void Effects::update(float dt)
                     if (f.point) {
                         a = Vector3(fm[3][0], fm[3][1], fm[3][2]) - p.p;
                         const float n = length(a); a = n > 1e-3f ? a * (k * f.strength / n) : Vector3(0, 0, 0);
-                    } else a = turned(fm, f.axis) * f.strength;
+                    } else a = turned(fm, f.axis) * (f.strength * s.sized);
                     p.v = p.v + a * d;
                 }
                 if (s.drag > 0) p.v = p.v * std::max(0.0f, 1 - s.drag * d);
@@ -1172,6 +1205,8 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
     for (int r = 0; r < 3; ++r) { face[r][0] = rows[r].x; face[r][1] = rows[r].y; face[r][2] = rows[r].z; }
 
     std::vector<GV> v; std::vector<uint32_t> ix;
+    unsigned layer = kDrawStanding;               /* of the effect being drawn */
+    bool ofLayer = false;
     auto put = [&](const Vector3& p, const Color4& c, float tu, float tv) {
         v.push_back({ p.x / kPlot, p.z / kPlot, p.y / kPlot, 0, 1, 0, packed(c), tu, tv }); };
     /* Each triangle into four, so that a shape laid on the land can follow it. */
@@ -1212,6 +1247,14 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
             bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
             bgfx::setTexture(0, sampler, bgfx::isValid(p.shown(t)) ? p.shown(t) : mWhite);
             uint64_t st = BGFX_STATE_WRITE_RGB | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA;
+            /* A mod's map layer (map_layers.h). Its see-through shapes come after those of the
+             * models (roads, leaves, glass): bgfx draws what carries a reference value later, as
+             * NifModel's do, and among those by `layer`. In the overhead band a shape the art draws
+             * without a depth test is drawn so: a mist's puffs lie over all that is on the plot. */
+            if (ofLayer && p.blend && !NifModel::picture()) {
+                st |= BGFX_STATE_ALPHA_REF(1);
+                if (!p.zTest && layer >= kDrawOverhead) st &= ~BGFX_STATE_DEPTH_TEST_MASK;
+            }
             const uint64_t from = blendFactor(p.src), to = blendFactor(p.dst);
             if (p.blend && !NifModel::picture()) st |= BGFX_STATE_BLEND_FUNC(from, to);
             else if (p.blend) st |= BGFX_STATE_WRITE_A | (to == BGFX_STATE_BLEND_INV_SRC_ALPHA
@@ -1222,7 +1265,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
             NifModel::Ground g; g.light = NifModel::LightNone; g.fog = false; g.pull = 0.03f; g.alphaRef = p.alphaRef; g.over = p.over;
             if (drape) { g.conform = true; g.pull = 0.05f; }
             NifModel::bindGround(g);
-            bgfx::submit(NifModel::view(), prog);
+            bgfx::submit(NifModel::view(), prog, layer);
         } else if (nv && ni) ++mUndrawn;
         v.clear(); ix.clear();
     };
@@ -1254,6 +1297,7 @@ void Effects::draw(bgfx::ProgramHandle prog, bgfx::UniformHandle sampler, const 
     for (Live* lp : order) {
         Live& l = *lp;
         const EffectModel& m = *l.model;
+        layer = l.layer; ofLayer = l.ofLayer;
         m.pose(l.t, l.root, face, l.bones, l.placedNodes());
         if (l.t <= l.over) for (const Mesh& me : m.meshes) {
             if (!m.visible(me.bone, l.t) || (l.lean && me.pos.size() > kLargeShape)) continue;

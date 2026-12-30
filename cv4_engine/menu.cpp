@@ -2,6 +2,7 @@
 #include "menu.h"
 #include "asset_roots.h"
 #include "live_hud.h"
+#include "map_layers.h"
 #include "settings.h"
 #include "setup_data.h"
 #include "theme.h"
@@ -282,7 +283,7 @@ struct Game {
     std::map<int, bool> opt, vic;
     std::map<std::string, std::map<int, int>> mapopt;       /* script -> option -> value */
     std::vector<Slot> slots;
-    std::set<std::string> asked;                 /* map scripts modhost was asked about */
+    std::map<std::string, uint64_t> asked;       /* map scripts modhost was asked about, and when */
 } game;
 
 std::string bindOf(const std::string& key)
@@ -302,9 +303,16 @@ void playersFor(int size)
 }
 void askScript()
 {
-    if (game.script.empty() || setup().scripts.count(game.script) || game.asked.count(game.script)) return;
+    if (game.script.empty() || setup().scripts.count(game.script)) return;
+    /* Asked, and no answer yet. An answer can be lost: the game rules program was
+     * not ready, or it is a new one after a game (which also forgets every answer
+     * given before). So ask again after a while: without the answer the script's
+     * own options are missing from the screen (issue #41). */
+    const auto was = game.asked.find(game.script);
+    const uint64_t now = SDL_GetTicks();
+    if (was != game.asked.end() && now - was->second < 4000) return;
     if (!g_action.empty()) return;
-    game.asked.insert(game.script);
+    game.asked[game.script] = now;
     g_action = "mapinfo " + game.script;
 }
 const MapScript* scriptInfo()
@@ -325,7 +333,7 @@ void gameDefaults()
         for (const SetupRow& r : s.rows(u.first)) if (!last.empty() && r.type == last) at = r.index;
         game.pick[key] = at >= 0 ? at : s.find(u.first, u.second);
     }
-    const std::string last = settingText("GAME_MAPSCRIPT", g_root.child("CustomGame").attribute("map").as_string("ErebusContinent"));
+    const std::string last = settingText("GAME_MAPSCRIPT", modQuirk("game", "map_script", g_root.child("CustomGame").attribute("map").as_string("Continents")));
     game.script.clear();
     for (const SetupRow& r : s.rows("MAPSCRIPT")) if (r.type == last) game.script = r.type;
     if (game.script.empty() && !s.rows("MAPSCRIPT").empty()) game.script = s.rows("MAPSCRIPT")[0].type;

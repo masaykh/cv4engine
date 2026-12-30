@@ -138,10 +138,18 @@ public:
 
     /* Configuration — must be set BEFORE calling load(). */
     void setScale(float s);
+    float scale() const;       /* what setScale() was given: render space per unit of the art */
     void setUpAxis(bool yToZUp);
     /* Keep parts that are hidden, clear or look like a selection glow if they
      * have an animation of their own: a clip may bring them to life. */
     void setKeepAnimated(bool k);
+    /* A unit's model: its glows and the surfaces its art animates by itself are
+     * played by the effect player (EffectArt::own), which runs their controllers,
+     * and left out here. For all other models they are drawn here. */
+    void setEffectsApart(bool a);
+    /* Is this shape (a NiTriBasedGeom) one of those? Not skinned, blending other
+     * than plain alpha-over, and either flat or with a surface controller. */
+    static bool playedApart(void* niTriBasedGeom);
     void pauseAnim(bool p);
     /* Extra directories to search when resolving bare texture filenames
      * referenced by the NIF (e.g. "Mountain.dds"). Searched AFTER the NIF's

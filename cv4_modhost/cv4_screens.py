@@ -179,6 +179,12 @@ class Screen(L.MainScreen):
             # PlatyBuilder's pages name no size; neither do some of Caveman2Cosmos,
             # whose scripts measure the window themselves.
             if cv4_worldbuilder.ON[0] or 'ScreenResolution' in sys.modules: m.dim = [0, 0, L.RES[0], L.RES[1]]
+        import cv4_popup
+        if cv4_popup.quiet() and not cv4_worldbuilder.ON[0]:
+            # Announcements of what a map script placed: not shown (cv4_popup.QUIET).
+            try: Screen(m.name, m.enum).hideScreen()
+            except: pass
+            return
         OPEN.append(m); BITS.clear(); U.dirty(); U.film_open(_film_open())
         self._sound(); _camera()
     def hideScreen(self, *a):

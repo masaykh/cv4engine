@@ -87,6 +87,8 @@
 using namespace Niflib;
 
 bimg::ImageContainer* complete_mips(bimg::ImageContainer* ic, const void* file, size_t size);      /* texture_loader.cpp */
+bgfx::TextureHandle unreadable_picture(const void* data, size_t size, const char* name, uint32_t* out_w, uint32_t* out_h);   /* texture_loader.cpp */
+
 namespace cv4engine {
 
 namespace {
@@ -147,8 +149,10 @@ struct GeomLeaf {
     Matrix44        nonSkinParent;
     std::string     prnBone;
     std::string     textureFile;
+    bool            textureMissing = false; /* it names a texture and the file is nowhere: drawn purple, as the original does */
     bool            teamMask = false;       /* see Submesh */
     bool            heraldry = false;
+    bool            darkMap  = false;       /* a second texture multiplies the first (not drawn here) */
     bool            solid    = false;       /* skin shader: alpha is not opacity */
     uint32_t        leafIndex;
     bool            visible;
@@ -316,8 +320,9 @@ static bgfx::TextureHandle loadDDSFile(const std::string& dir, const std::string
     static bx::DefaultAllocator alloc;
     bimg::ImageContainer* img = complete_mips(bimg::imageParse(&alloc, buf.data(), (uint32_t)sz), buf.data(), (size_t)sz);
     if (!img) {
-        fprintf(stderr, "[nif] bimg failed to parse %s\n", full.c_str());
-        return BGFX_INVALID_HANDLE;
+        const bgfx::TextureHandle purple = ::unreadable_picture(buf.data(), (size_t)sz, full.c_str(), nullptr, nullptr);
+        if (!bgfx::isValid(purple)) fprintf(stderr, "[nif] bimg failed to parse %s\n", full.c_str());
+        return purple;
     }
     const bgfx::Memory* mem = bgfx::makeRef(
         img->m_data, img->m_size,
@@ -415,6 +420,17 @@ static bool               s_layoutInit = false;
  * by NifModel::setVerboseLogging(true), wired to the --nif-verbose CLI
  * flag at engine startup. */
 static bool g_nifVerbose = false;
+/* What a part is drawn with when it names a texture that is nowhere to be found, or
+ * that cannot be read: purple, as the original shows it, so the fault is seen. */
+static bgfx::TextureHandle missingTexture()
+{
+    static bgfx::TextureHandle t = BGFX_INVALID_HANDLE;
+    if (!bgfx::isValid(t)) {
+        const uint8_t purple[4] = { 0xff, 0x00, 0xff, 0xff };
+        t = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_SAMPLER_NONE, bgfx::copy(purple, 4));
+    }
+    return t;
+}
 static bool nifVerbose() { return g_nifVerbose; }
 
 } // anonymous namespace
@@ -465,6 +481,9 @@ struct NifModel::Impl
     std::vector<ModelChannel> channels;      /* see playSurfaces() */
     std::string surfaceClip;
     bool keepAnimated = false;
+    bool effectsApart = false;               /* see setEffectsApart() */
+    bool apartAny = false;                   /* shapes left to the effect player, and the box round them */
+    float apartLo[3] = { 0, 0, 0 }, apartHi[3] = { 0, 0, 0 };   /* in the file's own space */
     struct SelfTrack { std::vector<AnimTrack> track; ModelChannel clock; };
     std::vector<SelfTrack> selfTracks;
     float selfTime = 0.0f, lastTime = 0.0f;
@@ -653,14 +672,20 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
                     const std::string t = c->GetType().GetTypeName();
                     lively |= t == "NiTextureTransformController" || t == "NiAlphaController";
                 }
-        if (!lively) {
+        {
             NiMaterialPropertyRef mp0 = DynamicCast<NiMaterialProperty>(
                 geom->GetPropertyByType(NiMaterialProperty::TYPE));
-            /* A whole body without any blending is drawn solid whatever its
-             * material says (Gyre Carlin); a loose quad stays out. */
-            body = geom->GetSkinInstance() && geom->GetData() && geom->GetData()->GetVertexCount() > 100
-                   && !geom->GetPropertyByType(NiAlphaProperty::TYPE);
-            if (mp0 && mp0->GetTransparency() <= 0.0f && !body) {
+            /* A material's alpha is opacity only where something looks at it: where
+             * the shape blends or tests alpha, by its own NiAlphaProperty or the
+             * nearest one above it. Without that it is drawn solid whatever the
+             * material says: the head and wings of Condatis, the wings of the Blood
+             * Dragon, whole castles (one exporter writes alpha 0 into every
+             * material). The Great Engineer's blueprint quad blends, and stays out. */
+            NiAlphaPropertyRef ap0 = DynamicCast<NiAlphaProperty>(geom->GetPropertyByType(NiAlphaProperty::TYPE));
+            for (NiNodeRef up = geom->GetParent(); up && !ap0; up = up->GetParent())
+                ap0 = DynamicCast<NiAlphaProperty>(up->GetPropertyByType(NiAlphaProperty::TYPE));
+            body = !ap0 || !(ap0->GetFlags() & 0x0201);
+            if (!lively && mp0 && mp0->GetTransparency() <= 0.0f && !body) {
                 if (nifVerbose())
                     fprintf(stderr,
                             "[nif]   submesh '%s' -> skipped: material alpha 0\n",
@@ -750,6 +775,7 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
                     for (char& ch : d) if (ch >= 'A' && ch <= 'Z') ch += 32;
                     gl.heraldry = d.find("playercolor") != std::string::npos;
                 }
+                gl.darkMap = tp->HasTexture(DARK_MAP) && tp->GetTexture(DARK_MAP).source;
                 if (tp->GetTextureCount() > 0) {
                     TexDesc& base = tp->GetTexture(0);
                     if (!base.source && !gl.heraldry && tp->HasTexture(DETAIL_MAP)
@@ -924,22 +950,36 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
                 geom->GetFlags(),
                 (geom->GetFlags() & 0x0001) ? " HIDDEN" : "");
 
-        /* Skip flat decals whose authored blend isn't standard alpha-over
-         * (src=SRC_ALPHA, dst=INV_SRC_ALPHA, niflib BF=6 + BF=7). Those
-         * are Civ4 selection-glow / highlight billboards (additive
-         * src=ONE dst=ONE, or unusual INV_SRC_ALPHA pairings) which the
-         * original engine only enables when the resource is selected/
-         * hovered. We don't simulate selection state, so always-on they'd
-         * show as colored rectangles over every bonus. Standard alpha-
-         * over decals (drop shadows, spices ground leaves) ARE kept. */
-        const bool stdAlphaOver = (gl.srcBlend == 6 && gl.dstBlend == 7);
-        if (isFlat && !stdAlphaOver && !lively) {
+        /* Glows (flat sheets that add their light: the blue shine of mana, a
+         * shrine's halo) and surfaces that the art itself animates are part of the
+         * model and always shown. A unit's are played by the effect player, which
+         * runs their controllers and second textures (see setEffectsApart); for
+         * everything else they are drawn here like any other shape. (They were once
+         * taken for selection marks and left out: drawn without turning to the
+         * camera and without their own blending they were coloured rectangles.) */
+        if (effectsApart && NifModel::playedApart((NiTriBasedGeom*)geom)) {
             if (nifVerbose()) fprintf(stderr,
-                    "[nif]   -> skipped: SELECTION GLOW — flat (minR=%.2f) with non-\n"
-                    "                    alpha-over blend (src=%u dst=%u). Civ4 enables\n"
-                    "                    this only when the bonus is selected; we don't\n"
-                    "                    simulate selection state, so it's hidden.\n",
-                    minR, gl.srcBlend, gl.dstBlend);
+                    "[nif]   -> left to the effect player: blends src=%u dst=%u, %s\n",
+                    gl.srcBlend, gl.dstBlend, isFlat ? "flat" : "animated surface");
+            if (vertCount) {
+                for (int c = 0; c < 8; ++c) {
+                    const Vector3 p = world * Vector3(c & 1 ? bbMaxX : bbMinX, c & 2 ? bbMaxY : bbMinY, c & 4 ? bbMaxZ : bbMinZ);
+                    const float q[3] = { p.x, p.y, p.z };
+                    for (int k = 0; k < 3; ++k) {
+                        apartLo[k] = apartAny ? std::min(apartLo[k], q[k]) : q[k];
+                        apartHi[k] = apartAny ? std::max(apartHi[k], q[k]) : q[k];
+                    }
+                    apartAny = true;
+                }
+            }
+            return;
+        }
+        /* A glow whose outline is in its second texture (a round halo cut out of a
+         * plain sheet of light) would be a bright rectangle here, where only the
+         * first is drawn. Left out until this renderer has a second texture stage;
+         * the effect player has one, see EffectModel::paint(). */
+        if (isFlat && (gl.alphaFlags & 0x0001) && !(gl.srcBlend == 6 && gl.dstBlend == 7) && gl.darkMap && !geom->GetSkinInstance()) {
+            if (nifVerbose()) fprintf(stderr, "[nif]   -> skipped: glow sheet shaped by a second texture\n");
             return;
         }
         if (gn.compare(0, 7, "treecut") == 0) { cutLeaves.push_back(gl); return; }
@@ -1052,7 +1092,11 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
      *   palette fallback: deterministic per-leaf color (debug aid for
      *                    geometry without texture OR material) */
     uint32_t color;
-    if (!gl.textureFile.empty()) {
+    if (gl.textureMissing) {
+        /* The original shows what has lost its texture in purple, so that the fault
+         * is seen and found. Solid, whatever the material says. */
+        color = 0xFFFF00FFu;
+    } else if (!gl.textureFile.empty()) {
         /* White RGB (the texture supplies the hue) but keep the material's
          * ALPHA. Forcing 0xff here drew fully-transparent geometry opaque:
          * the Great Engineer's blueprint quad (GE_plans.dds, a 4-vertex
@@ -1640,8 +1684,43 @@ NifModel::NifModel() : m(new Impl) {}
 NifModel::~NifModel() { delete m; }
 
 void NifModel::setScale(float s)     { m->scale = s; }
+float NifModel::scale() const        { return m->scale; }
 void NifModel::setUpAxis(bool y)     { m->yToZUp = y; }
 void NifModel::setKeepAnimated(bool k) { m->keepAnimated = k; }
+void NifModel::setEffectsApart(bool a) { m->effectsApart = a; }
+
+bool NifModel::playedApart(void* shape)
+{
+    NiTriBasedGeom* g = (NiTriBasedGeom*)shape;
+    if (!g || g->GetSkinInstance()) return false;
+    NiAlphaPropertyRef ap = DynamicCast<NiAlphaProperty>(g->GetPropertyByType(NiAlphaProperty::TYPE));
+    if (!ap || !(ap->GetFlags() & 0x0001)) return false;
+    if ((int)ap->GetSourceBlendFunc() == 6 && (int)ap->GetDestBlendFunc() == 7) return false;      /* plain alpha-over */
+    NiTriBasedGeomDataRef d = DynamicCast<NiTriBasedGeomData>(g->GetData());
+    if (!d) return false;
+    const std::vector<Vector3> v = d->GetVertices();
+    if (v.empty()) return false;
+    Vector3 lo = v[0], hi = v[0];
+    for (const Vector3& p : v) {
+        lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+    }
+    const float e[3] = { hi.x - lo.x, hi.y - lo.y, hi.z - lo.z };
+    const float least = std::min({ e[0], e[1], e[2] }), most = std::max({ e[0], e[1], e[2] });
+    if (most > 0.001f && least / most < 0.05f && least < 0.5f) return true;                    /* a flat glow */
+    /* A surface the art moves or fades by itself. */
+    for (const auto& c : g->GetControllers())
+        if (c->GetType().GetTypeName() == "NiUVController") return true;
+    for (const auto& p : g->GetProperties()) {
+        if (!p) continue;
+        for (const auto& c : p->GetControllers()) {
+            const std::string t = c->GetType().GetTypeName();
+            if (t == "NiTextureTransformController" || t == "NiFlipController" || t == "NiAlphaController"
+                || t == "NiMaterialColorController") return true;
+        }
+    }
+    return false;
+}
 void NifModel::pauseAnim(bool p)     { m->paused = p; }
 void NifModel::addTextureSearchDir(const std::string& dir)
 {
@@ -1818,15 +1897,26 @@ float NifModel::poseExtent() const
             const Vertex& v = vs[i];
             const bool turned = &vs == &m->verts && i < m->turnMask.size() && m->turnMask[i];
             const float p[3] = { turned ? v.nx : v.x, turned ? v.ny : v.y, turned ? v.nz : v.z };
-            for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], p[k]); hi[k] = std::max(hi[k], p[k]); }
+            /* A sheet that turns to the camera reaches as far from its node as its corner is. */
+            const float r = turned ? sqrtf(v.x * v.x + v.y * v.y + v.z * v.z) : 0.0f;
+            for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], p[k] - r); hi[k] = std::max(hi[k], p[k] + r); }
         }
     };
     grow(m->verts); grow(m->propVerts);
     return std::max({hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2], 0.0f});
 }
-bool  NifModel::hasGeom() const      { return !m->verts.empty(); }
+bool  NifModel::hasGeom() const      { return !m->verts.empty() || m->apartAny; }
 bool  NifModel::bounds(float lo[3], float hi[3], bool body, bool flat) const
 {
+    if (m->verts.empty() && m->propVerts.empty() && m->apartAny) {
+        /* All of it is played by the effect player: the box round that. */
+        for (int k = 0; k < 3; ++k) {
+            const int f = m->yToZUp ? (k == 1 ? 2 : k == 2 ? 1 : 0) : k;
+            lo[k] = m->apartLo[f] * m->scale + (k == 1 ? m->yShift : 0.0f);
+            hi[k] = m->apartHi[f] * m->scale + (k == 1 ? m->yShift : 0.0f);
+        }
+        return true;
+    }
     std::vector<float> at[3];
     auto add = [&](const std::vector<Vertex>& v, const std::vector<uint32_t>& ix, const std::vector<Submesh>& parts) {
         for (const Submesh& s : parts) {
@@ -1895,6 +1985,7 @@ bool NifModel::load(const char* nifPath)
 
     m->boneWorld.clear(); m->boneByName.clear(); m->nodeByName.clear();
     m->leaves.clear();    m->submeshes.clear();
+    m->apartAny = false;
     m->buildSkeleton(rootAV, Matrix44::IDENTITY, /*collectLeaves=*/true);
 
     /* Drop missing textures so palette fallback kicks in cleanly. Resolve
@@ -1916,7 +2007,16 @@ bool NifModel::load(const char* nifPath)
             if (exists(normSlashes(d + "/" + name))) { found = true; break; }
         if (!found && m->textureFinder)
             found = !m->textureFinder(name).empty();
-        if (!found) gl.textureFile.clear();
+        /* For tests: textures whose name holds this count as missing. */
+        static const char* lost = getenv("CV4_MISSING_TEXTURE");
+        if (lost && *lost && name.find(lost) != std::string::npos) found = false;
+        if (!found) {
+            /* Said once for each file: it is the mod's art that lacks it (or our search). */
+            static std::set<std::string> said;
+            if (said.insert(std::string(nifPath) + "|" + name).second)
+                fprintf(stderr, "[nif] missing texture %s for %s: drawn purple\n", name.c_str(), nifPath);
+            gl.textureFile.clear(); gl.textureMissing = true;
+        }
     }
     /* "_Independant" duplicate-hide heuristic. */
     const std::string indep = "_Independant";
@@ -2051,9 +2151,16 @@ bool NifModel::loadProp(const char* nifPath)
         if (s.textureFile.empty()) continue;
         std::vector<std::string> dirs = m->extraTextureDirs;
         if (!s.textureDir.empty()) dirs.insert(dirs.begin(), s.textureDir);
-        m->propTextures[i] = resolveAndLoadTexture(
-            m->nifDir, dirs, m->textureFinder, s.textureFile);
+        static const char* lost = getenv("CV4_MISSING_TEXTURE");      /* for tests, as in load() */
+        if (!(lost && *lost && s.textureFile.find(lost) != std::string::npos))
+            m->propTextures[i] = resolveAndLoadTexture(
+                m->nifDir, dirs, m->textureFinder, s.textureFile);
         s.texture = m->propTextures[i];
+        if (!bgfx::isValid(s.texture)) {
+            static std::set<std::string> said;
+            if (said.insert(std::string(nifPath) + "|" + s.textureFile).second)
+                fprintf(stderr, "[nif] missing texture %s for %s: drawn purple\n", s.textureFile.c_str(), nifPath);
+        }
     }
     return true;
 }
@@ -2551,7 +2658,7 @@ void NifModel::render(const float* worldMtx,
         bgfx::setIndexBuffer(m->ibh, run.first, run.second);
         bgfx::setTexture(0, texSampler,
             (sm.teamColor && bgfx::isValid(teamTex)) ? teamTex
-            : (bgfx::isValid(sm.texture) ? sm.texture : m->whiteTex));
+            : (bgfx::isValid(sm.texture) ? sm.texture : sm.textureFile.empty() ? m->whiteTex : missingTexture()));
         bgfx::setState(stateFor(sm));
         if (sm.turn) {
             /* Not lit by the sun: see emitLeaf. And soft to its edge: it hides nothing
@@ -2570,7 +2677,13 @@ void NifModel::render(const float* worldMtx,
             bgfx::submit(s_view, prog);
             continue;
         }
-        bindGround(g);
+        /* A sheet that multiplies what is under it (a wall's shadow on the ground)
+         * carries its own darkness: lit by the sun it would brighten the land, and
+         * under the fog of war darken it twice. */
+        if ((sm.alphaFlags & 0x0001) && ((sm.srcBlend == 1 && sm.dstBlend == 2) || (sm.srcBlend == 4 && sm.dstBlend == 1))) {
+            Ground gm = g; gm.light = LightNone; gm.fog = false;
+            bindGround(gm);
+        } else bindGround(g);
         if (s_picture && !(sm.alphaFlags & 0x0001)) solid();
         bindMaterial(sm);
         bgfx::submit(s_view, prog);
@@ -2586,7 +2699,7 @@ void NifModel::render(const float* worldMtx,
             bgfx::setIndexBuffer(m->propIbh, sm.indexStart, sm.indexCount);
             bgfx::setTexture(0, texSampler,
                 (sm.teamColor && bgfx::isValid(teamTex)) ? teamTex
-            : (bgfx::isValid(sm.texture) ? sm.texture : m->whiteTex));
+            : (bgfx::isValid(sm.texture) ? sm.texture : sm.textureFile.empty() ? m->whiteTex : missingTexture()));
             bgfx::setState(stateFor(sm));
             bindGround(g);
             if (s_picture && !(sm.alphaFlags & 0x0001)) solid();

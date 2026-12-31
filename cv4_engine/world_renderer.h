@@ -118,6 +118,7 @@ private:
     bgfx::DynamicIndexBufferHandle  mIbh         = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle             mMaskArr     = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle             mDetailArr   = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle             mEmptyArr    = BGFX_INVALID_HANDLE;   /* stands in while the two above are not there */
 
     /* CPU-side packed uniform buffers — uploaded each frame. */
     std::vector<uint8_t> mLayerOf;

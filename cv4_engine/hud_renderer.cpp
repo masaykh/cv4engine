@@ -1,5 +1,6 @@
 // hud_renderer.cpp — finds and loads the interface's pictures for live_hud.cpp.
 #include <cstdint>
+#include "platform.h"
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -97,7 +98,8 @@ bgfx::TextureHandle interfaceTexture(const std::string& ref)
         sscanf(ref.c_str() + bar, "|%d|%d|%d|%d", &cols, &rows, &col, &row) == 4;
     bgfx::TextureHandle h = BGFX_INVALID_HANDLE;
     uint32_t tw = 0, th = 0;
-    auto tryFile = [&](const std::string& p) {
+    auto tryFile = [&](const std::string& asGiven) {
+        const std::string p = nativePath(asGiven);       /* Linux: a Windows path from the host, any case */
         struct stat st;
         if (stat(p.c_str(), &st) != 0) return false;
         h = cell ? load_texture_crop(p.c_str(), cols, rows, col, row, &tw, &th, add)

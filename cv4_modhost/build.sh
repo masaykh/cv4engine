@@ -41,7 +41,8 @@ for f in main cv4_pathfinder Cv4FAStarIFaceImpl Cv4UtilityFacade Cv4XmlIFaceImpl
     c $f $f.cpp "${CXX[@]}"
 done
 c pugixml ../third_party/pugixml/pugixml.cpp "${CXX[@]}" -Dsnprintf=_snprintf   # msvcr71 has no snprintf
-c cv4_ipc_pipe_win ../cv4_ipc/cv4_ipc_pipe_win.c "${CC[@]}" -fstack-protector-strong
+# the pipe and the socket: cv4_ipc_sock.c takes cv4_ipc_pipe_win.c in
+c cv4_ipc_sock ../cv4_ipc/cv4_ipc_sock.c "${CC[@]}" -fstack-protector-strong
 c cv4_modhost_crt cv4_modhost_crt.c "${CC[@]}"
 c cv4_chkstk cv4_chkstk.S clang --target=i686-pc-windows-msvc
 finish
@@ -54,5 +55,5 @@ for n in stricmp strdup strnicmp; do ALIAS+=(-Wl,-alternatename:_$n=__$n -Wl,-al
 clang --target=i686-pc-windows-msvc -fuse-ld=lld -nostdlib -o cv4_modhost.exe "${OBJ[@]}" \
     -Wl,-entry:mainCRTStartup -Wl,-nodefaultlib -Wl,-subsystem:windows -Wl,-largeaddressaware -Wl,-safeseh:no \
     -Wl,-dynamicbase -Wl,-nxcompat -Wl,-debug -Wl,-pdbaltpath:cv4_modhost.pdb -Wl,-opt:ref -Wl,-opt:icf "${ALIAS[@]}" \
-    "$BUILD/lib32/msvcr71.lib" "$BUILD/lib32/msvcp71.lib" -L "$MSYS_ROOT/mingw32/lib" -lkernel32 -luser32
+    "$BUILD/lib32/msvcr71.lib" "$BUILD/lib32/msvcp71.lib" -L "$MSYS_ROOT/mingw32/lib" -lkernel32 -luser32 -lws2_32
 ls -la cv4_modhost.exe

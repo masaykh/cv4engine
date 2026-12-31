@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include "platform.h"
 
 static bx::DefaultAllocator g_alloc;
 
@@ -136,7 +137,7 @@ bgfx::TextureHandle load_texture_crop(const char* path, int cols, int rows,
                                       int col, int row, uint32_t* out_w, uint32_t* out_h, bool additive)
 {
     if (cols <= 0 || rows <= 0) return BGFX_INVALID_HANDLE;
-    FILE* f = fopen(path, "rb");
+    FILE* f = fopen(cv4engine::nativePath(path).c_str(), "rb");
     if (!f) return BGFX_INVALID_HANDLE;
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     if (sz <= 0) { fclose(f); return BGFX_INVALID_HANDLE; }
@@ -191,7 +192,7 @@ bgfx::TextureHandle load_texture_crop_from_memory(const void* data, uint32_t siz
 bgfx::TextureHandle load_texture_from_file(const char* path,
                                            uint32_t* out_w, uint32_t* out_h)
 {
-    FILE* f = fopen(path, "rb");
+    FILE* f = fopen(cv4engine::nativePath(path).c_str(), "rb");
     if (!f) {
         fprintf(stderr, "[tex] open failed: %s\n", path);
         return BGFX_INVALID_HANDLE;

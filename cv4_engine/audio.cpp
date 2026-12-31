@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "platform.h"
 
 #include <SDL3/SDL.h>
 #include <pugixml.hpp>
@@ -240,7 +241,7 @@ struct Audio::Impl
     static bool readFile(const std::string& path, std::vector<uint8_t>& out)
     {
         size_t n = 0;
-        void* p = SDL_LoadFile(path.c_str(), &n);
+        void* p = SDL_LoadFile(cv4engine::nativePath(path).c_str(), &n);
         if (!p) return false;
         out.assign((uint8_t*)p, (uint8_t*)p + n);
         SDL_free(p);

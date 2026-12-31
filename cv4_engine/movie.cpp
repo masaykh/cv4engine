@@ -1,4 +1,5 @@
 #include "movie.h"
+#include "platform.h"
 #include "audio.h"
 #include <algorithm>
 #include <deque>
@@ -110,7 +111,7 @@ Movie::~Movie() {}
 
 bool Movie::open(const std::string& file)
 {
-    if (avformat_open_input(&m->in, file.c_str(), nullptr, nullptr) < 0) { fprintf(stderr, "[film] cannot open %s\n", file.c_str()); return false; }
+    if (avformat_open_input(&m->in, cv4engine::nativePath(file).c_str(), nullptr, nullptr) < 0) { fprintf(stderr, "[film] cannot open %s\n", file.c_str()); return false; }
     avformat_find_stream_info(m->in, nullptr);
     m->videoAt = av_find_best_stream(m->in, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
     m->soundAt = av_find_best_stream(m->in, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);

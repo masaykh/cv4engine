@@ -73,6 +73,7 @@ void WorldRenderer::release()
     drop(mSamplerMask);  drop(mSamplerDet);  drop(mUBlend);
     drop(mULayerOrder);  drop(mUTerrainTint); drop(mUAtlasRows); drop(mURaised);
     drop(mMaskArr);      drop(mDetailArr);   drop(mHeightTex);
+    drop(mEmptyArr);
     mNumIndices = 0;
 }
 
@@ -472,8 +473,16 @@ void WorldRenderer::render(int viewportWidth, int viewportHeight)
         s_loggedMissing = true;
     }
 
-    if (bgfx::isValid(mMaskArr))   bgfx::setTexture(0, mSamplerMask, mMaskArr);
-    if (bgfx::isValid(mDetailArr)) bgfx::setTexture(1, mSamplerDet,  mDetailArr);
+    /* Until the terrain's pictures are there, an empty one stands in: Direct3D reads
+     * nothing from a sampler without a texture, Mesa's software Vulkan crashes. */
+    if (!bgfx::isValid(mMaskArr) || !bgfx::isValid(mDetailArr)) {
+        if (!bgfx::isValid(mEmptyArr)) {
+            const uint8_t none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };      /* two layers: only then is it an array */
+            mEmptyArr = bgfx::createTexture2D(1, 1, false, 2, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE, bgfx::copy(none, sizeof none));
+        }
+    }
+    bgfx::setTexture(0, mSamplerMask, bgfx::isValid(mMaskArr)   ? mMaskArr   : mEmptyArr);
+    bgfx::setTexture(1, mSamplerDet,  bgfx::isValid(mDetailArr) ? mDetailArr : mEmptyArr);
 
     NifModel::bindFog();
     bgfx::setVertexBuffer(0, mVbh);

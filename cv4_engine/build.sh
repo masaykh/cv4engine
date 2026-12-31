@@ -38,11 +38,11 @@ shader() {      # one file with the three forms the program may need
 }
 
 SOURCES=(main art_db audio city_layout city_renderer effects fpk_archive hud_renderer layer_overlay live_hud map_layers menu movie
-         nif_model nifqhull_stub plot_renderer religion_scene settings setup_data shot_capture
+         nif_model nifqhull_stub platform plot_renderer religion_scene settings setup_data shot_capture
          texture_loader theme unit_actors water_renderer world_renderer)
 OBJ=("${SOURCES[@]/#/$O/}")
 OBJ=("${OBJ[@]/%/.o}")
-for n in imgui imgui_draw imgui_tables imgui_widgets bgfx_imgui pugixml cv4_ipc_pipe_win; do OBJ+=("$O/$n.o"); done
+for n in imgui imgui_draw imgui_tables imgui_widgets bgfx_imgui pugixml cv4_ipc_sock; do OBJ+=("$O/$n.o"); done
 
 if [ $# -gt 0 ]; then
     for f in "$@"; do compile "$O/${f%.cpp}.o" "${CXX[@]}" -c "${f%.cpp}.cpp"; done
@@ -59,7 +59,8 @@ else
     for f in imgui imgui_draw imgui_tables imgui_widgets; do compile "$O/$f.o" "${CXX[@]}" -c "$IMGUI/$f.cpp"; done
     compile "$O/bgfx_imgui.o" "${CXX[@]}" -c "$BGFX/bgfx/examples/common/imgui/imgui.cpp"
     compile "$O/pugixml.o" "${CXX[@]}" -c ../third_party/pugixml/pugixml.cpp
-    compile "$O/cv4_ipc_pipe_win.o" clang "${FLAGS[@]}" -c ../cv4_ipc/cv4_ipc_pipe_win.c
+    # the pipe and the socket: cv4_ipc_sock.c takes cv4_ipc_pipe_win.c in
+    compile "$O/cv4_ipc_sock.o" clang "${FLAGS[@]}" -c ../cv4_ipc/cv4_ipc_sock.c
     finish
 fi
 
@@ -69,7 +70,7 @@ rm -f cv4_engine.exe
 clang++ -mwindows -o cv4_engine.exe "${OBJ[@]}" \
     -L "$BGFX_LIB/bgfx" -L "$BGFX_LIB/bimg" -L "$BGFX_LIB/bx" -lbgfx -lbimg_decode -lbimg -lbx \
     -L "$DEPS/niflib-build" -lniflib_static -lSDL3 -L "$FFMPEG/lib" -lavformat -lavcodec -lavutil \
-    -lgdi32 -lopengl32 -ldxgi -ld3d11 -luser32 -lkernel32 -lpsapi -lcomdlg32 2>&1 \
+    -lgdi32 -lopengl32 -ldxgi -ld3d11 -luser32 -lkernel32 -lpsapi -lcomdlg32 -lws2_32 2>&1 \
   | { grep -v "duplicate section .* has different size" || true; }
 [ -f cv4_engine.exe ] || { echo "LINK FAILED"; exit 1; }
 cp -u "$FFMPEG"/bin/*.dll "$UCRT"/bin/{SDL3,libstdc++-6,libgcc_s_seh-1,libwinpthread-1}.dll .

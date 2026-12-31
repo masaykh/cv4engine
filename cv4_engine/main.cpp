@@ -340,13 +340,21 @@ static const bgfx::EmbeddedShader s_worldShaders[] = {
 
 /* ── Native-handle helpers (SDL3 → bgfx::PlatformData) ───────────────── */
 
+static bool on_wayland()
+{
+    const char* d = SDL_GetCurrentVideoDriver();
+    return d && strcmp(d, "wayland") == 0;
+}
+
 static void* native_window(SDL_Window* w)
 {
     SDL_PropertiesID p = SDL_GetWindowProperties(w);
 #if defined(SDL_PLATFORM_WIN32)
     return SDL_GetPointerProperty(p, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
 #elif defined(SDL_PLATFORM_LINUX)
-    return SDL_GetPointerProperty(p, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, nullptr);
+    /* Wayland hands out a surface; X11 a window number, which travels in the pointer. */
+    if (on_wayland()) return SDL_GetPointerProperty(p, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+    return (void*)(uintptr_t)SDL_GetNumberProperty(p, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
 #else
     (void)p; return nullptr;
 #endif
@@ -356,7 +364,7 @@ static void* native_display(SDL_Window* w)
 {
     SDL_PropertiesID p = SDL_GetWindowProperties(w);
 #if defined(SDL_PLATFORM_LINUX)
-    return SDL_GetPointerProperty(p, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+    return SDL_GetPointerProperty(p, on_wayland() ? SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER : SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
 #else
     (void)p; return nullptr;
 #endif
@@ -387,6 +395,7 @@ static std::string       g_ipc_status = "(no client yet)";
 #include "menu.h"
 #include "settings.h"
 #include "theme.h"
+#include "platform.h"
 #include "layer_overlay.h"
 static std::mutex   g_action_mu;
 static std::deque<std::string> g_actions;        /* for ModHost, oldest first */
@@ -831,10 +840,16 @@ static int on_message(uint16_t iface_id, uint16_t method_id, const void* req, ui
     return iface_id == CV4_IFACE_CONTROL ? cv4_dispatch_control(method_id, req, req_len, resp, resp_cap) : -1;
 }
 
+/* Where the host finds us. Given by the host (--ipc tcp:127.0.0.1:PORT) when the two
+ * talk over a socket: under Wine, with a Linux engine, or with CV4_IPC=tcp in the
+ * host's environment. Without it: the pipe named after this process, as ever. */
+static std::string g_ipc_endpoint;
+
 static void ipc_thread_main()
 {
     char endpoint[64];
-    cv4_ipc_default_endpoint(endpoint, sizeof endpoint, GetCurrentProcessId());
+    cv4_ipc_default_endpoint(endpoint, sizeof endpoint, (uint32_t)cv4engine::processId());
+    if (!g_ipc_endpoint.empty()) snprintf(endpoint, sizeof endpoint, "%s", g_ipc_endpoint.c_str());
     fprintf(stderr, "[ipc] listening on %s\n", endpoint);
 
     cv4_ipc_set_handler(on_message, nullptr);
@@ -870,7 +885,10 @@ static bool startHost(const std::string& host, const std::string& home, const st
     std::error_code ec;
     std::string dll = home + "/Assets/CvGameCoreDLL.dll";
     if (!std::filesystem::exists(dll, ec)) dll = cv4engine::assetFolders().bts + "/Assets/CvGameCoreDLL.dll";
-    const char* args[] = { host.c_str(), dll.c_str(), "--root", home.c_str(), "--options", options.c_str(), nullptr };
+    /* The host is a Windows program: on Linux Wine runs it, and it gets its paths in Windows form. */
+    const std::string wine = cv4engine::windowsRunner(), dllH = cv4engine::hostPath(dll), homeH = cv4engine::hostPath(home), optionsH = cv4engine::hostPath(options);
+    const char* all[] = { wine.c_str(), host.c_str(), dllH.c_str(), "--root", homeH.c_str(), "--options", optionsH.c_str(), nullptr };
+    const char* const* args = all + (wine.empty() ? 1 : 0);
     SDL_Process* p = SDL_CreateProcess(args, false);
     fprintf(stderr, "[engine] host started again with %s: %s\n", home.c_str(), p ? "ok" : SDL_GetError());
     if (p) SDL_DestroyProcess(p);
@@ -1128,23 +1146,30 @@ int main(int argc, char** argv)
     const char* shotPath  = nullptr;
     int   W = 1280, H = 720;
     bool  shotHud = false, camGiven = false, sizeGiven = false;
-    std::string optionsFile, hostExe, homeMod;
+    std::string optionsFile, hostExe, homeMod, rendererArg;
     auto slashes = [](std::string p) { for (char& c : p) if (c == '\\') c = '/'; while (!p.empty() && p.back() == '/') p.pop_back(); return p; };
     float camArgX = 0, camArgY = 0, camArgDist = 2200.0f;
+    /* First of all: how the drives of the host's Windows map to this system (Linux). */
+    for (int i = 1; i + 1 < argc; ++i) if (strcmp(argv[i], "--drives") == 0) cv4engine::setDrives(argv[i + 1]);
+    using cv4engine::nativePath;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--hud") == 0) { shotHud = true; continue; }
+        if (i + 1 < argc && strcmp(argv[i], "--drives") == 0) { ++i; continue; }
+        if (i + 1 < argc && strcmp(argv[i], "--ipc") == 0) { g_ipc_endpoint = argv[++i]; continue; }
         if (strcmp(argv[i], "--nofog") == 0) { g_fog.enabled = false; continue; }
         if (i + 1 < argc) {
             if (strcmp(argv[i], "--scene") == 0) { scenePath = argv[++i]; continue; }
             if (strcmp(argv[i], "--shot")  == 0) { shotPath  = argv[++i]; continue; }
             /* From modhost: the folders of the mod and the games, the settings file. */
-            if (strcmp(argv[i], "--quirks") == 0) { const std::string q = slashes(argv[++i]); cv4engine::modFolderGiven() = q.empty() ? "-" : q; continue; }
-            if (strcmp(argv[i], "--root") == 0) { cv4engine::assetFolders().mod  = slashes(argv[++i]); continue; }
-            if (strcmp(argv[i], "--bts")  == 0) { cv4engine::assetFolders().bts  = slashes(argv[++i]); continue; }
-            if (strcmp(argv[i], "--base") == 0) { cv4engine::assetFolders().base = slashes(argv[++i]); continue; }
-            if (strcmp(argv[i], "--options") == 0) { optionsFile = argv[++i]; continue; }
-            if (strcmp(argv[i], "--host") == 0) { hostExe = argv[++i]; continue; }
-            if (strcmp(argv[i], "--home") == 0) { homeMod = slashes(argv[++i]); continue; }
+            if (strcmp(argv[i], "--quirks") == 0) { const std::string q = slashes(nativePath(argv[++i])); cv4engine::modFolderGiven() = q.empty() ? "-" : q; continue; }
+            if (strcmp(argv[i], "--root") == 0) { cv4engine::assetFolders().mod  = slashes(nativePath(argv[++i])); continue; }
+            if (strcmp(argv[i], "--bts")  == 0) { cv4engine::assetFolders().bts  = slashes(nativePath(argv[++i])); continue; }
+            if (strcmp(argv[i], "--base") == 0) { cv4engine::assetFolders().base = slashes(nativePath(argv[++i])); continue; }
+            if (strcmp(argv[i], "--options") == 0) { optionsFile = nativePath(argv[++i]); continue; }
+            if (strcmp(argv[i], "--saves") == 0) { cv4engine::menuSaveFolder() = slashes(nativePath(argv[++i])); continue; }
+            if (strcmp(argv[i], "--renderer") == 0) { rendererArg = argv[++i]; continue; }
+            if (strcmp(argv[i], "--host") == 0) { hostExe = nativePath(argv[++i]); continue; }
+            if (strcmp(argv[i], "--home") == 0) { homeMod = slashes(nativePath(argv[++i])); continue; }
             if (strcmp(argv[i], "--size")  == 0) {
                 int w = 0, h = 0;
                 if (sscanf(argv[++i], "%dx%d", &w, &h) == 2 && w >= 64 && h >= 64
@@ -1184,7 +1209,7 @@ int main(int argc, char** argv)
     if (!log_target || strcmp(log_target, "stdout") != 0) {
         char log_path[1024];
         if (log_target) {
-            strncpy(log_path, log_target, sizeof log_path - 1);
+            strncpy(log_path, nativePath(log_target).c_str(), sizeof log_path - 1);
             log_path[sizeof log_path - 1] = 0;
         } else {
             const char* base = SDL_GetBasePath();   /* incl. trailing slash */
@@ -1201,6 +1226,8 @@ int main(int argc, char** argv)
             cv4engine::NifModel::teamColorMode()
                 == cv4engine::NifModel::TeamColorMode::Skip
             ? "SKIPPED (not drawn)" : "PAINTED in player colour");
+    if (!cv4engine::wineVersion().empty()) fprintf(stderr, "[engine] running under Wine %s\n", cv4engine::wineVersion().c_str());
+    if (!cv4engine::drives().empty()) fprintf(stderr, "[engine] drives: %s\n", cv4engine::drives().c_str());
     fflush(stderr);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         fprintf(stderr, "[engine] SDL_Init failed: %s\n", SDL_GetError());
@@ -1268,12 +1295,32 @@ int main(int argc, char** argv)
 
     bgfx::Init init;
     init.type                  = bgfx::RendererType::Count;
+#if defined(SDL_PLATFORM_LINUX)
+    /* bgfx would take Vulkan first. OpenGL is the one this program was proven with on
+     * Linux through a whole game; Vulkan draws our scenes too and can be asked for. */
+    init.type                  = bgfx::RendererType::OpenGL;
+#endif
+    /* One drawing interface by name (opengl, vulkan, d3d11): --renderer, else the
+     * environment's CV4_RENDERER (it passes through the host), else VIDEO_RENDERER in
+     * the settings file. */
+    {
+        std::string r = rendererArg;
+        if (r.empty()) if (const char* e = getenv("CV4_RENDERER")) r = e;
+        if (r.empty()) r = cv4engine::settingText("VIDEO_RENDERER", "");
+        if (!r.empty()) {
+            const bgfx::RendererType::Enum t = r == "opengl" || r == "gl" ? bgfx::RendererType::OpenGL : r == "vulkan" ? bgfx::RendererType::Vulkan
+                                             : r == "d3d11" ? bgfx::RendererType::Direct3D11 : bgfx::RendererType::Count;
+            if (t == bgfx::RendererType::Count) fprintf(stderr, "[engine] renderer \"%s\" is not a name I know (opengl, vulkan, d3d11)\n", r.c_str());
+            else init.type = t;
+        }
+    }
     init.resolution.width      = (uint32_t)W;
     init.resolution.height     = (uint32_t)H;
     init.resolution.reset      = resetFlags();
     init.callback              = cv4engine::shotCallback();
     init.platformData.nwh      = native_window(window);
     init.platformData.ndt      = native_display(window);
+    if (on_wayland()) init.platformData.type = bgfx::NativeWindowHandleType::Wayland;
     bgfx::renderFrame();
     /* Draped overlays (rivers, shadows) are finer than the defaults allow for. */
     init.limits.maxTransientVbSize = 24u << 20;
@@ -1612,6 +1659,7 @@ int main(int argc, char** argv)
     fprintf(stderr, "[engine] window up; bgfx=%s; imgui ready; world=%s\n",
             bgfx::getRendererName(bgfx::getRendererType()),
             worldReady ? "ok" : "FAILED");
+    fprintf(stderr, "[engine] window system: %s\n", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
 
     int  mouse_x = 0, mouse_y = 0;
     uint8_t mouse_buttons = 0;
@@ -2118,6 +2166,9 @@ int main(int argc, char** argv)
                     int lw, lh; cv4engine::liveHudLayoutSize(W, H, lw, lh);
                     act += "\t" + std::to_string(lw) + "\t" + std::to_string(lh);
                 }
+                /* Files the menu found on this system, named the way the host (Windows) knows them. */
+                if (act.compare(0, 9, "loadgame ") == 0) act = "loadgame " + cv4engine::hostPath(act.substr(9));
+                else if (act.compare(0, 4, "mod ") == 0) act = "mod " + cv4engine::hostPath(act.substr(4));
                 engine_post_action(act.c_str());
                 if (act == "exit") running = false;
                 if (act.compare(0, 4, "mod ") == 0) quitAt = SDL_GetTicks() + 1500;      /* the new modhost opens its own window */

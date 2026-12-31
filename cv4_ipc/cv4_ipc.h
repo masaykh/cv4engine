@@ -1,7 +1,7 @@
 /* cv4_ipc.h — messages between cv4_modhost (32-bit: game rules, Python) and
  * cv4_engine (64-bit: window, drawing, sound).
  *
- * A named pipe carries frames: a 16-byte header, then the payload. Little-endian,
+ * A named pipe, or a socket on 127.0.0.1 (Linux, Wine), carries frames: a 16-byte header, then the payload. Little-endian,
  * one client, one call at a time.
  *
  *   offset  size  field
@@ -475,8 +475,9 @@ typedef struct
 typedef struct cv4_ipc_conn cv4_ipc_conn;
 
 /* Client side: connect to a server pipe/socket. Blocking; returns NULL on
- * failure. `endpoint` is a pipe name (Windows, "\\\\.\\pipe\\cv4_ipc_<pid>")
- * or filesystem path (Unix, "/tmp/cv4_ipc_<pid>.sock"). */
+ * failure. `endpoint` is "tcp:127.0.0.1:PORT" (a socket: cv4_ipc_sock.c, the
+ * only kind a Linux build has) or else a Windows pipe name
+ * ("\\\\.\\pipe\\cv4_ipc_<pid>", cv4_ipc_pipe_win.c). */
 cv4_ipc_conn* cv4_ipc_connect(const char* endpoint);
 
 /* Server side: bind+listen and accept ONE client. Same endpoint format. */
@@ -564,6 +565,21 @@ int cv4_ipc_serve_one(cv4_ipc_conn* c);
 
 /* Generate a per-pid endpoint name. Buffer must be >= 64 bytes. */
 void cv4_ipc_default_endpoint(char* out, uint32_t out_len, uint32_t pid);
+
+/* The three below are in cv4_ipc_sock.c only (not in a program built from
+ * cv4_ipc_pipe_win.c alone). */
+
+/* Is this endpoint a socket ("tcp:...")? */
+int cv4_ipc_is_tcp(const char* endpoint);
+
+/* Write "tcp:127.0.0.1:PORT" with a port that is free now; returns the port,
+ * negative on failure. The host picks the endpoint this way and hands it to the
+ * engine (--ipc), which listens there. Buffer must be >= 64 bytes. */
+int cv4_ipc_tcp_endpoint(char* out, uint32_t out_len);
+
+/* cv4_ipc_connect that gives up after `timeout_ms` when nobody listens (a
+ * socket; a pipe keeps its own 30 seconds). */
+cv4_ipc_conn* cv4_ipc_connect_ms(const char* endpoint, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

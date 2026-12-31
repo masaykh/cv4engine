@@ -1,5 +1,6 @@
 // menu.cpp — see menu.h.
 #include "menu.h"
+#include "platform.h"
 #include "asset_roots.h"
 #include "live_hud.h"
 #include "map_layers.h"
@@ -711,7 +712,8 @@ void listSaves()
     namespace fs = std::filesystem;
     g_saves.clear(); g_save = -1;
     fs::path top;
-    if (const char* t = getenv("CV4_SAVE_DIR")) top = t;
+    if (!menuSaveFolder().empty()) top = menuSaveFolder();
+    else if (const char* t = getenv("CV4_SAVE_DIR")) top = nativePath(t);      /* Linux: the host's variable holds a Windows path */
     else if (const char* d = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS)) top = fs::u8path(d) / "My Games" / "Beyond the Sword" / "Saves" / "single";
     const std::string m = assetFolders().mod, kMod = "Mods\\" + m.substr(m.find_last_of("/\\") + 1) + "\\";
     for (const char* sub : { "", "auto", "quick" }) {
@@ -968,6 +970,8 @@ void drawPage(bool ready, const std::string& status)
 }
 
 } // namespace
+
+std::string& menuSaveFolder() { static std::string s; return s; }
 
 bool menuLoad(const std::string& file)
 {

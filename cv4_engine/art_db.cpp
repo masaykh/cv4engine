@@ -1,4 +1,5 @@
 #include "art_db.h"
+#include "platform.h"
 #include "nif_model.h"
 
 #include "pugixml.hpp"
@@ -18,6 +19,9 @@
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #  include <direct.h>
+#else
+#  include <filesystem>
+#  include <vector>
 #endif
 
 namespace cv4engine {
@@ -81,7 +85,12 @@ std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
             s = "./_fpk_cache";
         }
 #else
-        s = "./_fpk_cache";
+        /* Linux: the user's cache folder; the program's own folder may be read only. */
+        const char* x = getenv("XDG_CACHE_HOME");
+        const char* h = getenv("HOME");
+        if (x && *x)      s = std::string(x) + "/cv4engine/_fpk_cache";
+        else if (h && *h) s = std::string(h) + "/.cache/cv4engine/_fpk_cache";
+        else              s = "./_fpk_cache";
 #endif
         return s;
     }();
@@ -93,10 +102,21 @@ std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
         _mkdir(w.c_str());   /* errno=EEXIST is fine */
     };
     winMkdir(cacheRoot);
+#else
+    {
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            std::error_code ec;
+            std::filesystem::create_directories(cacheRoot, ec);
+            if (ec) fprintf(stderr, "[artdb] cannot make the cache folder %s: %s\n", cacheRoot.c_str(), ec.message().c_str());
+            else    fprintf(stderr, "[artdb] files from archives are kept in %s\n", cacheRoot.c_str());
+        }
+    }
 #endif
     for (const std::string& root : mRoots) {
     if (!archivedOnly) for (const char* sub : { "/", "/Assets/" }) {
-        const std::string c = root + sub + rel;
+        const std::string c = nativePath(root + sub + rel);     /* Linux: the mod's careless case and backslashes */
         if (FILE* fp = fopen(c.c_str(), "rb")) { fclose(fp); return c; }
     }
     const std::string cacheDir = cacheRoot + cacheFolderOf(root);
@@ -119,6 +139,9 @@ std::string ArtDb::resolve(const std::string& rel, bool archivedOnly) const
                 if (i == parent.size() || parent[i] == '/')
                     winMkdir(parent.substr(0, i));
             }
+#else
+            std::error_code ec;
+            std::filesystem::create_directories(parent, ec);
 #endif
         }
         std::vector<uint8_t> bytes;
@@ -171,7 +194,21 @@ static void walkDir(const std::string& dir,
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 #else
-    (void)dir; (void)cb;
+    /* In name order without regard to case, as Windows lists an NTFS folder: files that
+     * add to one another (modules) are then read in the same order on both systems. */
+    std::error_code ec;
+    std::vector<std::filesystem::directory_entry> all;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) all.push_back(*it);
+    auto upper = [](std::string n) { for (char& c : n) if (c >= 'a' && c <= 'z') c -= 32; return n; };
+    std::sort(all.begin(), all.end(), [&](const std::filesystem::directory_entry& a, const std::filesystem::directory_entry& b) {
+        return upper(a.path().filename().string()) < upper(b.path().filename().string()); });
+    for (const std::filesystem::directory_entry& e : all) {
+        std::string child = dir;
+        if (!child.empty() && child.back() != '/') child += '/';
+        child += e.path().filename().string();
+        if (e.is_directory(ec)) walkDir(child, cb);
+        else cb(child);
+    }
 #endif
 }
 

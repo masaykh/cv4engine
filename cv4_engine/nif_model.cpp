@@ -5,6 +5,7 @@
  * the per-instance Impl. */
 
 #include "nif_model.h"
+#include "platform.h"
 #include "nif_release.h"
 #include <array>
 #include <functional>
@@ -310,7 +311,7 @@ static bgfx::TextureHandle loadDDSFile(const std::string& dir, const std::string
 {
     if (filename.empty()) return BGFX_INVALID_HANDLE;
     std::string full = normSlashes(dir + "/" + filename);
-    FILE* fp = fopen(full.c_str(), "rb");
+    FILE* fp = fopen(cv4engine::nativePath(full).c_str(), "rb");
     if (!fp) return BGFX_INVALID_HANDLE;
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
     std::vector<uint8_t> buf(sz);
@@ -1998,7 +1999,7 @@ bool NifModel::load(const char* nifPath)
         bool found = false;
         std::string name = gl.textureFile;
         auto exists = [](const std::string& p) {
-            FILE* fp = fopen(p.c_str(), "rb");
+            FILE* fp = fopen(cv4engine::nativePath(p).c_str(), "rb");
             if (fp) { fclose(fp); return true; }
             return false;
         };

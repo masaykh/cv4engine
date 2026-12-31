@@ -1,6 +1,6 @@
 /* cv4_modhost — the 32-bit half. Loads a mod's CvGameCoreDLL.dll, gives it the
  * interfaces the original program would, starts cv4_engine.exe and keeps the game
- * and the window in step through a named pipe.
+ * and the window in step through a named pipe (a socket under Wine, see "Linux").
  *
  *   cv4_modhost.exe [rules.dll] [--base <game folder>] [--root <mod folder>]
  *                   [--load <save>] [--autostart <action>] [--log <file>|stdout]
@@ -101,6 +101,81 @@ static std::string home_file_py(const char* name) { return cv4bridge::pyQuote(ho
 
 extern "C" void cv4_util_set_roots(const char* mod, const char* bts, const char* base);
 
+/* ── Linux ──
+ * This program is always a Windows one; on Linux it runs under Wine, and the
+ * engine beside it may be a native Linux program. Then the two cannot share a
+ * Windows pipe: they talk over a socket on 127.0.0.1 (cv4_ipc_sock.c), and every
+ * path handed to the engine is given the way Linux knows the file.
+ *
+ * Which transport: the socket under Wine, the pipe on Windows. The environment
+ * variable CV4_IPC=tcp or CV4_IPC=pipe forces one of them (for tests; a native
+ * Linux engine cannot use the pipe, so there "pipe" is not obeyed). The host
+ * decides and tells the engine (--ipc); the engine has no switch of its own. */
+
+/* Wine's version, or NULL on a real Windows: only Wine's ntdll has this name. */
+static const char* wine_version()
+{
+    typedef const char* (__cdecl *Fn)(void);
+    const HMODULE nt = GetModuleHandleA("ntdll.dll");
+    const Fn f = nt ? (Fn)GetProcAddress(nt, "wine_get_version") : NULL;
+    return f ? f() : NULL;
+}
+
+/* A Linux program (ELF), not a Windows one? */
+static bool is_linux_program(const char* file)
+{
+    unsigned char head[4] = { 0, 0, 0, 0 };
+    DWORD got = 0;
+    const HANDLE h = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    ReadFile(h, head, sizeof head, &got, NULL);
+    CloseHandle(h);
+    return got == 4 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
+}
+static bool is_file(const std::string& f)
+{
+    const DWORD a = GetFileAttributesA(f.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* A Windows path as Linux opens the same file: Wine's own answer (kernel32
+ * wine_get_unix_file_name). Unchanged when Wine has none. */
+static std::string unix_path(const std::string& dos)
+{
+    typedef char* (__cdecl *Fn)(const WCHAR*);
+    static const Fn f = (Fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
+    if (!f || dos.empty()) return dos;
+    std::vector<WCHAR> w(dos.size() + 2);
+    if (!MultiByteToWideChar(CP_ACP, 0, dos.c_str(), -1, &w[0], (int)w.size())) return dos;
+    char* u = f(&w[0]);
+    if (!u) { fprintf(stderr, "[modhost] no Linux path for %s\n", dos.c_str()); return dos; }
+    std::string out = u;
+    HeapFree(GetProcessHeap(), 0, u);
+    while (out.size() > 1 && out[out.size() - 1] == '/') out.resize(out.size() - 1);
+    return out;
+}
+
+/* "C=/home/x/.wine/drive_c;Z=/": where Linux has each drive of this Wine. The
+ * engine turns the paths that reach it later inside messages with it. */
+static std::string drive_map()
+{
+    std::string out;
+    const DWORD have = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if (!(have & (1u << i))) continue;
+        const char dos[4] = { (char)('A' + i), ':', '\\', 0 };
+        const std::string u = unix_path(dos);
+        if (u.empty() || u[0] != '/') continue;
+        if (!out.empty()) out += ';';
+        out += (char)('A' + i);
+        out += '=';
+        out += u;
+    }
+    return out;
+}
+
+static bool g_engine_started = false;    /* Wine gives no process id for a Linux program */
+
 /* Spawn the engine process. Returns the engine PID (and process handle by
  * out-param) on success, 0 on failure. */
 static DWORD spawn_engine(const char* engine_exe, HANDLE* out_hproc,
@@ -112,7 +187,9 @@ static DWORD spawn_engine(const char* engine_exe, HANDLE* out_hproc,
      * `--log` selection so engine logs go to its own sibling file
      * (cv4_engine.log) or stdout in lockstep. Also forward --nif-verbose. */
     const char* verbose_arg = nif_verbose ? " --nif-verbose" : "";
-    if (log_target) {
+    if (log_target && log_target[0] == '/') {       /* a Linux path, for a Linux engine: may hold spaces */
+        _snprintf(cmd, sizeof cmd, "\"%s\" --log \"%s\"%s", engine_exe, log_target, verbose_arg);
+    } else if (log_target) {
         _snprintf(cmd, sizeof cmd, "\"%s\" --log %s%s", engine_exe, log_target, verbose_arg);
     } else {
         _snprintf(cmd, sizeof cmd, "\"%s\"%s", engine_exe, verbose_arg);
@@ -133,7 +210,8 @@ static DWORD spawn_engine(const char* engine_exe, HANDLE* out_hproc,
                 engine_exe, GetLastError());
         return 0;
     }
-    CloseHandle(pi.hThread);
+    g_engine_started = true;
+    if (pi.hThread) CloseHandle(pi.hThread);
     *out_hproc = pi.hProcess;
     return pi.dwProcessId;
 }
@@ -184,7 +262,8 @@ static bool start_mod(int argc, char** argv, std::string root, const char* bts_r
     std::string cmd = std::string("\"") + exe + "\" \"" + dll + "\"";
     for (int i = dll_given(argc, argv) ? 2 : 1; i < argc; ++i) {
         if (strcmp(argv[i], "--load") == 0 || strcmp(argv[i], "--autostart") == 0
-            || strcmp(argv[i], "--attach") == 0 || strcmp(argv[i], "--root") == 0) { ++i; continue; }
+            || strcmp(argv[i], "--attach") == 0 || strcmp(argv[i], "--root") == 0
+            || strcmp(argv[i], "--ipc") == 0) { ++i; continue; }
         cmd += std::string(" \"") + argv[i] + "\"";
     }
     cmd += " --root \"" + root + "\"";
@@ -205,7 +284,7 @@ static bool start_mod(int argc, char** argv, std::string root, const char* bts_r
 /* Start this program again for the engine that is already running: a DLL can
  * run only one game, and the player keeps the window. `load`: a save to go on
  * with; `action`: what the menu should do at once; both empty: main menu. */
-static bool restart_host(int argc, char** argv, DWORD engine_pid,
+static bool restart_host(int argc, char** argv, DWORD engine_pid, const char* ipc,
                          const std::string& load, const std::string& action)
 {
     char exe[MAX_PATH];
@@ -213,12 +292,14 @@ static bool restart_host(int argc, char** argv, DWORD engine_pid,
     std::string cmd = std::string("\"") + exe + "\"";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--load") == 0 || strcmp(argv[i], "--autostart") == 0
-            || strcmp(argv[i], "--attach") == 0) { ++i; continue; }
+            || strcmp(argv[i], "--attach") == 0 || strcmp(argv[i], "--ipc") == 0) { ++i; continue; }
         cmd += std::string(" \"") + argv[i] + "\"";
     }
     char b[40];
     _snprintf(b, sizeof b, " --attach %lu", engine_pid);
     cmd += b;
+    /* A socket's address cannot be worked out from the engine's process id. */
+    if (ipc && cv4_ipc_is_tcp(ipc)) cmd += std::string(" --ipc ") + ipc;
     if (!load.empty())   cmd += " --load \"" + load + "\" --autostart startgame";
     else if (!action.empty()) cmd += " --autostart \"" + action + "\"";
     STARTUPINFOA si = {0};
@@ -1898,12 +1979,17 @@ int main(int argc, char** argv)
     DWORD attach = 0;                    /* pid of an engine that already runs */
     for (int i = 1; i + 1 < argc; ++i)
         if (strcmp(argv[i], "--attach") == 0) attach = strtoul(argv[i + 1], NULL, 10);
+    /* With a socket the engine's address comes along; the id may be 0 (Linux engine). */
+    std::string ipcGiven;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (strcmp(argv[i], "--ipc") == 0) ipcGiven = argv[i + 1];
+    const bool attached = attach != 0 || !ipcGiven.empty();
     HANDLE singleton = CreateMutexA(NULL, TRUE,
         /* a windowless test may run beside a real game */
         (getenv("CV4_TEST_BESIDE") ? std::string("Local\\Cv4ModHost.Test.") + getenv("CV4_TEST_BESIDE") : std::string("Local\\Cv4ModHost.Singleton")).c_str());
     if (singleton && GetLastError() == ERROR_ALREADY_EXISTS
         /* The host we take over from is just closing. */
-        && !(attach && WaitForSingleObject(singleton, 60000) != WAIT_TIMEOUT)) {
+        && !(attached && WaitForSingleObject(singleton, 60000) != WAIT_TIMEOUT)) {
         fprintf(stderr, "[modhost] another cv4_modhost is already running. "
                         "close it (or kill its cv4_engine child) and retry.\n");
         return 2;
@@ -1924,10 +2010,20 @@ int main(int argc, char** argv)
     /* The window: started now, so that it can show how the loading goes. */
     std::string engine_at = home_file("cv4_engine.exe");     /* a release has both in one folder */
     if (GetFileAttributesA(engine_at.c_str()) == INVALID_FILE_ATTRIBUTES) engine_at = home_file("..\\cv4_engine\\cv4_engine.exe");
+    /* Under Wine a Linux engine comes first: beside this program without ".exe"
+     * (a release), or where the Linux build puts it in the source tree. */
+    const char* const wine = wine_version();
+    if (wine) {
+        fprintf(stderr, "[modhost] running under Wine %s\n", wine);
+        const char* const at[] = { "cv4_engine", "..\\build\\linux\\cv4_engine", "..\\cv4_engine\\cv4_engine" };
+        for (int i = 0; i < 3; ++i) if (is_file(home_file(at[i]))) { engine_at = home_file(at[i]); break; }
+    }
     const char* engine_exe = engine_at.c_str();
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "--engine") == 0) engine_exe = argv[i + 1];
     }
+    const bool native = wine && !attached && is_linux_program(engine_exe);
+    if (native) fprintf(stderr, "[modhost] the engine is a Linux program\n");
 
     fprintf(stderr, "[modhost] starting; engine='%s'\n", engine_exe);
     fprintf(stderr, "[modhost] sizeof(void*) = %u (32-bit if 4)\n",
@@ -1966,22 +2062,53 @@ int main(int argc, char** argv)
     for (int i = 1; i + 1 < argc; ++i) if (strcmp(argv[i], "--home") == 0) home = argv[i + 1];
     char self[MAX_PATH] = "";
     GetModuleFileNameA(NULL, self, sizeof self);
-    const std::string engineArgs = std::string(" --root \"") + mod_root + "\" --bts \"" + bts_root + "\" --base \"" + base_root + "\" --quirks \"" + cv4mods::folder() + "\" --options \"" + options
-                                 + "\" --host \"" + self + "\" --home \"" + home + "\"";
+    /* A Linux engine gets every path as Linux knows it, and the list of drives. */
+    #define CV4_FOR_ENGINE(p) (native ? unix_path(p) : std::string(p))
+    std::string engineArgs = std::string(" --root \"") + CV4_FOR_ENGINE(mod_root) + "\" --bts \"" + CV4_FOR_ENGINE(bts_root) + "\" --base \"" + CV4_FOR_ENGINE(base_root) + "\" --quirks \"" + CV4_FOR_ENGINE(cv4mods::folder()) + "\" --options \"" + CV4_FOR_ENGINE(options)
+                                 + "\" --host \"" + CV4_FOR_ENGINE(self) + "\" --home \"" + CV4_FOR_ENGINE(home) + "\"";
+    if (native) engineArgs += " --drives \"" + drive_map() + "\"";
+    /* A Linux engine has no Windows Documents folder to look for saved games in. */
+    if (native && !cv4saves::folder().empty()) engineArgs += " --saves \"" + unix_path(cv4saves::folder()) + "\"";
+    std::string engineLog = log_target && strcmp(log_target, "stdout") != 0 ? CV4_FOR_ENGINE(log_target) : std::string(log_target ? log_target : "");
+    #undef CV4_FOR_ENGINE
+    /* Two Windows programs can write one log; a Windows and a Linux program cannot
+     * (each overwrites what the other wrote). The Linux engine gets its own, beside
+     * ours: host.log -> host_engine.log. */
+    if (native && log_target && strcmp(log_target, "stdout") != 0) {
+        const size_t dot = engineLog.rfind('.'), slash = engineLog.find_last_of('/');
+        if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) engineLog.insert(dot, "_engine");
+        else engineLog += "_engine";
+        fprintf(stderr, "[modhost] the engine's log: %s\n", engineLog.c_str());
+    }
+
+    /* Pipe or socket (see "Linux" above). A host that takes over an engine uses
+     * what that engine listens on: the socket it was told, else the pipe. */
+    char endpoint[64] = "";
+    bool tcp = wine != NULL;
+    if (const char* force = getenv("CV4_IPC")) {
+        if (strcmp(force, "tcp") == 0) tcp = true;
+        else if (strcmp(force, "pipe") == 0 && !native) tcp = false;
+        fprintf(stderr, "[modhost] CV4_IPC=%s\n", force);
+    }
+    if (attached) lstrcpynA(endpoint, ipcGiven.c_str(), sizeof endpoint);
+    else if (tcp) {
+        if (cv4_ipc_tcp_endpoint(endpoint, sizeof endpoint) < 0) { fprintf(stderr, "[modhost] no free port on 127.0.0.1\n"); return 3; }
+        engineArgs += std::string(" --ipc ") + endpoint;
+    }
 
     std::string otherMod;       /* the folder of the mod to change to */
     HANDLE hproc = NULL;
     DWORD  pid   = attach;
-    if (attach) {
-        hproc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, attach);
-        if (!hproc) { fprintf(stderr, "[modhost] engine %lu is gone\n", attach); return 0; }
-    } else pid = spawn_engine(engine_exe, &hproc, log_target, nif_verbose, engineArgs);
-    if (!pid) return 2;
+    if (attached) {
+        if (attach) hproc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, attach);
+        /* With a socket the id may be one this Wine cannot open (a Linux engine): the connection will tell. */
+        if (attach && !hproc && ipcGiven.empty()) { fprintf(stderr, "[modhost] engine %lu is gone\n", attach); return 0; }
+    } else pid = spawn_engine(engine_exe, &hproc, log_target ? engineLog.c_str() : NULL, nif_verbose, engineArgs);
+    if (!pid && !attached && !g_engine_started) return 2;
 
     fprintf(stderr, "[modhost] engine spawned pid=%lu\n", pid);
 
-    char endpoint[64];
-    cv4_ipc_default_endpoint(endpoint, sizeof endpoint, pid);
+    if (!endpoint[0]) cv4_ipc_default_endpoint(endpoint, sizeof endpoint, pid);
     fprintf(stderr, "[modhost] connecting to %s\n", endpoint);
 
     cv4_ipc_conn* c = cv4_ipc_connect(endpoint);
@@ -3694,7 +3821,8 @@ int main(int argc, char** argv)
                                                                   NULL, 0, presp, sizeof presp, NULL);
                                             if (pr >= 0) { pn = pr; recovered = 1; break; }
                                             /* (b) reconnect (engine re-listens after a drop) */
-                                            cv4_ipc_conn* c2 = cv4_ipc_connect(endpoint);
+                                            /* No process to watch (a Linux engine): do not wait long for one that has gone. */
+                                            cv4_ipc_conn* c2 = hproc ? cv4_ipc_connect(endpoint) : cv4_ipc_connect_ms(endpoint, 3000);
                                             if (c2) {
                                                 cv4_ipc_close(c);
                                                 c = c2;
@@ -3789,7 +3917,7 @@ int main(int argc, char** argv)
         post_host_status(c, CV4_HOST_PHASE_BOOTING, msg.c_str());
         cv4_ipc_close(c);
         fflush(stderr);
-        const bool ok = restart_host(argc, argv, pid, f, cv4saves::restart().action);
+        const bool ok = restart_host(argc, argv, pid, endpoint, f, cv4saves::restart().action);
         fflush(stderr);
         /* Nothing of the old game is worth tidying up, and the DLL's own
          * teardown is not known to be safe. */

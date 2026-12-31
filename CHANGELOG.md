@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.3
+
+**New**
+
+- **Linux, experimental.** The engine is a native Linux program now, and the program
+  that runs the game's rules works under Wine, so mods are used as they are. A package
+  for 64-bit Linux is attached to this release, with `play.sh` and
+  [LINUX.md](https://github.com/masaykh/cv4engine/blob/main/docs/LINUX.md). It has been
+  played on one system only (Ubuntu 26.04 under WSL2, Wine 10.0): a new game, saving,
+  loading, back to the menu. Reports are welcome.
+- The two programs can talk over a local socket instead of the Windows pipe; they do
+  so by themselves under Wine and with a Linux engine. On Windows nothing changes.
+- The source has the Linux build (`tools/get_deps_linux.sh`,
+  `cv4_engine/build_linux.sh`, `tools/make_release_linux.sh`) and the test harness
+  (`tools/cv4test.py`, [TESTING.md](https://github.com/masaykh/cv4engine/blob/main/docs/TESTING.md)),
+  which starts the programs, plays them like a person and takes pictures.
+- The drawing program can be told which graphics interface to use (`--renderer`,
+  `CV4_RENDERER`, the setting `VIDEO_RENDERER`): Direct3D 11 on Windows and OpenGL on
+  Linux unless said otherwise.
+
+**Fixed**
+
+- The *RenderTest* map was missing from the list of maps in Custom Game with mods that
+  show only their own maps.
+- The first frames of a game drew the land with textures that were not there yet,
+  which some graphics drivers do not forgive.
+- An improvement or resource whose model is only an effect is placed with its size.
+
 ## 0.2.2
 
 **New**

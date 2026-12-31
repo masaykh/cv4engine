@@ -10,6 +10,10 @@ namespace cv4engine {
 
 bool menuLoad(const std::string& xml);
 
+/* Where the host keeps saved games (--saves, from a host that runs under Wine): the
+ * Load Game page lists that folder. Empty: CV4_SAVE_DIR, else the Documents folder. */
+std::string& menuSaveFolder();
+
 /* The backgrounds the mod offers (CIV4MainMenus.xml) and the player's choice. */
 struct MenuBack { std::string type, name, scene /* a .nif */, song; };
 const std::vector<MenuBack>& menuBacks();

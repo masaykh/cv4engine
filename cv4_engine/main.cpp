@@ -371,6 +371,7 @@ static void* native_display(SDL_Window* w)
 }
 
 /* External texture loader (texture_loader.cpp). */
+namespace cv4engine { void interfacePicturesAhead(); }     /* hud_renderer.cpp */
 extern bgfx::TextureHandle load_texture_from_file(const char* path,
                                                   uint32_t* out_w, uint32_t* out_h);
 
@@ -429,6 +430,8 @@ static uint64_t                    g_map_seq = 0;
  * TeamColor.bmp placeholder on unit bodies - without it every unit renders
  * as the raw 2x2 RGB(230,0,0) swatch the art ships. */
 static std::vector<cv4_player_color> g_player_colors;
+/* Counts the colour snapshots: what was made from an older one (flag paint) is made anew. */
+static std::atomic<unsigned> g_player_colors_seq{0};
 /* Render thread only. */
 static cv4engine::FogOfWar g_fog;
 /* Art tags and type names that g_units refers to by index. */
@@ -678,6 +681,7 @@ extern "C" int cv4_dispatch_control(uint16_t method_id,
             (const cv4_player_color*)((const uint8_t*)req + sizeof(*ph));
         std::lock_guard<std::mutex> lk(g_state_mu);
         g_player_colors.assign(pc, pc + ph->numSlots);
+        ++g_player_colors_seq;
         unsigned valid = 0;
         for (const cv4_player_color& e : g_player_colors) if (e.valid) ++valid;
         fprintf(stderr, "[ctrl] SNAPSHOT_PLAYERS: %u slots, %u valid\n",
@@ -1522,6 +1526,7 @@ int main(int argc, char** argv)
      * Uses the same search-root chain as modhost. Hardcoded paths until
      * we wire --mod-root through cv4_modhost spawn args. */
     for (const std::string& r : cv4engine::defaultAssetRoots()) artDb.addSearchRoot(r);
+    cv4engine::interfacePicturesAhead();        /* the walk through the art folders, out of the first screen's way */
     auto fxTexture = [&artDb](const std::string& file, const std::string& nif) -> bgfx::TextureHandle {
         static std::map<std::string, bgfx::TextureHandle> had;
         /* Beside the model first, unpacked or in an archive: the menu has no index of all pictures yet. */
@@ -1577,6 +1582,7 @@ int main(int argc, char** argv)
     applySettings();
     cv4engine::Audio::Point ear;
     bool artDbLoaded = false;
+    bool artDbRead = false;         /* the art definitions alone: a screen over the main menu needs them too */
     cv4engine::CityRenderer cityRenderer;
     cv4engine::PlotRenderer plotRenderer;
     cv4engine::WaterRenderer waterRenderer;
@@ -1763,8 +1769,18 @@ int main(int argc, char** argv)
                 sum += frameDt; worst = std::max(worst, frameDt); ++n;
                 if (sum > 10.0f) {
                     const bgfx::Stats* st = bgfx::getStats();
-                    fprintf(stderr, "[perf] %.0f frames/s, slowest %.0f ms, %u draws, %zu effects, %zu particles, %u textures\n",
-                            n / sum, worst * 1000, st ? st->numDraw : 0u, effects.playing(), effects.particles(), st ? (unsigned)st->numTextures : 0u);
+                    const bgfx::Caps* caps = bgfx::getCaps();
+                    fprintf(stderr, "[perf] %.0f frames/s, slowest %.0f ms, %u draws, %zu effects, %zu particles, %u of %u textures, %u + %u of %u meshes, %u of %u pictures drawn into\n",
+                            n / sum, worst * 1000, st ? st->numDraw : 0u, effects.playing(), effects.particles(), st ? (unsigned)st->numTextures : 0u, caps->limits.maxTextures,
+                            st ? (unsigned)st->numVertexBuffers : 0u, st ? (unsigned)st->numDynamicVertexBuffers : 0u, caps->limits.maxVertexBuffers,
+                            st ? (unsigned)st->numFrameBuffers : 0u, caps->limits.maxFrameBuffers);
+                    /* Past a limit new art is silently not drawn: say so once, it is not the art's fault. */
+                    static bool warned = false;
+                    if (st && !warned && (st->numTextures + 64 >= caps->limits.maxTextures || st->numVertexBuffers + 64 >= caps->limits.maxVertexBuffers
+                                          || st->numFrameBuffers + 8 >= caps->limits.maxFrameBuffers)) {
+                        warned = true;
+                        fprintf(stderr, "[perf] WARNING: the renderer is almost out of room for art (see the counts above); new pictures and models may be missing\n");
+                    }
                     sum = worst = 0; n = 0;
                 }
             }
@@ -2101,6 +2117,598 @@ int main(int argc, char** argv)
                            0x000000ff,
                            1.0f, 0);
 
+        /* ── What draws a model, for the map and for the boxes of a screen ── Here, before the
+         * states part: a mod's screen over the main menu (its Civilopedia) shows models too. */
+        /* Texture search fallback paths used for every NIF load.
+         * Many Civ4 NIFs reference bare filenames (e.g. "Trees_1024.dds",
+         * "Mountain.dds") whose actual files live in a sibling dir,
+         * Art/shared/, or Warlords' equivalent. Adding these as fallbacks
+         * lets NifModel's loader resolve textures it would otherwise
+         * silently drop (rendering geometry as untextured white blobs).
+         *
+         * Resolved once via artDb so each candidate path is verified
+         * against the asset-root search chain. */
+        static std::vector<std::string> nifTextureSearchDirs;
+        if (nifTextureSearchDirs.empty()) {
+            /* Common shared-asset dirs across mod / BTS / Warlords. The
+             * loader walks these in order looking for any bare-filename
+             * texture the NIF references but doesn't ship next to it. */
+            const char* candidates[] = {
+                "Art/shared", "Art/Shared",
+                "Art/Terrain/Features/Peak", "Art/Terrain/Features/Hills",
+                "Art/Terrain/Features/TreeLeafy", "Art/Terrain/Features/TreeSnowy",
+                "Art/Terrain/Features/TreeJungle",
+                "Art/Terrain/Features/new forest", "Art/Terrain/Features/liz jungle",
+                "Art/Terrain/Features/Oasis", "Art/Terrain/Features/FloodPlain",
+                "Art/Terrain/commontextures", "Art/commontextures",
+            };
+            for (const std::string& root : cv4engine::defaultAssetRoots()) {
+                for (const char* sub : candidates) {
+                    nifTextureSearchDirs.push_back(root + "/Assets/" + sub);
+                }
+            }
+            fprintf(stderr, "[engine] nif texture search dirs: %zu paths\n",
+                    nifTextureSearchDirs.size());
+        }
+        auto ensureModelByPath = [&](const std::string& path, float fScale,
+                                     bgfx::TextureHandle overrideTex = BGFX_INVALID_HANDLE,
+                                     const std::string& cacheKey = std::string(), bool unit = false)
+            -> cv4engine::NifModel* {
+            if (path.empty()) return nullptr;
+            const std::string& key = cacheKey.empty() ? path : cacheKey;
+            /* Cache check first — also serves as a negative cache for
+             * paths we've already determined aren't loadable (entry
+             * value = nullptr). Without this we'd retry every failing
+             * path on every frame of the per-plot dispatch. */
+            auto it = nifCache.find(key);
+            if (it != nifCache.end()) return it->second.get();
+
+            /* Civ4 sometimes puts a DDS in <ModelFile> for features
+             * that render as a flat texture overlay rather than a 3D
+             * mesh (Floodplain, certain ice/oasis variants). Skip NIF
+             * loading silently for those — the engine will need a
+             * dedicated overlay path eventually, but for now just
+             * cache the negative result. */
+            auto endsWith = [](const std::string& s, const char* suf) {
+                size_t n = strlen(suf), m = s.size();
+                if (m < n) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    char a = s[m - n + i]; if (a >= 'A' && a <= 'Z') a += 32;
+                    char b = suf[i];        if (b >= 'A' && b <= 'Z') b += 32;
+                    if (a != b) return false;
+                }
+                return true;
+            };
+            if (endsWith(path, ".dds")) {
+                nifCache.emplace(key, nullptr);
+                return nullptr;
+            }
+
+            auto m = std::make_unique<cv4engine::NifModel>();
+            m->setUpAxis(true);
+            m->setKeepAnimated(key.compare(0, 5, "land:") == 0);
+            m->setEffectsApart(unit);     /* its glows: by the effect player, see fxOf() */
+            {   /* Forests and the like: single trees can be cut. */
+                std::string low = path;
+                for (char& ch : low) { if (ch >= 'A' && ch <= 'Z') ch += 32; if (ch == '\\') ch = '/'; }
+                m->setTrees(low.find("terrain/features/") != std::string::npos);
+            }
+            /* Map NIF-space (180 units per plot) into world-space (1.0 per
+             * plot). fScale comes from the art-def XML. */
+            m->setScale(fScale / cv4engine::kUnitsPerPlot);
+            /* Common fallback dirs (Art/shared, Features/* subdirs).
+             * Lets the NIF loader resolve "Trees_1024.dds" / "Mountain.dds"
+             * etc. whose files live outside the NIF's own directory. */
+            for (const std::string& d : nifTextureSearchDirs)
+                m->addTextureSearchDir(d);
+            /* Final fallback: global filename index across all asset roots
+             * + FPK archives. Matches retail Civ4's texture lookup behaviour. */
+            m->setTextureFinder([&artDb, path](const std::string& name) {
+                return artDb.findTexture(name, path);
+            });
+            try {
+                if (!m->load(path.c_str())) {
+                    fprintf(stderr, "[engine] NIF load failed: %s\n", path.c_str());
+                    nifCache.emplace(key, nullptr);  /* negative cache */
+                    return nullptr;
+                }
+            } catch (...) {
+                fprintf(stderr, "[engine] NIF load threw on %s\n", path.c_str());
+                nifCache.emplace(key, nullptr);  /* negative cache */
+                return nullptr;
+            }
+            fprintf(stderr, "[engine] cached NIF: %s (%.2f plots across, fScale %.3f)\n",
+                    path.c_str(), m->extent(), fScale);
+            /* Apply diffuse texture override AFTER load, so the model's
+             * submeshes are bound to the snow-capped decal instead of
+             * Mountain.dds. Only the texture binding changes; the NIF's
+             * own loaded textures stay in m->leafTexture and get freed
+             * with the model. */
+            if (bgfx::isValid(overrideTex)) m->overrideDiffuseTexture(overrideTex);
+            cv4engine::NifModel* raw = m.get();
+            nifCache.emplace(key, std::move(m));
+            return raw;
+        };
+        /* Something on the land in the state its tile is in: a mine's cart runs
+         * and its chimney smokes only while a city works it. Two copies half a
+         * step apart, so that neighbours do not move as one. */
+        auto ensureLandModel = [&](const std::string& path, const std::string& kfm, float fScale,
+                                   const std::string& name, int state, int plot) -> cv4engine::NifModel* {
+            if (path.empty()) return nullptr;
+            const int phase = (int)((uint32_t)plot * 2654435761u >> 31);
+            const std::string key = "land:" + name + "#" + std::to_string(state) + "#" + std::to_string(phase);
+            auto cached = nifCache.find(key);
+            if (cached != nifCache.end()) return cached->second.get();
+            cv4engine::NifModel* m = ensureModelByPath(path, fScale, BGFX_INVALID_HANDLE, key);
+            if (!m) return nullptr;
+            const std::string kf = artDb.landClip(kfm, state);
+            if (kf.empty()) { m->playSurfaces(""); return m; }
+            const bool ok = m->loadAnimation(kf.c_str(), /*isRest=*/false);
+            fprintf(stderr, "[land] %s: %s, %.1f s\n", kf.c_str(), ok ? "loaded" : "no movement", m->clipLength(-1));
+            m->playSurfaces(kf.c_str());
+            m->update(0.37f * m->clipLength(-1) * phase);
+            return m;
+        };
+        /* Resolve a unit's looping idle .kf from its .kfm path. The KFM
+         * (e.g. .../Warrior_Asian/warrior.kfm) lists KF files co-located in
+         * the same dir; the standing idle is "<stem>_md_idle.kf" (FfH/BTS
+         * naming) or "<stem>_idle.kf". niflib's KFM parser is broken on
+         * Civ4 KFM 2.0.0.0b so we resolve by convention rather than parsing the manifest.
+         * Searched in the KFM dir AND the NIF dir (variant layouts). */
+        auto resolveUnitKf = [&](const std::string& kfmPath,
+                                 const std::string& nifPath,
+                                 const std::vector<const char*>& suffixes) -> std::string {
+            auto lower = [](std::string s) {
+                for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
+                return s;
+            };
+            /* Reduce an absolute resolved path back to its asset-relative
+             * form ("Art/Units/.../X.kfm") so artDb.resolve() can re-resolve
+             * sibling KFs through the SAME loose-file + FPK chain. This is
+             * essential for FPK-packed units: only the NIF/KFM were
+             * extracted to _fpk_cache, so the idle KF must be pulled from
+             * the archive (on-disk checks next to the KFM would miss). FPK
+             * keys are matched case-insensitively, so lowercasing is safe. */
+            auto toRel = [](const std::string& a) { return cv4engine::assetRelative(a); };
+            /* Collect (dir, stem) pairs in asset-relative form. */
+            std::vector<std::pair<std::string, std::string>> ds;
+            const std::string srcs[2] = { kfmPath, nifPath };
+            for (const std::string& abs : srcs) {
+                if (abs.empty()) continue;
+                std::string rel = toRel(abs);
+                if (rel.empty()) continue;
+                size_t s = rel.find_last_of('/');
+                std::string dir  = (s == std::string::npos) ? std::string() : rel.substr(0, s);
+                std::string base = (s == std::string::npos) ? rel : rel.substr(s + 1);
+                size_t d = base.find_last_of('.');
+                std::string stem = (d == std::string::npos) ? base : base.substr(0, d);
+                if (!stem.empty()) ds.push_back(std::make_pair(dir, stem));
+            }
+            for (const char* sfx : suffixes)
+                for (auto& p : ds) {
+                    std::string cand = p.first + "/" + lower(p.second) + sfx;
+                    std::string abs = artDb.resolve(cand);
+                    if (!abs.empty()) return abs;
+                }
+            return std::string();
+        };
+        /* Load a unit's NIF and, on first load, its idle animation so it
+         * stands in the proper pose and animates (the render loop ticks
+         * update() on every cached model). Units of the same type share one
+         * cached model — KF loads once. */
+        /* `phase`: figures that share a model but must not move in step. */
+        auto ensureUnitModel = [&](const cv4engine::ArtInfo* ai, int phase = 0)
+            -> cv4engine::NifModel* {
+            if (!ai) return nullptr;
+            /* Units render from <SHADERNIF> when present.
+             *
+             * Civ4 ships each unit twice. Same .dds skins in both, but:
+             *   Warrior.nif     -> warrior_128.dds + TeamColor.bmp
+             *   Warrior_fx.nif  -> warrior_128.dds only
+             * The base NIF is the fixed-function path, where the BODY
+             * submesh's only texture is the TeamColor placeholder and the
+             * hardware paints it in the player colour. The _FX variant is
+             * the shader path and carries the real skin on the body with
+             * no placeholder at all. Verified across every unit shipping
+             * both: base has TeamColor, _FX never does.
+             *
+             * So _FX is what we want - it is the one that looks like the
+             * unit. Rendering the base NIF instead is what made every unit
+             * a flat silhouette in its team colour.
+             *
+             * (The frozen effect that _FX was blamed for earlier was
+             * actually the Sheaim Engineer's GE_plans billboard, authored
+             * at material alpha 0 and drawn opaque because we forced
+             * vertex alpha to 255. That is fixed independently in
+             * nif_model, so _FX is safe to use.) */
+            const std::string& path = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
+            if (path.empty()) return nullptr;
+            const std::string key = ai->typeName + "#" + std::to_string(phase);
+            auto cached = nifCache.find(key);
+            if (cached != nifCache.end()) return cached->second.get();
+            cv4engine::NifModel* m = ensureModelByPath(path, ai->fScale, BGFX_INVALID_HANDLE, key, true);
+            if (m && !ai->kfm.empty()) {
+                std::string idle = resolveUnitKf(ai->kfm, path, {"_md_idle.kf", "_idle.kf"});
+                if (idle.empty()) idle = artDb.unitClip(ai->kfm, cv4engine::ClipIdle, 0);
+                if (!idle.empty()) {
+                    bool ok = m->loadAnimation(idle.c_str(), /*isRest=*/false);
+                    fprintf(stderr, "[unit] idle KF %s for %s: %s\n",
+                            ok ? "loaded" : "FAILED",
+                            ai->typeName.c_str(), idle.c_str());
+                    /* Rest base — fills bones the (often sparse) idle leaves
+                     * at T-pose, notably arms. Layered UNDER the idle at
+                     * t=0, so it only affects bones the idle doesn't animate.
+                     * Prefer
+                     * an arms-down full-body clip: FoundCity (settlers/
+                     * workers), else a standing Fidget / Fortify-idle. */
+                    if (ok) {
+                        std::vector<const char*> restSfx = {
+                            "_md_foundcity.kf", "_md_fidget.kf",
+                            "_md_fortify_idle.kf", "_md_fortifyb_idle.kf",
+                            "_md_fortifya_idle.kf",
+                        };
+                        std::string rest = resolveUnitKf(ai->kfm, path, restSfx);
+                        if (!rest.empty() && rest != idle) {
+                            bool rok = m->loadAnimation(rest.c_str(), /*isRest=*/true);
+                            fprintf(stderr, "[unit]   rest base %s for %s: %s\n",
+                                    rok ? "loaded" : "FAILED",
+                                    ai->typeName.c_str(), rest.c_str());
+                        }
+                    }
+                } else {
+                    fprintf(stderr, "[unit] no idle KF resolved for %s (kfm=%s)\n",
+                            ai->typeName.c_str(), ai->kfm.c_str());
+                }
+                m->update(1.37f * phase);
+            }
+            return m;
+        };
+        struct GV { float x, y, z; float nx, ny, nz; uint32_t abgr; float u, v; };
+        auto fxOf = [&](cv4engine::NifModel* m, const std::string& nif, bool fixture) -> ModelFx& {
+            auto it = modelFx.find(m);
+            if (it != modelFx.end()) return it->second;
+            ModelFx& fx = modelFx[m];
+            std::vector<std::string> names;
+            auto index = [&](const std::string& n) {
+                for (size_t i = 0; i < names.size(); ++i) if (names[i] == n) return (int)i;
+                names.push_back(n); return (int)names.size() - 1; };
+            auto own = std::make_unique<ModelFx::Item>();
+            own->art.nif = nif;
+            own->art.own = true; own->art.particles = fixture;
+            if (fixture) own->art.gate = m->surfaceClip();
+            if (const auto* nodes = effects.nodesOf(own->art)) {
+                for (const auto& n : *nodes) own->nodes.push_back(index(n));
+                fx.items.push_back(std::move(own));
+            }
+            for (const auto& a : m->attached()) {
+                const cv4engine::EffectArt* art = artDb.attachable(a.type);
+                if (!art) { fprintf(stderr, "[fx] %s carries %s, which the mod lacks\n", nif.c_str(), a.type.c_str()); continue; }
+                auto it2 = std::make_unique<ModelFx::Item>();
+                it2->art = *art;
+                it2->nodes.push_back(index(a.node));
+                it2->damage = a.type.find("DAMAGE") != std::string::npos;
+                fx.items.push_back(std::move(it2));
+            }
+            m->watch(names);
+            return fx;
+        };
+        /* Fires, smoke and steam of something that stands on the map. `w` is the
+         * matrix it is drawn with; `ground`: the shader lifts it onto the land. */
+        auto heard = [&](const std::string& script, int chance, float x, float z) {
+            if (cv4engine::liveHudScreen() || (chance < 100 && rand() % 100 >= chance)) return;
+            const float K = cv4engine::kUnitsPerPlot;
+            audio.play(snd.step(script, x, z), cv4engine::Audio::Point{ x * K, worldRenderer.height().at(x, z) * K, z * K });
+        };
+        auto holdFixture = [&](cv4engine::NifModel* m, const std::string& nif, const std::string& key,
+                               const float* w, bool ground, cv4engine::Effects* into = nullptr, bool unit = false) {
+            cv4engine::Effects& fxTo = into ? *into : effects;
+            if (nif.empty()) return;
+            for (const auto& n : m->due()) {
+                float p[3], ax[3][3];
+                if (n.sound()) { if (!into) heard(n.effect, n.chance, w[12], w[14]); continue; }
+                if (!m->nodePlace(n.node, p, ax)) continue;
+                cv4engine::EffectPlace e;
+                e.x = p[0]*w[0] + p[1]*w[4] + p[2]*w[8]  + w[12];
+                e.y = p[0]*w[1] + p[1]*w[5] + p[2]*w[9]  + w[13];
+                e.z = p[0]*w[2] + p[1]*w[6] + p[2]*w[10] + w[14];
+                if (ground) e.y += worldRenderer.height().at(e.x, e.z);
+                fxTo.play(n.effect, e);
+            }
+            const ModelFx& fx = fxOf(m, nif, !unit);
+            if (fx.items.empty()) return;
+            const auto& nodes = m->watched();
+            const float K = cv4engine::kUnitsPerPlot;
+            for (size_t i = 0; i < fx.items.size(); ++i) {
+                const ModelFx::Item& it = *fx.items[i];
+                if (unit && it.damage) continue;
+                std::vector<cv4engine::EffectPlace> at(it.nodes.size());
+                std::vector<const cv4engine::EffectPlace*> to(it.nodes.size(), nullptr);
+                for (size_t k = 0; k < it.nodes.size(); ++k) {
+                    const size_t n = (size_t)it.nodes[k];
+                    if (n >= nodes.size() || !nodes[n].ok) continue;
+                    const float* q = nodes[n].pos;
+                    cv4engine::EffectPlace& e = at[k];
+                    e.x = q[0]*w[0] + q[1]*w[4] + q[2]*w[8]  + w[12];
+                    e.y = q[0]*w[1] + q[1]*w[5] + q[2]*w[9]  + w[13];
+                    e.z = q[0]*w[2] + q[1]*w[6] + q[2]*w[10] + w[14];
+                    if (ground) e.y += worldRenderer.height().at(e.x, e.z);
+                    for (int r = 0; r < 3; ++r) {
+                        const float* a = nodes[n].axis[r];           /* east, north, up */
+                        e.axis[r][0] = (a[0]*w[0] + a[2]*w[4] + a[1]*w[8])  * K;
+                        e.axis[r][2] = (a[0]*w[1] + a[2]*w[5] + a[1]*w[9])  * K;
+                        e.axis[r][1] = (a[0]*w[2] + a[2]*w[6] + a[1]*w[10]) * K;
+                    }
+                    to[k] = &e;
+                }
+                if (it.art.own) {
+                    /* Where the model's own origin is, with its size and turn: what is not
+                     * placed by a node of its own hangs there (art define's fScale included). */
+                    cv4engine::EffectPlace root; root.x = w[12]; root.z = w[14];
+                    root.y = w[13] + m->yShift() * w[5] + (ground ? worldRenderer.height().at(root.x, root.z) : 0.0f);
+                    const float ms = m->scale() * K;
+                    for (int r = 0; r < 3; ++r) {                    /* east, north, up */
+                        const int c = r == 0 ? 0 : r == 1 ? 8 : 4;
+                        root.axis[r][0] = w[c] * ms; root.axis[r][2] = w[c + 1] * ms; root.axis[r][1] = w[c + 2] * ms;
+                    }
+                    fxTo.hold(key + "#" + std::to_string(i), it.art, root, &to);
+                } else if (!to.empty() && to[0]) fxTo.hold(key + "#" + std::to_string(i), it.art, *to[0]);
+            }
+        };
+        using cv4engine::NifModel;
+        /* Owner paint: a 1x1 colour for skins, colours + emblem for flags. */
+        struct Paint {
+            bgfx::TextureHandle team = BGFX_INVALID_HANDLE;
+            NifModel::Ground ground;
+        };
+        static std::map<int, Paint> paints;
+        /* A new game in the same session, or a colour changed in the game: the
+         * paint of the snapshot before belongs to other players. */
+        static unsigned paintsSeq = 0;
+        if (paintsSeq != g_player_colors_seq.load()) {
+            paintsSeq = g_player_colors_seq.load();
+            for (auto& kv : paints) {
+                if (bgfx::isValid(kv.second.team)) bgfx::destroy(kv.second.team);
+                if (bgfx::isValid(kv.second.ground.emblem)) bgfx::destroy(kv.second.ground.emblem);
+            }
+            paints.clear();
+        }
+        auto paintFor = [&](int owner) -> const Paint& {
+            static const Paint plain = [] { Paint p; p.ground.light = NifModel::LightUnit; p.ground.fog = false; return p; }();
+            if (owner < 0 || (size_t)owner >= g_player_colors.size()) return plain;
+            const cv4_player_color& pc = g_player_colors[(size_t)owner];
+            if (!pc.valid) return plain;
+            auto it = paints.find(owner);
+            if (it != paints.end()) return it->second;
+            Paint p = plain;
+            const bgfx::Memory* mem = bgfx::alloc(4);
+            mem->data[0] = pc.primaryB; mem->data[1] = pc.primaryG;   /* BGRA8 */
+            mem->data[2] = pc.primaryR; mem->data[3] = 255;
+            p.team = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::BGRA8,
+                BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP, mem);
+            const uint8_t c[6] = { pc.primaryR, pc.primaryG, pc.primaryB,
+                                   pc.secondaryR, pc.secondaryG, pc.secondaryB };
+            for (int k = 0; k < 3; ++k) {
+                p.ground.primary[k]   = c[k] / 255.0f;
+                p.ground.secondary[k] = c[3 + k] / 255.0f;
+            }
+            const std::string rel(pc.flagDecal, strnlen(pc.flagDecal, sizeof pc.flagDecal));
+            std::string path = artDb.resolve(rel);
+            uint32_t tw = 0, th = 0;
+            if (!path.empty()) p.ground.emblem = load_texture_from_file(path.c_str(), &tw, &th);
+            fprintf(stderr, "[team] owner %d colours (%u,%u,%u)/(%u,%u,%u) emblem '%s' %s\n",
+                    owner, c[0], c[1], c[2], c[3], c[4], c[5], rel.c_str(),
+                    bgfx::isValid(p.ground.emblem) ? "loaded" : "MISSING");
+            return paints.emplace(owner, p).first->second;
+        };
+
+        static cv4engine::ArtInfo flagArt;
+        if (flagArt.typeName.empty()) {
+            flagArt.typeName = "ART_UNITGROUP_FLAG_ANCIENT";
+            flagArt.nif = artDb.resolve("Art/Units/Flags/Ancient_Flag.nif");
+            flagArt.kfm = artDb.resolve("Art/Units/Flags/Ancient_Flag.kfm");
+            flagArt.fScale = 1.0f;
+        }
+        auto unitNif = [](const cv4engine::ArtInfo* ai) -> const std::string& { return !ai->shaderNif.empty() ? ai->shaderNif : ai->nif; };
+        /* ── Models in the interface ── One figure or building seen from the
+         * front and slightly above, sized so that the ball round it fills the
+         * box (measured on retail screenshots: a warrior is 103 of 132 px). */
+        auto drawModelBoxes = [&](const std::vector<cv4_unit_snap>& units, const std::vector<std::string>& unitStrings) {
+            auto stringAt = [&](int i) -> const std::string& {
+                static const std::string none;
+                return i >= 0 && (size_t)i < unitStrings.size() ? unitStrings[(size_t)i] : none;
+            };
+            ++modelPictureFrame;
+            cv4engine::liveHudModelProgram(nifProg, nifTexSampler);
+            uint16_t viewId = 0;
+            if (!scenePath || shotHud) for (const cv4engine::ModelBox& b : cv4engine::liveHudModelBoxes(W, H)) {
+                if (b.kind == "plot") continue;
+                if (++viewId > 12) break;
+                if (b.kind == "scene") {            /* a religion is founded */
+                    auto& pic = modelPictures[b.key];
+                    if (!pic) {
+                        pic = std::make_unique<ModelPicture>();
+                        const std::string file = artDb.resolve(b.type);
+                        pic->scene = std::make_unique<cv4engine::ReligionScene>();
+                        if (file.empty() || !pic->scene->load(file, fxTexture)) {
+                            fprintf(stderr, "[scene] cannot show %s\n", b.type.c_str());
+                            pic->scene.reset();
+                        }
+                    } else pic->time += std::min(frameDt, 0.1f);
+                    pic->seen = modelPictureFrame;
+                    if (!pic->scene) continue;
+                    if (!bgfx::isValid(pic->fb)) {
+                        const uint64_t clamp = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+                        bgfx::TextureHandle t[2] = {
+                            bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT_MSAA_X4 | clamp),
+                            bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_MSAA_X4 | BGFX_TEXTURE_RT_WRITE_ONLY) };
+                        pic->fb = bgfx::createFrameBuffer(2, t, true);
+                        pic->fx = std::make_unique<cv4engine::Effects>();
+                        pic->fx->init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
+                        cv4engine::liveHudModelPicture(b.key, bgfx::getTexture(pic->fb, 0));
+                    }
+                    float sv[16], sp[16];
+                    pic->scene->camera(pic->time, (float)b.w / b.h, sv, sp);
+                    bgfx::setViewFrameBuffer(viewId, pic->fb);
+                    bgfx::setViewRect(viewId, 0, 0, (uint16_t)b.w, (uint16_t)b.h);
+                    bgfx::setViewClear(viewId, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
+                    bgfx::setViewTransform(viewId, sv, sp);
+                    bgfx::touch(viewId);
+                    bgfx::setViewMode(viewId, bgfx::ViewMode::Sequential);       /* the flame after the wall */
+                    pic->scene->draw(viewId);
+                    /* The candle's flame: the file's own particles. */
+                    NifModel::setView(viewId, true);
+                    pic->scene->flame(*pic->fx);
+                    pic->fx->update(frameDt);
+                    pic->fx->draw(nifProg, nifTexSampler, sv);
+                    NifModel::setView(0, false);
+                    continue;
+                }
+                NifModel* m = nullptr; std::string nif; int owner = 0; bool isUnit = false;
+                const cv4engine::ArtInfo* ai = nullptr;
+                if (b.kind == "flag") { owner = b.index; ai = &flagArt; isUnit = true; }
+                else if (b.kind == "sel") {
+                    int o = -1, id = -1; sscanf(b.type.c_str(), "%d:%d", &o, &id);
+                    for (const cv4_unit_snap& u : units)
+                        if (u.owner == o && u.unitId == id && u.numFigures > 0) { ai = artDb.unitArt(stringAt(u.figure[0])); owner = o; break; }
+                    isUnit = true;
+                } else if (b.kind == "unit") { ai = artDb.unitOfType(b.type); isUnit = true; }
+                else if (b.kind == "improvement") ai = artDb.improvement(b.index);
+                else if (b.kind == "bonus")       ai = artDb.bonus(b.index);
+                else if (b.kind == "leader") {
+                    /* The version for plain drawing, and its calm clip. */
+                    static std::map<std::string, std::pair<std::string, cv4engine::NifModel*>> heads;
+                    auto at = heads.find(b.type);
+                    if (at == heads.end()) {
+                        std::string base = b.type.substr(0, b.type.size() - 4);
+                        const size_t ns = base.size() > 9 ? base.size() - 9 : 0;
+                        if (base.compare(ns, 9, "_noshader") == 0) base.resize(ns);
+                        std::string file = artDb.resolve(base + "_noshader.nif");
+                        if (file.empty()) file = artDb.resolve(b.type);
+                        NifModel* head = file.empty() ? nullptr : ensureModelByPath(file, 1.0f, BGFX_INVALID_HANDLE, "head:" + b.type);
+                        const std::string kf = artDb.resolve(base + "_idle_02_pleased.kf");
+                        if (head) head->bodiesHide();
+                        if (head && !kf.empty()) { head->loadAnimation(kf.c_str(), false); head->playSurfaces(kf.c_str()); }
+                        at = heads.emplace(b.type, std::make_pair(file, head)).first;
+                    }
+                    nif = at->second.first; m = at->second.second;
+                }
+                else if (b.kind == "building") {
+                    if (const auto* a = artDb.building(b.type)) { nif = a->nif; m = ensureModelByPath(a->nif, a->fScale); }
+                }
+                else if (b.kind == "model") {       /* a file a script names (addModelGraphicGFC) */
+                    nif = artDb.resolve(b.type); if (!nif.empty()) m = ensureModelByPath(nif, 1.0f);
+                }
+                if (ai && isUnit) { m = ensureUnitModel(ai); nif = unitNif(ai); }
+                else if (ai) {
+                    nif = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
+                    m = ensureLandModel(nif, ai->kfm, ai->fScale, "box:" + ai->typeName,
+                                        b.kind == "bonus" ? cv4engine::ArtDb::LandWild : cv4engine::ArtDb::LandWorked, 0);
+                }
+                auto& pic = modelPictures[b.key];
+                if (!pic) {
+                    pic = std::make_unique<ModelPicture>();
+                    fprintf(stderr, "[box] %s: %s\n", b.key.c_str(), m && m->hasGeom() ? nif.c_str() : "NO MODEL");
+                }
+                pic->seen = modelPictureFrame;
+                if (!m || !m->hasGeom()) continue;
+                if (!bgfx::isValid(pic->fb)) {
+                    const uint64_t clamp = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+                    bgfx::TextureHandle t[2] = {
+                        bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT_MSAA_X4 | clamp),
+                        bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_MSAA_X4 | BGFX_TEXTURE_RT_WRITE_ONLY) };
+                    pic->fb = bgfx::createFrameBuffer(2, t, true);
+                    pic->fx = std::make_unique<cv4engine::Effects>();
+                    pic->fx->init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
+                    cv4engine::liveHudModelPicture(b.key, bgfx::getTexture(pic->fb, 0));
+                }
+                /* Its pose is right from the second frame on; then the size stays. */
+                if (pic->frames++ < 3) {
+                    float lo[3], hi[3];
+                    if (m->bounds(lo, hi, !isUnit, b.kind != "bonus" && b.kind != "improvement")) {
+                        if (getenv("CV4_LAND_AUDIT")) fprintf(stderr, "[box] %s from %.3f %.3f %.3f to %.3f %.3f %.3f\n", b.key.c_str(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+                        /* Posts and foundations stand in the ground, as on the map. */
+                        pic->sunk = b.kind == "improvement" && lo[1] < m->yShift() - 0.02f * (hi[0] - lo[0]) && hi[1] > m->yShift();
+                        pic->floor = m->yShift();
+                        if (pic->sunk) lo[1] = pic->floor;
+                        /* A whale has shapes on the sea floor, far below it. */
+                        if (b.kind == "bonus" && lo[1] > 0.1f) { pic->sunk = true; pic->floor = lo[1] - 0.1f; }
+                        float d = 0;
+                        for (int k = 0; k < 3; ++k) { pic->mid[k] = 0.5f * (lo[k] + hi[k]); d += (hi[k] - lo[k]) * (hi[k] - lo[k]); }
+                        pic->radius = 0.5f * sqrtf(d);
+                        pic->wide = hi[0] - lo[0]; pic->top = hi[1];
+                        if (b.kind == "leader") {     /* head and shoulders */
+                            pic->mid[1] = hi[1] - 0.27f * (hi[1] - lo[1]);
+                            pic->radius = 0.30f * (hi[1] - lo[1]);
+                        }
+                    }
+                }
+                if (pic->radius < 1e-5f) continue;
+                const float D2R = cv4engine::kPi / 180.0f, fov = 30.0f * D2R;
+                const float size = b.scale / pic->radius;                       /* the ball's radius becomes `scale` */
+                const float c = cosf(-b.turn * D2R) * size, s = sinf(-b.turn * D2R) * size;
+                float w[16] = { c, 0, -s, 0,  0, size, 0, 0,  s, 0, c, 0,  0, 0, 0, 1 };
+                for (int k = 0; k < 3; ++k)
+                    w[12 + k] = -(pic->mid[0] * w[k] + pic->mid[1] * w[4 + k] + pic->mid[2] * w[8 + k]);
+                const float narrow = std::min(1.0f, (float)b.w / b.h);
+                const float far1 = 1.0f / sinf(atanf(tanf(0.5f * fov) * narrow)), tilt = -b.tilt * D2R;
+                float bv[16], bp[16];
+                bx::mtxLookAt(bv, bx::Vec3(0.0f, far1 * sinf(tilt), -far1 * cosf(tilt)), bx::Vec3(0.0f, 0.0f, 0.0f), bx::Vec3(0.0f, 1.0f, 0.0f));
+                bx::mtxProj(bp, 30.0f, (float)b.w / b.h, 0.1f, far1 + 20.0f, bgfx::getCaps()->homogeneousDepth);
+                if (b.kind == "leader" && m->eye().ok) {
+                    /* As the artist framed it. */
+                    const NifModel::Eye& e = m->eye();
+                    bx::mtxIdentity(w);
+                    bx::mtxLookAt(bv, bx::Vec3(e.at[0], e.at[1], e.at[2]), bx::Vec3(e.to[0], e.to[1], e.to[2]), bx::Vec3(e.up[0], e.up[1], e.up[2]));
+                    bx::mtxProj(bp, 2 * atanf(e.half) / D2R, (float)b.w / b.h, 0.01f, 50.0f, bgfx::getCaps()->homogeneousDepth);
+                }
+                if (b.kind == "flag") {
+                    /* Seen flat from the front. In the original the crossbar is 61.7
+                     * of the box's 68 wide and the pole's tip 14 below its top. */
+                    bx::mtxIdentity(w);
+                    const float across = pic->wide * 68.0f / 61.7f, down = across * b.h / b.w;
+                    const float up = pic->top + across * 14.0f / 68.0f;
+                    bx::mtxLookAt(bv, bx::Vec3(pic->mid[0], 0.0f, pic->mid[2] - 10.0f), bx::Vec3(pic->mid[0], 0.0f, pic->mid[2]), bx::Vec3(0.0f, 1.0f, 0.0f));
+                    bx::mtxOrtho(bp, -0.5f * across, 0.5f * across, up - down, up, 0.1f, 20.0f, 0.0f, bgfx::getCaps()->homogeneousDepth);
+                }
+                bgfx::setViewMode(viewId, bgfx::ViewMode::Default);
+                bgfx::setViewFrameBuffer(viewId, pic->fb);
+                bgfx::setViewRect(viewId, 0, 0, (uint16_t)b.w, (uint16_t)b.h);
+                bgfx::setViewClear(viewId, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x00000000, 1.0f, 0);
+                bgfx::setViewTransform(viewId, bv, bp);
+                bgfx::touch(viewId);
+                NifModel::setView(viewId, true);
+                NifModel::Ground sun; sun.fog = false;
+                Paint paint = paintFor(owner);
+                if (b.kind == "flag") paint.ground.light = NifModel::LightNone;      /* as on the map */
+                if (pic->sunk) {        /* unseen ground, drawn before everything else */
+                    const bgfx::VertexLayout& nl = NifModel::vertexLayout();
+                    if (bgfx::getAvailTransientVertexBuffer(6, nl) == 6) {
+                        bgfx::TransientVertexBuffer tvb; bgfx::allocTransientVertexBuffer(&tvb, 6, nl);
+                        const float e = 20 * pic->radius, y = pic->floor - 0.02f * pic->radius;
+                        const float q[6][2] = { {-e,-e}, {e,-e}, {e,e}, {-e,-e}, {e,e}, {-e,e} };
+                        for (int k = 0; k < 6; ++k) ((GV*)tvb.data)[k] = { q[k][0], y, q[k][1], 0, 1, 0, 0xffffffffu, 0, 0 };
+                        static bgfx::TextureHandle white = [] { const uint32_t c = 0xffffffffu;
+                            return bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(&c, 4)); }();
+                        bgfx::setTransform(w);
+                        bgfx::setVertexBuffer(0, &tvb);
+                        bgfx::setTexture(0, nifTexSampler, white);
+                        bgfx::setState(BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA);
+                        NifModel::bindGround(sun);
+                        bgfx::submit(viewId, nifProg);
+                    }
+                }
+                m->render(w, nifProg, nifTexSampler, isUnit ? paint.team : bgfx::TextureHandle(BGFX_INVALID_HANDLE), isUnit ? &paint.ground : &sun);
+                holdFixture(m, nif, "box", w, false, pic->fx.get(), isUnit);
+                pic->fx->update(frameDt);
+                pic->fx->draw(nifProg, nifTexSampler, bv);
+                NifModel::setView(0, false);
+            }
+            for (auto it = modelPictures.begin(); it != modelPictures.end(); )
+                if (modelPictureFrame - it->second->seen > 240) {
+                    cv4engine::liveHudModelPicture(it->first, BGFX_INVALID_HANDLE);
+                    it = modelPictures.erase(it);
+                } else ++it;
+        };
         /* A mod's screen may be open over the menu: the Civilopedia, its Hall of Fame. */
         if (state == ENGINE_STATE_MENU) cv4engine::liveHudAdopt();
         if (state == ENGINE_STATE_IN_GAME) cv4engine::menuHome();
@@ -2372,11 +2980,57 @@ int main(int argc, char** argv)
                 zoomMax = std::max(7000.0f / cv4engine::kUnitsPerPlot, across / (2.0f * cv4engine::kPi * 0.43f)
                     / tanf(0.75f * 0.5f * cv4engine::kCameraDiagFov * cv4engine::kPi / 180.0f));
             }
+            /* Ours, by the user's word (2027-01-01): no farther out than a tenth beyond where the globe
+             * fills the window from side to side (the ice caps need not be seen whole), and the window
+             * never looks past a pole. */
+            const bool roundNS = g_map_wrapY && !g_map_wrapX;       /* the axis lies east-west */
+            float seenPerZoom = 1.0f;                                /* plots from the middle of the window to its upper edge, for each plot of distance */
+            if (roundWorld && W > 0 && H > 0 && mapWf > 0.0f && mapHf > 0.0f) {
+                float pr[16];
+                cv4engine::retailProjection(pr, (float)W / (float)H, 50.0f, false);
+                seenPerZoom = 1.0f / (roundNS ? pr[0] : pr[5]);
+                cv4engine::Globe whole;
+                whole.set(0.43f, mapWf, mapHf, 0.0f, 0.0f, roundNS);
+                /* From side to side the globe is as wide as its middle, or, when its axis lies east-west,
+                 * as long as from pole to pole. */
+                const float across = roundNS ? std::max(cv4engine::globePoleAhead(whole, 0), cv4engine::globePoleAhead(whole, 1)) : whole.u[0][2];
+                zoomMax = std::max(1.2f * kFarView, 1.1f * across * pr[0]);
+            }
+
             if (cam.zoom < zoomMin) cam.zoom = zoomMin;
             if (cam.zoom > zoomMax) cam.zoom = zoomMax;
             /* DF_GLOBE_MORPH: 0 at 6400 units, 1 at 0.97 of the limit; the roll is 0.43 of it (0x46baf0). */
             const float globeMorph = !roundWorld || cityViewX >= 0 ? 0.0f
                 : 0.43f * std::max(0.0f, std::min(1.0f, (cam.zoom - kFarView) / (0.97f * zoomMax - kFarView)));
+            if (globeMorph > 0.0f) {
+                float& along = roundNS ? cam.targetX : cam.targetZ;
+                const float halfAlong = 0.5f * (roundNS ? mapWf : mapHf), seen = cam.zoom * seenPerZoom;
+                /* How far the map's edge towards the pole of `end` lies from the point looked at, seen from
+                 * above. Only a strip of the ice cap beyond it is shown (the user, 2027-01-01: "we don't
+                 * need to show as much"): the edge comes no nearer to the middle than 0.8 of the way to
+                 * the window's edge. */
+                auto ahead = [&](float at, int end) {
+                    cv4engine::Globe g;
+                    g.set(globeMorph, mapWf, mapHf, roundNS ? at : cam.targetX, roundNS ? cam.targetZ : at, roundNS);
+                    const float edge = end ? halfAlong : -halfAlong;
+                    float x = roundNS ? edge : cam.targetX, y = 0.0f, z = roundNS ? cam.targetZ : edge;
+                    g.bend(x, y, z);
+                    const float d = ((roundNS ? x : z) - at) / 0.8f;
+                    return end ? d : -d;
+                };
+                /* The farthest the look may go towards each pole. */
+                auto limit = [&](int end) {
+                    float lo = 0.0f, hi = halfAlong;                /* towards the pole of `end` */
+                    if (ahead(end ? hi : -hi, end) >= seen) return hi;
+                    if (ahead(0.0f, end) < seen) return 0.0f;
+                    for (int k = 0; k < 14; ++k) { const float mid = 0.5f * (lo + hi); (ahead(end ? mid : -mid, end) >= seen ? lo : hi) = mid; }
+                    return lo;
+                };
+                const float north = limit(1), south = limit(0);
+                if (along > north) along = north;
+                if (along < -south) along = -south;
+            }
+
             /* The far view: the scripts hide the lower panels (CyEngine().isGlobeviewUp()),
              * and the map shows no units, as in the original (issue #20). */
             const bool farView = cityViewX < 0 && cam.zoom >= kFarView;
@@ -2462,8 +3116,7 @@ int main(int argc, char** argv)
             /* Lazy-load art-defs on first IN_GAME frame. Roots come from
              * the shared `asset_roots.h` config. */
             if (!artDbLoaded) {
-                artDb.order = cv4engine::setupTypes;
-                artDb.load();
+                if (!artDbRead) { artDbRead = true; artDb.order = cv4engine::setupTypes; artDb.load(); }
                 buildTerrain();
                 /* Force mesh rebuild so per-terrain submeshes get UVs +
                  * white color where textures are now available. */
@@ -2557,116 +3210,6 @@ int main(int argc, char** argv)
              * cv4_plot_snap.feature is uint8 (255=NONE); bonusType is int16
              * (-1=NONE). Use SHADERNIF if present (correct diffuse), else
              * NIF. */
-            /* Texture search fallback paths used for every NIF load.
-             * Many Civ4 NIFs reference bare filenames (e.g. "Trees_1024.dds",
-             * "Mountain.dds") whose actual files live in a sibling dir,
-             * Art/shared/, or Warlords' equivalent. Adding these as fallbacks
-             * lets NifModel's loader resolve textures it would otherwise
-             * silently drop (rendering geometry as untextured white blobs).
-             *
-             * Resolved once via artDb so each candidate path is verified
-             * against the asset-root search chain. */
-            static std::vector<std::string> nifTextureSearchDirs;
-            if (nifTextureSearchDirs.empty()) {
-                /* Common shared-asset dirs across mod / BTS / Warlords. The
-                 * loader walks these in order looking for any bare-filename
-                 * texture the NIF references but doesn't ship next to it. */
-                const char* candidates[] = {
-                    "Art/shared", "Art/Shared",
-                    "Art/Terrain/Features/Peak", "Art/Terrain/Features/Hills",
-                    "Art/Terrain/Features/TreeLeafy", "Art/Terrain/Features/TreeSnowy",
-                    "Art/Terrain/Features/TreeJungle",
-                    "Art/Terrain/Features/new forest", "Art/Terrain/Features/liz jungle",
-                    "Art/Terrain/Features/Oasis", "Art/Terrain/Features/FloodPlain",
-                    "Art/Terrain/commontextures", "Art/commontextures",
-                };
-                for (const std::string& root : cv4engine::defaultAssetRoots()) {
-                    for (const char* sub : candidates) {
-                        nifTextureSearchDirs.push_back(root + "/Assets/" + sub);
-                    }
-                }
-                fprintf(stderr, "[engine] nif texture search dirs: %zu paths\n",
-                        nifTextureSearchDirs.size());
-            }
-            auto ensureModelByPath = [&](const std::string& path, float fScale,
-                                         bgfx::TextureHandle overrideTex = BGFX_INVALID_HANDLE,
-                                         const std::string& cacheKey = std::string(), bool unit = false)
-                -> cv4engine::NifModel* {
-                if (path.empty()) return nullptr;
-                const std::string& key = cacheKey.empty() ? path : cacheKey;
-                /* Cache check first — also serves as a negative cache for
-                 * paths we've already determined aren't loadable (entry
-                 * value = nullptr). Without this we'd retry every failing
-                 * path on every frame of the per-plot dispatch. */
-                auto it = nifCache.find(key);
-                if (it != nifCache.end()) return it->second.get();
-
-                /* Civ4 sometimes puts a DDS in <ModelFile> for features
-                 * that render as a flat texture overlay rather than a 3D
-                 * mesh (Floodplain, certain ice/oasis variants). Skip NIF
-                 * loading silently for those — the engine will need a
-                 * dedicated overlay path eventually, but for now just
-                 * cache the negative result. */
-                auto endsWith = [](const std::string& s, const char* suf) {
-                    size_t n = strlen(suf), m = s.size();
-                    if (m < n) return false;
-                    for (size_t i = 0; i < n; ++i) {
-                        char a = s[m - n + i]; if (a >= 'A' && a <= 'Z') a += 32;
-                        char b = suf[i];        if (b >= 'A' && b <= 'Z') b += 32;
-                        if (a != b) return false;
-                    }
-                    return true;
-                };
-                if (endsWith(path, ".dds")) {
-                    nifCache.emplace(key, nullptr);
-                    return nullptr;
-                }
-
-                auto m = std::make_unique<cv4engine::NifModel>();
-                m->setUpAxis(true);
-                m->setKeepAnimated(key.compare(0, 5, "land:") == 0);
-                m->setEffectsApart(unit);     /* its glows: by the effect player, see fxOf() */
-                {   /* Forests and the like: single trees can be cut. */
-                    std::string low = path;
-                    for (char& ch : low) { if (ch >= 'A' && ch <= 'Z') ch += 32; if (ch == '\\') ch = '/'; }
-                    m->setTrees(low.find("terrain/features/") != std::string::npos);
-                }
-                /* Map NIF-space (180 units per plot) into world-space (1.0 per
-                 * plot). fScale comes from the art-def XML. */
-                m->setScale(fScale / cv4engine::kUnitsPerPlot);
-                /* Common fallback dirs (Art/shared, Features/* subdirs).
-                 * Lets the NIF loader resolve "Trees_1024.dds" / "Mountain.dds"
-                 * etc. whose files live outside the NIF's own directory. */
-                for (const std::string& d : nifTextureSearchDirs)
-                    m->addTextureSearchDir(d);
-                /* Final fallback: global filename index across all asset roots
-                 * + FPK archives. Matches retail Civ4's texture lookup behaviour. */
-                m->setTextureFinder([&artDb, path](const std::string& name) {
-                    return artDb.findTexture(name, path);
-                });
-                try {
-                    if (!m->load(path.c_str())) {
-                        fprintf(stderr, "[engine] NIF load failed: %s\n", path.c_str());
-                        nifCache.emplace(key, nullptr);  /* negative cache */
-                        return nullptr;
-                    }
-                } catch (...) {
-                    fprintf(stderr, "[engine] NIF load threw on %s\n", path.c_str());
-                    nifCache.emplace(key, nullptr);  /* negative cache */
-                    return nullptr;
-                }
-                fprintf(stderr, "[engine] cached NIF: %s (%.2f plots across, fScale %.3f)\n",
-                        path.c_str(), m->extent(), fScale);
-                /* Apply diffuse texture override AFTER load, so the model's
-                 * submeshes are bound to the snow-capped decal instead of
-                 * Mountain.dds. Only the texture binding changes; the NIF's
-                 * own loaded textures stay in m->leafTexture and get freed
-                 * with the model. */
-                if (bgfx::isValid(overrideTex)) m->overrideDiffuseTexture(overrideTex);
-                cv4engine::NifModel* raw = m.get();
-                nifCache.emplace(key, std::move(m));
-                return raw;
-            };
             /* Peaks and hills are stand-ins until the terrain has real heights.
              * Their size was tuned by eye against the old 256-unit plot. */
             const float kReliefScale = cv4engine::kUnitsPerPlot / 256.0f;
@@ -2675,26 +3218,6 @@ int main(int argc, char** argv)
                 if (!ai) return nullptr;
                 const std::string& path = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
                 return ensureModelByPath(path, ai->fScale);
-            };
-            /* Something on the land in the state its tile is in: a mine's cart runs
-             * and its chimney smokes only while a city works it. Two copies half a
-             * step apart, so that neighbours do not move as one. */
-            auto ensureLandModel = [&](const std::string& path, const std::string& kfm, float fScale,
-                                       const std::string& name, int state, int plot) -> cv4engine::NifModel* {
-                if (path.empty()) return nullptr;
-                const int phase = (int)((uint32_t)plot * 2654435761u >> 31);
-                const std::string key = "land:" + name + "#" + std::to_string(state) + "#" + std::to_string(phase);
-                auto cached = nifCache.find(key);
-                if (cached != nifCache.end()) return cached->second.get();
-                cv4engine::NifModel* m = ensureModelByPath(path, fScale, BGFX_INVALID_HANDLE, key);
-                if (!m) return nullptr;
-                const std::string kf = artDb.landClip(kfm, state);
-                if (kf.empty()) { m->playSurfaces(""); return m; }
-                const bool ok = m->loadAnimation(kf.c_str(), /*isRest=*/false);
-                fprintf(stderr, "[land] %s: %s, %.1f s\n", kf.c_str(), ok ? "loaded" : "no movement", m->clipLength(-1));
-                m->playSurfaces(kf.c_str());
-                m->update(0.37f * m->clipLength(-1) * phase);
-                return m;
             };
             if (!plotRenderer.moves) plotRenderer.moves = [&artDb](const std::string& file, const std::string& kfm, int play) {
                 static std::map<std::string, bool> known;
@@ -2765,120 +3288,6 @@ int main(int argc, char** argv)
                 if (!ai) return nullptr;
                 return ensureLandModel(!ai->shaderNif.empty() ? ai->shaderNif : ai->nif, ai->kfm, ai->fScale,
                                        ai->typeName, landClipOf(plot, wild), plot);
-            };
-            /* Resolve a unit's looping idle .kf from its .kfm path. The KFM
-             * (e.g. .../Warrior_Asian/warrior.kfm) lists KF files co-located in
-             * the same dir; the standing idle is "<stem>_md_idle.kf" (FfH/BTS
-             * naming) or "<stem>_idle.kf". niflib's KFM parser is broken on
-             * Civ4 KFM 2.0.0.0b so we resolve by convention rather than parsing the manifest.
-             * Searched in the KFM dir AND the NIF dir (variant layouts). */
-            auto resolveUnitKf = [&](const std::string& kfmPath,
-                                     const std::string& nifPath,
-                                     const std::vector<const char*>& suffixes) -> std::string {
-                auto lower = [](std::string s) {
-                    for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
-                    return s;
-                };
-                /* Reduce an absolute resolved path back to its asset-relative
-                 * form ("Art/Units/.../X.kfm") so artDb.resolve() can re-resolve
-                 * sibling KFs through the SAME loose-file + FPK chain. This is
-                 * essential for FPK-packed units: only the NIF/KFM were
-                 * extracted to _fpk_cache, so the idle KF must be pulled from
-                 * the archive (on-disk checks next to the KFM would miss). FPK
-                 * keys are matched case-insensitively, so lowercasing is safe. */
-                auto toRel = [](const std::string& a) { return cv4engine::assetRelative(a); };
-                /* Collect (dir, stem) pairs in asset-relative form. */
-                std::vector<std::pair<std::string, std::string>> ds;
-                const std::string srcs[2] = { kfmPath, nifPath };
-                for (const std::string& abs : srcs) {
-                    if (abs.empty()) continue;
-                    std::string rel = toRel(abs);
-                    if (rel.empty()) continue;
-                    size_t s = rel.find_last_of('/');
-                    std::string dir  = (s == std::string::npos) ? std::string() : rel.substr(0, s);
-                    std::string base = (s == std::string::npos) ? rel : rel.substr(s + 1);
-                    size_t d = base.find_last_of('.');
-                    std::string stem = (d == std::string::npos) ? base : base.substr(0, d);
-                    if (!stem.empty()) ds.push_back(std::make_pair(dir, stem));
-                }
-                for (const char* sfx : suffixes)
-                    for (auto& p : ds) {
-                        std::string cand = p.first + "/" + lower(p.second) + sfx;
-                        std::string abs = artDb.resolve(cand);
-                        if (!abs.empty()) return abs;
-                    }
-                return std::string();
-            };
-            /* Load a unit's NIF and, on first load, its idle animation so it
-             * stands in the proper pose and animates (the render loop ticks
-             * update() on every cached model). Units of the same type share one
-             * cached model — KF loads once. */
-            /* `phase`: figures that share a model but must not move in step. */
-            auto ensureUnitModel = [&](const cv4engine::ArtInfo* ai, int phase = 0)
-                -> cv4engine::NifModel* {
-                if (!ai) return nullptr;
-                /* Units render from <SHADERNIF> when present.
-                 *
-                 * Civ4 ships each unit twice. Same .dds skins in both, but:
-                 *   Warrior.nif     -> warrior_128.dds + TeamColor.bmp
-                 *   Warrior_fx.nif  -> warrior_128.dds only
-                 * The base NIF is the fixed-function path, where the BODY
-                 * submesh's only texture is the TeamColor placeholder and the
-                 * hardware paints it in the player colour. The _FX variant is
-                 * the shader path and carries the real skin on the body with
-                 * no placeholder at all. Verified across every unit shipping
-                 * both: base has TeamColor, _FX never does.
-                 *
-                 * So _FX is what we want - it is the one that looks like the
-                 * unit. Rendering the base NIF instead is what made every unit
-                 * a flat silhouette in its team colour.
-                 *
-                 * (The frozen effect that _FX was blamed for earlier was
-                 * actually the Sheaim Engineer's GE_plans billboard, authored
-                 * at material alpha 0 and drawn opaque because we forced
-                 * vertex alpha to 255. That is fixed independently in
-                 * nif_model, so _FX is safe to use.) */
-                const std::string& path = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
-                if (path.empty()) return nullptr;
-                const std::string key = ai->typeName + "#" + std::to_string(phase);
-                auto cached = nifCache.find(key);
-                if (cached != nifCache.end()) return cached->second.get();
-                cv4engine::NifModel* m = ensureModelByPath(path, ai->fScale, BGFX_INVALID_HANDLE, key, true);
-                if (m && !ai->kfm.empty()) {
-                    std::string idle = resolveUnitKf(ai->kfm, path, {"_md_idle.kf", "_idle.kf"});
-                    if (idle.empty()) idle = artDb.unitClip(ai->kfm, cv4engine::ClipIdle, 0);
-                    if (!idle.empty()) {
-                        bool ok = m->loadAnimation(idle.c_str(), /*isRest=*/false);
-                        fprintf(stderr, "[unit] idle KF %s for %s: %s\n",
-                                ok ? "loaded" : "FAILED",
-                                ai->typeName.c_str(), idle.c_str());
-                        /* Rest base — fills bones the (often sparse) idle leaves
-                         * at T-pose, notably arms. Layered UNDER the idle at
-                         * t=0, so it only affects bones the idle doesn't animate.
-                         * Prefer
-                         * an arms-down full-body clip: FoundCity (settlers/
-                         * workers), else a standing Fidget / Fortify-idle. */
-                        if (ok) {
-                            std::vector<const char*> restSfx = {
-                                "_md_foundcity.kf", "_md_fidget.kf",
-                                "_md_fortify_idle.kf", "_md_fortifyb_idle.kf",
-                                "_md_fortifya_idle.kf",
-                            };
-                            std::string rest = resolveUnitKf(ai->kfm, path, restSfx);
-                            if (!rest.empty() && rest != idle) {
-                                bool rok = m->loadAnimation(rest.c_str(), /*isRest=*/true);
-                                fprintf(stderr, "[unit]   rest base %s for %s: %s\n",
-                                        rok ? "loaded" : "FAILED",
-                                        ai->typeName.c_str(), rest.c_str());
-                            }
-                        }
-                    } else {
-                        fprintf(stderr, "[unit] no idle KF resolved for %s (kfm=%s)\n",
-                                ai->typeName.c_str(), ai->kfm.c_str());
-                    }
-                    m->update(1.37f * phase);
-                }
-                return m;
             };
             /* Which of the map's own layers are drawn (map_layers.h): a mod's file may hide one
              * or let the player switch it. The terrain and the sea are always there. */
@@ -3300,7 +3709,6 @@ int main(int argc, char** argv)
              * DDS's authored alpha mask (the bank fade). */
             /* Draw textured quads draped over the ground. Each is split into a
              * grid fine enough to follow the terrain lattice. */
-            struct GV { float x, y, z; float nx, ny, nz; uint32_t abgr; float u, v; };
             std::vector<GV> drapeV; std::vector<uint32_t> drapeI;
             auto addDraped = [&](const float (&px)[4], const float (&pz)[4],
                                  const float (&pu)[4], const float (&pv)[4],
@@ -3443,96 +3851,6 @@ int main(int argc, char** argv)
                 effectsReady = true;
                 effects.init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
             }
-            auto fxOf = [&](cv4engine::NifModel* m, const std::string& nif, bool fixture) -> ModelFx& {
-                auto it = modelFx.find(m);
-                if (it != modelFx.end()) return it->second;
-                ModelFx& fx = modelFx[m];
-                std::vector<std::string> names;
-                auto index = [&](const std::string& n) {
-                    for (size_t i = 0; i < names.size(); ++i) if (names[i] == n) return (int)i;
-                    names.push_back(n); return (int)names.size() - 1; };
-                auto own = std::make_unique<ModelFx::Item>();
-                own->art.nif = nif;
-                own->art.own = true; own->art.particles = fixture;
-                if (fixture) own->art.gate = m->surfaceClip();
-                if (const auto* nodes = effects.nodesOf(own->art)) {
-                    for (const auto& n : *nodes) own->nodes.push_back(index(n));
-                    fx.items.push_back(std::move(own));
-                }
-                for (const auto& a : m->attached()) {
-                    const cv4engine::EffectArt* art = artDb.attachable(a.type);
-                    if (!art) { fprintf(stderr, "[fx] %s carries %s, which the mod lacks\n", nif.c_str(), a.type.c_str()); continue; }
-                    auto it2 = std::make_unique<ModelFx::Item>();
-                    it2->art = *art;
-                    it2->nodes.push_back(index(a.node));
-                    it2->damage = a.type.find("DAMAGE") != std::string::npos;
-                    fx.items.push_back(std::move(it2));
-                }
-                m->watch(names);
-                return fx;
-            };
-            /* Fires, smoke and steam of something that stands on the map. `w` is the
-             * matrix it is drawn with; `ground`: the shader lifts it onto the land. */
-            auto heard = [&](const std::string& script, int chance, float x, float z) {
-                if (cv4engine::liveHudScreen() || (chance < 100 && rand() % 100 >= chance)) return;
-                const float K = cv4engine::kUnitsPerPlot;
-                audio.play(snd.step(script, x, z), cv4engine::Audio::Point{ x * K, worldRenderer.height().at(x, z) * K, z * K });
-            };
-            auto holdFixture = [&](cv4engine::NifModel* m, const std::string& nif, const std::string& key,
-                                   const float* w, bool ground, cv4engine::Effects* into = nullptr, bool unit = false) {
-                cv4engine::Effects& fxTo = into ? *into : effects;
-                if (nif.empty()) return;
-                for (const auto& n : m->due()) {
-                    float p[3], ax[3][3];
-                    if (n.sound()) { if (!into) heard(n.effect, n.chance, w[12], w[14]); continue; }
-                    if (!m->nodePlace(n.node, p, ax)) continue;
-                    cv4engine::EffectPlace e;
-                    e.x = p[0]*w[0] + p[1]*w[4] + p[2]*w[8]  + w[12];
-                    e.y = p[0]*w[1] + p[1]*w[5] + p[2]*w[9]  + w[13];
-                    e.z = p[0]*w[2] + p[1]*w[6] + p[2]*w[10] + w[14];
-                    if (ground) e.y += worldRenderer.height().at(e.x, e.z);
-                    fxTo.play(n.effect, e);
-                }
-                const ModelFx& fx = fxOf(m, nif, !unit);
-                if (fx.items.empty()) return;
-                const auto& nodes = m->watched();
-                const float K = cv4engine::kUnitsPerPlot;
-                for (size_t i = 0; i < fx.items.size(); ++i) {
-                    const ModelFx::Item& it = *fx.items[i];
-                    if (unit && it.damage) continue;
-                    std::vector<cv4engine::EffectPlace> at(it.nodes.size());
-                    std::vector<const cv4engine::EffectPlace*> to(it.nodes.size(), nullptr);
-                    for (size_t k = 0; k < it.nodes.size(); ++k) {
-                        const size_t n = (size_t)it.nodes[k];
-                        if (n >= nodes.size() || !nodes[n].ok) continue;
-                        const float* q = nodes[n].pos;
-                        cv4engine::EffectPlace& e = at[k];
-                        e.x = q[0]*w[0] + q[1]*w[4] + q[2]*w[8]  + w[12];
-                        e.y = q[0]*w[1] + q[1]*w[5] + q[2]*w[9]  + w[13];
-                        e.z = q[0]*w[2] + q[1]*w[6] + q[2]*w[10] + w[14];
-                        if (ground) e.y += worldRenderer.height().at(e.x, e.z);
-                        for (int r = 0; r < 3; ++r) {
-                            const float* a = nodes[n].axis[r];           /* east, north, up */
-                            e.axis[r][0] = (a[0]*w[0] + a[2]*w[4] + a[1]*w[8])  * K;
-                            e.axis[r][2] = (a[0]*w[1] + a[2]*w[5] + a[1]*w[9])  * K;
-                            e.axis[r][1] = (a[0]*w[2] + a[2]*w[6] + a[1]*w[10]) * K;
-                        }
-                        to[k] = &e;
-                    }
-                    if (it.art.own) {
-                        /* Where the model's own origin is, with its size and turn: what is not
-                         * placed by a node of its own hangs there (art define's fScale included). */
-                        cv4engine::EffectPlace root; root.x = w[12]; root.z = w[14];
-                        root.y = w[13] + m->yShift() * w[5] + (ground ? worldRenderer.height().at(root.x, root.z) : 0.0f);
-                        const float ms = m->scale() * K;
-                        for (int r = 0; r < 3; ++r) {                    /* east, north, up */
-                            const int c = r == 0 ? 0 : r == 1 ? 8 : 4;
-                            root.axis[r][0] = w[c] * ms; root.axis[r][2] = w[c + 1] * ms; root.axis[r][1] = w[c + 2] * ms;
-                        }
-                        fxTo.hold(key + "#" + std::to_string(i), it.art, root, &to);
-                    } else if (!to.empty() && to[0]) fxTo.hold(key + "#" + std::to_string(i), it.art, *to[0]);
-                }
-            };
             /* Models of improvements that keep trees off, and where they stand. */
             std::vector<std::pair<const cv4engine::NifModel*, std::array<float, 16>>> landClearings;
             /* Fields, cottages and farm buildings, laid out plot by plot. */
@@ -3859,9 +4177,37 @@ int main(int argc, char** argv)
             if (cityViewX < 0 && !scenePath)
                 cv4engine::layerOverlayTint(cityVp, (float)W, (float)H, (int)gridW, (int)gridH, (camLent ? camOwn : cam).zoom >= kFarView,
                                             [&](float x, float z) { return worldRenderer.height().at(x, z); });
+            /* The strategy layer's lines (issue #20): the player's own drawing on the map, in the
+             * player's colour. Cut into pieces so that they follow the globe. A line of no length is
+             * the corner the next line starts from. */
+            if (cityViewX < 0) {
+                const std::vector<int> sl = cv4engine::liveHudStrategyLines();
+                ImDrawList* dl = ImGui::GetBackgroundDrawList();
+                for (size_t i = 0; i + 4 < sl.size(); i += 5) {
+                    ImU32 col = IM_COL32(255, 255, 255, 235);
+                    const int o = sl[i + 4];
+                    if (o >= 0 && (size_t)o < g_player_colors.size() && g_player_colors[(size_t)o].valid)
+                        col = IM_COL32(g_player_colors[(size_t)o].primaryR, g_player_colors[(size_t)o].primaryG, g_player_colors[(size_t)o].primaryB, 235);
+                    const float x1 = worldOffX + (sl[i] + 0.5f) * cellSize, z1 = worldOffZ + (sl[i + 1] + 0.5f) * cellSize;
+                    const float x2 = worldOffX + (sl[i + 2] + 0.5f) * cellSize, z2 = worldOffZ + (sl[i + 3] + 0.5f) * cellSize;
+                    std::vector<ImVec2> pts;
+                    const int pieces = 16;
+                    for (int k = 0; k <= pieces; ++k) {
+                        const float t = (float)k / pieces, x = x1 + (x2 - x1) * t, z = z1 + (z2 - z1) * t;
+                        float cl[4]; toClip(x, std::max(0.0f, worldRenderer.height().at(x, z)) + 0.05f, z, cl);
+                        if (cl[3] <= 0.0f) { pts.clear(); break; }
+                        pts.push_back(ImVec2((0.5f + 0.5f * cl[0] / cl[3]) * W, (0.5f - 0.5f * cl[1] / cl[3]) * H));
+                    }
+                    if (pts.empty()) continue;
+                    if (x1 == x2 && z1 == z2) { dl->AddCircleFilled(pts[0], 5.0f, col); dl->AddCircle(pts[0], 6.0f, IM_COL32(0, 0, 0, 200), 0, 1.5f); continue; }
+                    dl->AddPolyline(pts.data(), (int)pts.size(), IM_COL32(0, 0, 0, 160), 0, 5.0f);
+                    dl->AddPolyline(pts.data(), (int)pts.size(), col, 0, 3.0f);
+                    dl->AddCircleFilled(pts.front(), 4.0f, col); dl->AddCircleFilled(pts.back(), 4.0f, col);
+                }
+            }
             /* Names on the map, below the city bars. Like those they do not
              * grow past their size at the normal zoom. */
-            if (cityViewX < 0 && !bare && layerOn.signs) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
+            if (cityViewX < 0 && (!bare || cv4engine::liveHudStrategy()) && layerOn.signs) for (const cv4engine::MapSign& s : cv4engine::liveHudSigns()) {
                 if (s.x < 0 || s.y < 0 || s.x >= (int)gridW || s.y >= (int)gridH) continue;
                 if (!g_fog.showsPlot(plots[(size_t)s.y * gridW + s.x])) continue;
                 const float x = worldOffX + (s.x + 0.5f) * cellSize, z = worldOffZ + (s.y + 0.5f) * cellSize;
@@ -3869,8 +4215,11 @@ int main(int argc, char** argv)
                 float cl[4]; toClip(x, std::max(0.0f, worldRenderer.height().at(x, z)), z, cl);
                 if (cl[3] <= 0.0f) continue;
                 const float perUnit = proj[5] * 0.5f * H / cv4engine::kUnitsPerPlot;
-                const float k = std::min(cv4engine::cityBarScale(cam.zoom) * perUnit / cl[3],
+                float k = std::min(cv4engine::cityBarScale(cam.zoom) * perUnit / cl[3],
                                          cv4engine::cityBarScale(cv4engine::kCameraDefault) * perUnit / cv4engine::kCameraDefault);
+                /* With the strategy layer they stay readable from far out (ours: the original's size there has not been read). */
+                if (cv4engine::liveHudStrategy() && cam.zoom >= kFarView)
+                    k = 0.8f * cv4engine::cityBarScale(cv4engine::kCameraDefault) * perUnit / cv4engine::kCameraDefault;
                 float frame[3] = { 1.0f, 0.984f, 1.0f };
                 if (s.owner >= 0 && (size_t)s.owner < g_player_colors.size() && g_player_colors[(size_t)s.owner].valid) {
                     const cv4_player_color& pc = g_player_colors[(size_t)s.owner];
@@ -4092,6 +4441,78 @@ int main(int argc, char** argv)
                     bgfx::submit(0, nifProg, cv4engine::kDrawSky);
                 }
             }
+            /* The ice caps of a round world (issue #20). The original makes them itself (0x44c4d0 to
+             * 0x44d4e0) and lays ART_GLOBEVIEW_ICECAP_NORTH / _SOUTH on them (_EAST / _WEST for a
+             * world that goes round the other way), all one picture, WorldCapIce.dds. They are the
+             * one thing in the far view with a light of its own: GLOBE_MATERIAL_AMBIENT_DAMPING 0.15
+             * and GLOBE_MATERIAL_DIFFUSE_DAMPING 1.0 on white (0x468e5b). The GLOBE_SPOTLIGHT_ values
+             * of CIV4DetailManager.xml are not read by the program. The caps' curve (view_math.h,
+             * globeCap) and how the picture lies on it are ours. They come in as the world rolls up. */
+            if (globe.on() && !camLent && cityViewX < 0 && bgfx::isValid(nifProg) && gridW > 0 && gridH > 0) {
+                static const bgfx::TextureHandle capTex = [&] {
+                    const std::string f = artDb.resolve("Art/Terrain/Features/WorldCap/WorldCapIce.dds");
+                    uint32_t tw = 0, th = 0;
+                    fprintf(stderr, "[caps] %s\n", f.empty() ? "no art" : f.c_str());
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
+                const bgfx::VertexLayout& nl = cv4engine::NifModel::vertexLayout();
+                const int nu = 96, nv = 24;
+                const uint32_t capNV = (uint32_t)(nu + 1) * (nv + 1), capNI = (uint32_t)nu * nv * 6;
+                const float halfAcross = globe.u[2][0];
+                const float reach = cv4engine::globeCapReach(globe);
+                /* There as soon as the world starts to roll up, so that nothing black shows beyond the map's edge. */
+                const float shown = std::max(0.0f, std::min(1.0f, globeMorph / 0.43f * 12.0f));
+                /* The picture is eight times as wide as high and goes once round the world. Its clear
+                 * ragged edge lies a little inside the map, unstretched, so that the ice comes over the
+                 * outermost sea; the ice above it is drawn out over the rest of the cap, to the pole.
+                 * The picture's upper third, which darkens to black, is left out: laid on the cap it
+                 * was a black hole at each pole (the user, 2027-01-01). */
+                const float strip = 2.0f * halfAcross / 8.0f, inset = 0.25f * strip;
+                /* From the viewer's side, so that both poles shade off alike towards the globe's rim. The
+                 * original's 0.15 of ambient light left the far pole nearly black under this light: 0.3. */
+                const float sun[3] = { 0.25f / 1.0025f, 0.95f / 1.0025f, 0.2f / 1.0025f };
+                const float front = (globe.u[4][3] + halfAcross) * globe.u[0][1];               /* the angle looked at */
+                for (int end = 0; end < 2 && shown > 0.0f && reach > 0.0f; ++end)
+                if (bgfx::isValid(capTex) && bgfx::getAvailTransientVertexBuffer(capNV, nl) == capNV
+                    && bgfx::getAvailTransientIndexBuffer(capNI, true) == capNI) {
+                    bgfx::TransientVertexBuffer tvb; bgfx::TransientIndexBuffer tib;
+                    bgfx::allocTransientVertexBuffer(&tvb, capNV, nl);
+                    bgfx::allocTransientIndexBuffer(&tib, capNI, true);
+                    GV* v = (GV*)tvb.data; uint32_t* ix = (uint32_t*)tib.data;
+                    for (int j = 0; j <= nv; ++j) for (int i = 0; i <= nu; ++i) {
+                        const float s = (float)i / nu, t = (float)j / nv;
+                        const float angle = front + (2.0f * s - 1.0f) * cv4engine::kPi;     /* right round: the sides are closed too */
+                        const float beyond = (reach + inset) * t * t - inset;               /* more rings where the picture is */
+                        /* Down the picture: 1 its clear edge, 0.7 where the plain ice begins, 0.38 where it starts to darken. */
+                        const float in = beyond + inset, edge = 0.3f * strip;
+                        const float down = in < edge ? 1.0f - in / strip : 0.7f - 0.32f * (in - edge) / std::max(1e-4f, reach + inset - edge);
+                        float at[3], n[3];
+                        cv4engine::globeCap(globe, end, angle, beyond, 5.0f / cv4engine::kUnitsPerPlot, at, n);   /* GLOBE_LANDSCAPE_BIAS */
+                        const float lit = std::max(0.0f, n[0]*sun[0] + n[1]*sun[1] + n[2]*sun[2]);
+                        const uint32_t g = (uint32_t)(255.0f * std::min(1.0f, 0.3f + 0.7f * lit));
+                        const uint32_t col = (uint32_t)(shown * 255.0f) << 24 | g << 16 | g << 8 | g;
+                        *v++ = { at[0], at[1], at[2], n[0], n[1], n[2], col,
+                                 angle / (globe.u[0][1] * 2.0f * halfAcross), down };
+                    }
+                    for (int j = 0; j < nv; ++j) for (int i = 0; i < nu; ++i) {
+                        const uint32_t a = (uint32_t)(j * (nu + 1) + i), b = a + 1, d = a + nu + 1, c = d + 1;
+                        const uint32_t q[6] = { a, b, c, a, c, d };
+                        memcpy(ix, q, sizeof q); ix += 6;
+                    }
+                    float ident[16] = {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+                    bgfx::setTransform(ident);
+                    bgfx::setVertexBuffer(0, &tvb); bgfx::setIndexBuffer(&tib);
+                    bgfx::setTexture(0, nifTexSampler, capTex, BGFX_SAMPLER_V_CLAMP);    /* repeats round the world only */
+                    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA
+                                 | BGFX_STATE_BLEND_FUNC(BGFX_STATE_BLEND_SRC_ALPHA, BGFX_STATE_BLEND_INV_SRC_ALPHA));
+                    cv4engine::NifModel::Ground g;
+                    g.light = cv4engine::NifModel::LightNone; g.fog = false;
+                    cv4engine::NifModel::setGlobe(nullptr);                              /* its places are on the globe already */
+                    cv4engine::NifModel::bindGround(g);
+                    cv4engine::NifModel::setGlobe(&globe.u[0][0]);
+                    bgfx::submit(0, nifProg, cv4engine::kDrawSky);
+                }
+            }
             /* The stars behind a round world (ART_GLOBEVIEW_NIGHTSKY: one ball with NightSky.dds on it,
              * which the original lays on its side, 0x46bd40). They come with DF_SKY like the clouds.
              * The ball is ours, round the eye, and drawn after the world, where the world left room;
@@ -4172,48 +4593,6 @@ int main(int argc, char** argv)
                     return i >= 0 && (size_t)i < unitStrings.size() ? unitStrings[(size_t)i] : none;
                 };
 
-                /* Owner paint: a 1x1 colour for skins, colours + emblem for flags. */
-                struct Paint {
-                    bgfx::TextureHandle team = BGFX_INVALID_HANDLE;
-                    NifModel::Ground ground;
-                };
-                static std::map<int, Paint> paints;
-                auto paintFor = [&](int owner) -> const Paint& {
-                    static const Paint plain = [] { Paint p; p.ground.light = NifModel::LightUnit; p.ground.fog = false; return p; }();
-                    if (owner < 0 || (size_t)owner >= g_player_colors.size()) return plain;
-                    const cv4_player_color& pc = g_player_colors[(size_t)owner];
-                    if (!pc.valid) return plain;
-                    auto it = paints.find(owner);
-                    if (it != paints.end()) return it->second;
-                    Paint p = plain;
-                    const bgfx::Memory* mem = bgfx::alloc(4);
-                    mem->data[0] = pc.primaryB; mem->data[1] = pc.primaryG;   /* BGRA8 */
-                    mem->data[2] = pc.primaryR; mem->data[3] = 255;
-                    p.team = bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::BGRA8,
-                        BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP, mem);
-                    const uint8_t c[6] = { pc.primaryR, pc.primaryG, pc.primaryB,
-                                           pc.secondaryR, pc.secondaryG, pc.secondaryB };
-                    for (int k = 0; k < 3; ++k) {
-                        p.ground.primary[k]   = c[k] / 255.0f;
-                        p.ground.secondary[k] = c[3 + k] / 255.0f;
-                    }
-                    const std::string rel(pc.flagDecal, strnlen(pc.flagDecal, sizeof pc.flagDecal));
-                    std::string path = artDb.resolve(rel);
-                    uint32_t tw = 0, th = 0;
-                    if (!path.empty()) p.ground.emblem = load_texture_from_file(path.c_str(), &tw, &th);
-                    fprintf(stderr, "[team] owner %d colours (%u,%u,%u)/(%u,%u,%u) emblem '%s' %s\n",
-                            owner, c[0], c[1], c[2], c[3], c[4], c[5], rel.c_str(),
-                            bgfx::isValid(p.ground.emblem) ? "loaded" : "MISSING");
-                    return paints.emplace(owner, p).first->second;
-                };
-
-                static cv4engine::ArtInfo flagArt;
-                if (flagArt.typeName.empty()) {
-                    flagArt.typeName = "ART_UNITGROUP_FLAG_ANCIENT";
-                    flagArt.nif = artDb.resolve("Art/Units/Flags/Ancient_Flag.nif");
-                    flagArt.kfm = artDb.resolve("Art/Units/Flags/Ancient_Flag.kfm");
-                    flagArt.fScale = 1.0f;
-                }
 
                 /* Where figure f of n stands when its unit rests on plot (x, y).
                  * Fixed per unit, so nobody twitches between updates. */
@@ -4294,7 +4673,6 @@ int main(int argc, char** argv)
                     }
                     return at;
                 };
-                auto unitNif = [](const cv4engine::ArtInfo* ai) -> const std::string& { return !ai->shaderNif.empty() ? ai->shaderNif : ai->nif; };
                 /* Right after setPose(). */
                 auto noteNodes = [&](FigurePose& fp, NifModel* m) {
                     const auto n = m->watchNames();
@@ -4630,202 +5008,7 @@ int main(int argc, char** argv)
                 effects.update(frameDt);
                 if (!gfx.noEffects) effects.draw(nifProg, nifTexSampler, view);
 
-                /* ── Models in the interface ── One figure or building seen from the
-                 * front and slightly above, sized so that the ball round it fills the
-                 * box (measured on retail screenshots: a warrior is 103 of 132 px). */
-                {
-                    ++modelPictureFrame;
-                    cv4engine::liveHudModelProgram(nifProg, nifTexSampler);
-                    uint16_t viewId = 0;
-                    if (!scenePath || shotHud) for (const cv4engine::ModelBox& b : cv4engine::liveHudModelBoxes(W, H)) {
-                        if (b.kind == "plot") continue;
-                        if (++viewId > 12) break;
-                        if (b.kind == "scene") {            /* a religion is founded */
-                            auto& pic = modelPictures[b.key];
-                            if (!pic) {
-                                pic = std::make_unique<ModelPicture>();
-                                const std::string file = artDb.resolve(b.type);
-                                pic->scene = std::make_unique<cv4engine::ReligionScene>();
-                                if (file.empty() || !pic->scene->load(file, fxTexture)) {
-                                    fprintf(stderr, "[scene] cannot show %s\n", b.type.c_str());
-                                    pic->scene.reset();
-                                }
-                            } else pic->time += std::min(frameDt, 0.1f);
-                            pic->seen = modelPictureFrame;
-                            if (!pic->scene) continue;
-                            if (!bgfx::isValid(pic->fb)) {
-                                const uint64_t clamp = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
-                                bgfx::TextureHandle t[2] = {
-                                    bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT_MSAA_X4 | clamp),
-                                    bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_MSAA_X4 | BGFX_TEXTURE_RT_WRITE_ONLY) };
-                                pic->fb = bgfx::createFrameBuffer(2, t, true);
-                                pic->fx = std::make_unique<cv4engine::Effects>();
-                                pic->fx->init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
-                                cv4engine::liveHudModelPicture(b.key, bgfx::getTexture(pic->fb, 0));
-                            }
-                            float sv[16], sp[16];
-                            pic->scene->camera(pic->time, (float)b.w / b.h, sv, sp);
-                            bgfx::setViewFrameBuffer(viewId, pic->fb);
-                            bgfx::setViewRect(viewId, 0, 0, (uint16_t)b.w, (uint16_t)b.h);
-                            bgfx::setViewClear(viewId, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
-                            bgfx::setViewTransform(viewId, sv, sp);
-                            bgfx::touch(viewId);
-                            bgfx::setViewMode(viewId, bgfx::ViewMode::Sequential);       /* the flame after the wall */
-                            pic->scene->draw(viewId);
-                            /* The candle's flame: the file's own particles. */
-                            NifModel::setView(viewId, true);
-                            pic->scene->flame(*pic->fx);
-                            pic->fx->update(frameDt);
-                            pic->fx->draw(nifProg, nifTexSampler, sv);
-                            NifModel::setView(0, false);
-                            continue;
-                        }
-                        NifModel* m = nullptr; std::string nif; int owner = 0; bool isUnit = false;
-                        const cv4engine::ArtInfo* ai = nullptr;
-                        if (b.kind == "flag") { owner = b.index; ai = &flagArt; isUnit = true; }
-                        else if (b.kind == "sel") {
-                            int o = -1, id = -1; sscanf(b.type.c_str(), "%d:%d", &o, &id);
-                            for (const cv4_unit_snap& u : units)
-                                if (u.owner == o && u.unitId == id && u.numFigures > 0) { ai = artDb.unitArt(stringAt(u.figure[0])); owner = o; break; }
-                            isUnit = true;
-                        } else if (b.kind == "unit") { ai = artDb.unitOfType(b.type); isUnit = true; }
-                        else if (b.kind == "improvement") ai = artDb.improvement(b.index);
-                        else if (b.kind == "bonus")       ai = artDb.bonus(b.index);
-                        else if (b.kind == "leader") {
-                            /* The version for plain drawing, and its calm clip. */
-                            static std::map<std::string, std::pair<std::string, cv4engine::NifModel*>> heads;
-                            auto at = heads.find(b.type);
-                            if (at == heads.end()) {
-                                std::string base = b.type.substr(0, b.type.size() - 4);
-                                const size_t ns = base.size() > 9 ? base.size() - 9 : 0;
-                                if (base.compare(ns, 9, "_noshader") == 0) base.resize(ns);
-                                std::string file = artDb.resolve(base + "_noshader.nif");
-                                if (file.empty()) file = artDb.resolve(b.type);
-                                NifModel* head = file.empty() ? nullptr : ensureModelByPath(file, 1.0f, BGFX_INVALID_HANDLE, "head:" + b.type);
-                                const std::string kf = artDb.resolve(base + "_idle_02_pleased.kf");
-                                if (head) head->bodiesHide();
-                                if (head && !kf.empty()) { head->loadAnimation(kf.c_str(), false); head->playSurfaces(kf.c_str()); }
-                                at = heads.emplace(b.type, std::make_pair(file, head)).first;
-                            }
-                            nif = at->second.first; m = at->second.second;
-                        }
-                        else if (b.kind == "building") {
-                            if (const auto* a = artDb.building(b.type)) { nif = a->nif; m = ensureModelByPath(a->nif, a->fScale); }
-                        }
-                        else if (b.kind == "model") {       /* a file a script names (addModelGraphicGFC) */
-                            nif = artDb.resolve(b.type); if (!nif.empty()) m = ensureModelByPath(nif, 1.0f);
-                        }
-                        if (ai && isUnit) { m = ensureUnitModel(ai); nif = unitNif(ai); }
-                        else if (ai) {
-                            nif = !ai->shaderNif.empty() ? ai->shaderNif : ai->nif;
-                            m = ensureLandModel(nif, ai->kfm, ai->fScale, "box:" + ai->typeName,
-                                                b.kind == "bonus" ? cv4engine::ArtDb::LandWild : cv4engine::ArtDb::LandWorked, 0);
-                        }
-                        auto& pic = modelPictures[b.key];
-                        if (!pic) {
-                            pic = std::make_unique<ModelPicture>();
-                            fprintf(stderr, "[box] %s: %s\n", b.key.c_str(), m && m->hasGeom() ? nif.c_str() : "NO MODEL");
-                        }
-                        pic->seen = modelPictureFrame;
-                        if (!m || !m->hasGeom()) continue;
-                        if (!bgfx::isValid(pic->fb)) {
-                            const uint64_t clamp = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
-                            bgfx::TextureHandle t[2] = {
-                                bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_RT_MSAA_X4 | clamp),
-                                bgfx::createTexture2D((uint16_t)b.w, (uint16_t)b.h, false, 1, bgfx::TextureFormat::D24S8, BGFX_TEXTURE_RT_MSAA_X4 | BGFX_TEXTURE_RT_WRITE_ONLY) };
-                            pic->fb = bgfx::createFrameBuffer(2, t, true);
-                            pic->fx = std::make_unique<cv4engine::Effects>();
-                            pic->fx->init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
-                            cv4engine::liveHudModelPicture(b.key, bgfx::getTexture(pic->fb, 0));
-                        }
-                        /* Its pose is right from the second frame on; then the size stays. */
-                        if (pic->frames++ < 3) {
-                            float lo[3], hi[3];
-                            if (m->bounds(lo, hi, !isUnit, b.kind != "bonus" && b.kind != "improvement")) {
-                                if (getenv("CV4_LAND_AUDIT")) fprintf(stderr, "[box] %s from %.3f %.3f %.3f to %.3f %.3f %.3f\n", b.key.c_str(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
-                                /* Posts and foundations stand in the ground, as on the map. */
-                                pic->sunk = b.kind == "improvement" && lo[1] < m->yShift() - 0.02f * (hi[0] - lo[0]) && hi[1] > m->yShift();
-                                pic->floor = m->yShift();
-                                if (pic->sunk) lo[1] = pic->floor;
-                                /* A whale has shapes on the sea floor, far below it. */
-                                if (b.kind == "bonus" && lo[1] > 0.1f) { pic->sunk = true; pic->floor = lo[1] - 0.1f; }
-                                float d = 0;
-                                for (int k = 0; k < 3; ++k) { pic->mid[k] = 0.5f * (lo[k] + hi[k]); d += (hi[k] - lo[k]) * (hi[k] - lo[k]); }
-                                pic->radius = 0.5f * sqrtf(d);
-                                pic->wide = hi[0] - lo[0]; pic->top = hi[1];
-                                if (b.kind == "leader") {     /* head and shoulders */
-                                    pic->mid[1] = hi[1] - 0.27f * (hi[1] - lo[1]);
-                                    pic->radius = 0.30f * (hi[1] - lo[1]);
-                                }
-                            }
-                        }
-                        if (pic->radius < 1e-5f) continue;
-                        const float D2R = cv4engine::kPi / 180.0f, fov = 30.0f * D2R;
-                        const float size = b.scale / pic->radius;                       /* the ball's radius becomes `scale` */
-                        const float c = cosf(-b.turn * D2R) * size, s = sinf(-b.turn * D2R) * size;
-                        float w[16] = { c, 0, -s, 0,  0, size, 0, 0,  s, 0, c, 0,  0, 0, 0, 1 };
-                        for (int k = 0; k < 3; ++k)
-                            w[12 + k] = -(pic->mid[0] * w[k] + pic->mid[1] * w[4 + k] + pic->mid[2] * w[8 + k]);
-                        const float narrow = std::min(1.0f, (float)b.w / b.h);
-                        const float far1 = 1.0f / sinf(atanf(tanf(0.5f * fov) * narrow)), tilt = -b.tilt * D2R;
-                        float bv[16], bp[16];
-                        bx::mtxLookAt(bv, bx::Vec3(0.0f, far1 * sinf(tilt), -far1 * cosf(tilt)), bx::Vec3(0.0f, 0.0f, 0.0f), bx::Vec3(0.0f, 1.0f, 0.0f));
-                        bx::mtxProj(bp, 30.0f, (float)b.w / b.h, 0.1f, far1 + 20.0f, bgfx::getCaps()->homogeneousDepth);
-                        if (b.kind == "leader" && m->eye().ok) {
-                            /* As the artist framed it. */
-                            const NifModel::Eye& e = m->eye();
-                            bx::mtxIdentity(w);
-                            bx::mtxLookAt(bv, bx::Vec3(e.at[0], e.at[1], e.at[2]), bx::Vec3(e.to[0], e.to[1], e.to[2]), bx::Vec3(e.up[0], e.up[1], e.up[2]));
-                            bx::mtxProj(bp, 2 * atanf(e.half) / D2R, (float)b.w / b.h, 0.01f, 50.0f, bgfx::getCaps()->homogeneousDepth);
-                        }
-                        if (b.kind == "flag") {
-                            /* Seen flat from the front. In the original the crossbar is 61.7
-                             * of the box's 68 wide and the pole's tip 14 below its top. */
-                            bx::mtxIdentity(w);
-                            const float across = pic->wide * 68.0f / 61.7f, down = across * b.h / b.w;
-                            const float up = pic->top + across * 14.0f / 68.0f;
-                            bx::mtxLookAt(bv, bx::Vec3(pic->mid[0], 0.0f, pic->mid[2] - 10.0f), bx::Vec3(pic->mid[0], 0.0f, pic->mid[2]), bx::Vec3(0.0f, 1.0f, 0.0f));
-                            bx::mtxOrtho(bp, -0.5f * across, 0.5f * across, up - down, up, 0.1f, 20.0f, 0.0f, bgfx::getCaps()->homogeneousDepth);
-                        }
-                        bgfx::setViewMode(viewId, bgfx::ViewMode::Default);
-                        bgfx::setViewFrameBuffer(viewId, pic->fb);
-                        bgfx::setViewRect(viewId, 0, 0, (uint16_t)b.w, (uint16_t)b.h);
-                        bgfx::setViewClear(viewId, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x00000000, 1.0f, 0);
-                        bgfx::setViewTransform(viewId, bv, bp);
-                        bgfx::touch(viewId);
-                        NifModel::setView(viewId, true);
-                        NifModel::Ground sun; sun.fog = false;
-                        Paint paint = paintFor(owner);
-                        if (b.kind == "flag") paint.ground.light = NifModel::LightNone;      /* as on the map */
-                        if (pic->sunk) {        /* unseen ground, drawn before everything else */
-                            const bgfx::VertexLayout& nl = NifModel::vertexLayout();
-                            if (bgfx::getAvailTransientVertexBuffer(6, nl) == 6) {
-                                bgfx::TransientVertexBuffer tvb; bgfx::allocTransientVertexBuffer(&tvb, 6, nl);
-                                const float e = 20 * pic->radius, y = pic->floor - 0.02f * pic->radius;
-                                const float q[6][2] = { {-e,-e}, {e,-e}, {e,e}, {-e,-e}, {e,e}, {-e,e} };
-                                for (int k = 0; k < 6; ++k) ((GV*)tvb.data)[k] = { q[k][0], y, q[k][1], 0, 1, 0, 0xffffffffu, 0, 0 };
-                                static bgfx::TextureHandle white = [] { const uint32_t c = 0xffffffffu;
-                                    return bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(&c, 4)); }();
-                                bgfx::setTransform(w);
-                                bgfx::setVertexBuffer(0, &tvb);
-                                bgfx::setTexture(0, nifTexSampler, white);
-                                bgfx::setState(BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA);
-                                NifModel::bindGround(sun);
-                                bgfx::submit(viewId, nifProg);
-                            }
-                        }
-                        m->render(w, nifProg, nifTexSampler, isUnit ? paint.team : bgfx::TextureHandle(BGFX_INVALID_HANDLE), isUnit ? &paint.ground : &sun);
-                        holdFixture(m, nif, "box", w, false, pic->fx.get(), isUnit);
-                        pic->fx->update(frameDt);
-                        pic->fx->draw(nifProg, nifTexSampler, bv);
-                        NifModel::setView(0, false);
-                    }
-                    for (auto it = modelPictures.begin(); it != modelPictures.end(); )
-                        if (modelPictureFrame - it->second->seen > 240) {
-                            cv4engine::liveHudModelPicture(it->first, BGFX_INVALID_HANDLE);
-                            it = modelPictures.erase(it);
-                        } else ++it;
-                }
+                drawModelBoxes(units, unitStrings);
                 if (gfx.bars && !healthBars.empty()) {
                     /* Upright towards the camera, over the group. Its length stands for
                      * strength, as CvUnit::getHealthBarModifier has it. */
@@ -4983,6 +5166,17 @@ int main(int argc, char** argv)
                 lastDrawn = drawn;
             }
 
+        }
+
+        /* A mod's screen over the main menu: only its model boxes are drawn. */
+        if (menuScreen && bgfx::isValid(nifProg)) {
+            if (!artDbRead) { artDbRead = true; artDb.order = cv4engine::setupTypes; artDb.load(); }
+            if (!effectsReady) {
+                effectsReady = true;
+                effects.init([&](const std::string& type) { return artDb.effect(type); }, fxTexture);
+            }
+            for (auto& kv : nifCache) if (kv.second) kv.second->update(frameDt);
+            drawModelBoxes(std::vector<cv4_unit_snap>(), std::vector<std::string>());
         }
 
         /* Live IPC status overlay (bottom-left corner). */

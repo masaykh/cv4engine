@@ -1049,15 +1049,17 @@ def help_text(seq, text):
 _signs = [None, ""]
 def sign_lines():
     """The names on the map: landmarks, and the active player's own signs."""
+    import cv4_globe
     raw = U.signs(); me = GC[2].getActivePlayer()
-    if _signs[0] != (raw, me):
+    key = (raw, me, cv4_globe.strategy(), cv4_globe.FROM[0])
+    if _signs[0] != key:
         import cv4_saves
-        out = []
-        for kind, x, y, who, t in cv4_saves.signs():
-            if who not in (-1, me) or not t.strip(): continue
+        out = []; all = cv4_saves.signs()
+        for kind, x, y, who, t in all:
+            if kind != 0 or who not in (-1, me) or not t.strip(): continue
             if t[:4] == u'TXT_' or t[:5] == u'TEXT_': t = _name(t)
             out.append("SIGN\t%d\t%d\t%d\t%s\n" % (x, y, who, _utf(t.strip())))
-        _signs[0] = (raw, me); _signs[1] = "".join(out)
+        _signs[0] = key; _signs[1] = "".join(out) + cv4_globe.line_lines(all, me)
     return _signs[1]
 
 def _name(key):
@@ -1414,7 +1416,11 @@ def command(verb, a, b, c, d):
             MOUSE[0] = a; MOUSE[1] = b; MOUSE[2] = c; MOUSE[3] += d / 120.0
             if _asked[1]: U.dirty()
         elif verb == 'select': U.select(a, b)
-        elif verb == 'mode': U.mode(a)
+        elif verb == 'mode':
+            U.mode(a)
+            if a == 0:
+                import cv4_globe
+                cv4_globe.tool_off()
         elif verb == 'keys': U.keys(a)
         elif verb == 'key':
             import cv4_screens
@@ -1485,6 +1491,9 @@ def command(verb, a, b, c, d):
         elif verb == 'target':
             # A map click with the selection: the current mode's mission, or a
             # plain move. The DLL checks whether it is allowed.
+            import cv4_globe
+            if cv4_globe.tool() and c <= 0:         # the strategy layer's tool is in hand
+                cv4_globe.click(a, b); publish(); return
             m = U.mode()
             mission = int(C.MissionTypes.MISSION_MOVE_TO)
             if m != 0 and c <= 0:           # c is 1 for the right button, absent (-1) for a click in a mode

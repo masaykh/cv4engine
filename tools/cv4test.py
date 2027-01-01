@@ -145,7 +145,7 @@ class Session(object):
             k, _, v = kv.partition("="); env[k] = v
         cmd = [a.host or HOST, a.dll or MOD_DLL, "--log", self.log, "--options", options]
         if a.stub: cmd += ["--engine", self.stub()]
-        if a.load: cmd += ["--load", os.path.abspath(a.load)]
+        if a.load: cmd += ["--load", os.path.abspath(a.load), "--autostart", "startgame"]     # without it the host waits at the menu
         elif a.new: cmd += ["--autostart", "startgame\tplayers=%d" % a.new + (a.script and "\tscript=" + a.script or "")]
         flags = 0x00000008 | 0x00000200          # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         out = open(os.path.join(self.run, "host.out"), "w")

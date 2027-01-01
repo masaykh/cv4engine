@@ -5,6 +5,7 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -47,26 +48,42 @@ bool isPicture(const std::string& lowerName)
  * and the name of an archive's entry. The first root wins, in it a loose file,
  * among several the first by path. Made when first asked for. */
 struct Elsewhere { std::string file, root, entry; };
+/* The loose pictures of each root, sorted by lower-case path. Walking the folders
+ * takes seconds (over 10000 files), so it is started when the program starts. */
+typedef std::vector<std::vector<std::pair<std::string, std::string>>> LooseList;
+LooseList looseWalk(std::vector<std::string> roots)
+{
+    namespace fs = std::filesystem;
+    LooseList all;
+    for (const std::string& root : roots) {
+        std::vector<std::pair<std::string, std::string>> found;      /* lower-case path, path */
+        std::error_code ec;
+        for (fs::recursive_directory_iterator it(fs::path(root + "/Assets/Art"), fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            try {
+                if (!it->is_regular_file(ec)) continue;
+                const std::string full = it->path().generic_string(), low = lowered(full);
+                if (isPicture(low)) found.push_back({low, full});
+            } catch (...) {}                 /* a name this code page can't spell */
+        }
+        std::sort(found.begin(), found.end());
+        all.push_back(std::move(found));
+    }
+    return all;
+}
+std::future<LooseList>& looseAhead() { static std::future<LooseList> f; return f; }
 const Elsewhere* sameNameElsewhere(const std::string& path)
 {
     static std::unordered_map<std::string, Elsewhere> index;
     static bool made = false;
     if (!made) {
         made = true;
-        namespace fs = std::filesystem;
-        for (const std::string& root : cv4engine::defaultAssetRoots()) {
-            std::vector<std::pair<std::string, std::string>> found;      /* lower-case path, path */
-            std::error_code ec;
-            for (fs::recursive_directory_iterator it(fs::path(root + "/Assets/Art"), fs::directory_options::skip_permission_denied, ec), end;
-                 !ec && it != end; it.increment(ec)) {
-                try {
-                    if (!it->is_regular_file(ec)) continue;
-                    const std::string full = it->path().generic_string(), low = lowered(full);
-                    if (isPicture(low)) found.push_back({low, full});
-                } catch (...) {}                 /* a name this code page can't spell */
-            }
-            std::sort(found.begin(), found.end());
-            for (const auto& f : found) index.emplace(f.first.substr(f.first.find_last_of('/') + 1), Elsewhere{f.second, "", ""});
+        const std::vector<std::string> roots = cv4engine::defaultAssetRoots();
+        const LooseList loose = looseAhead().valid() ? looseAhead().get() : looseWalk(roots);
+        for (size_t r = 0; r < roots.size(); ++r) {
+            const std::string& root = roots[r];
+            if (r < loose.size())
+                for (const auto& f : loose[r]) index.emplace(f.first.substr(f.first.find_last_of('/') + 1), Elsewhere{f.second, "", ""});
             for (const cv4engine::FpkArchive* a : cv4engine::archivesOf(root)) {
                 std::vector<std::pair<std::string, std::string>> in;
                 for (const auto& kv : a->entries()) { const std::string low = lowered(kv.first); if (isPicture(low)) in.push_back({low, kv.first}); }
@@ -84,6 +101,11 @@ const Elsewhere* sameNameElsewhere(const std::string& path)
 } // namespace
 
 namespace cv4engine {
+
+void interfacePicturesAhead()
+{
+    if (!looseAhead().valid()) looseAhead() = std::async(std::launch::async, looseWalk, defaultAssetRoots());
+}
 
 /* "path", "path|cols|rows|col|row" for one cell, "...|+" for a cell to be added. */
 bgfx::TextureHandle interfaceTexture(const std::string& ref)

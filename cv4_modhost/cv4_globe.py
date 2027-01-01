@@ -15,7 +15,7 @@
 #
 # Shown on the map by the engine (layer_overlay.cpp) from lines(): the signs in
 # both views, the plots' colours in the far view. The strategy layer's own
-# drawing (lines and signs the player puts on the map) is not there.
+# drawing is at the end of this file: lines and signs the player puts on the map.
 
 import time
 
@@ -173,6 +173,7 @@ def set_current(i):
     except: i = -1
     if not 0 <= i < len(layers()): i = -1
     if i == CURRENT[0]: return
+    tool_off()
     CURRENT[0] = i
     if LOG[0]: LOG[0]("globe layer %d %s" % (i, current().getName()))
     if i >= 0 and current().isGlobeviewRequired():
@@ -189,7 +190,9 @@ def set_option(i):
     if isinstance(l, SwitchLayer):
         if i == 0: l.flip(); _changed()
         return
-    if l.isNone() or not 0 <= i < l.getNumOptions() or i == l.option: return
+    if l.isNone() or not 0 <= i < l.getNumOptions(): return
+    if l.getName() == 'STRATEGY': i = _strategy_option(i)
+    if i == l.option: return
     l.option = i
     if LOG[0]: LOG[0]("globe layer %s option %d" % (l.getName(), i))
     _changed()
@@ -197,6 +200,7 @@ def set_option(i):
 def far(on):
     """The far view came or went. A layer that needs it goes with it."""
     if not on and current().isGlobeviewRequired():
+        tool_off()
         CURRENT[0] = -1
     _changed()
     try:
@@ -297,6 +301,94 @@ def sign_help(n):
     """The help text of a sign of the current layer (CvPlotIndicatorData.m_strHelpText)."""
     try: return _U().globe_help(int(n))
     except: return u""
+
+# ---- the strategy layer: lines and signs the player puts on the map -------------
+# The options, by CvGameTextMgr::getGlobeLayerName: 0 view, 1 new line, 2 new sign,
+# 3 delete, 4 delete all lines. In the original the EXE does the drawing; how it
+# takes the clicks has not been read, so this is ours: with "new line" each click
+# on the map is a corner of the line, with "new sign" a click asks for the words,
+# with "delete" a click takes away the player's sign there and the lines that end
+# there. A right click or Esc puts the tool down. Lines are kept with the signs
+# (kind 1, text "x2 y2") and so saved with the game; they show while the layer does.
+FROM = [None]           # where the line being drawn has come to
+
+def strategy():
+    return current().getName() == 'STRATEGY'
+
+def tool():
+    """1 line, 2 sign, 3 delete; 0: none in hand."""
+    l = current()
+    if l.getName() != 'STRATEGY' or l.option not in (1, 2, 3): return 0
+    return l.option
+
+def _mode(on):
+    C = _C(); m = 0
+    if on:
+        for n in ('INTERFACEMODE_SIGN', 'INTERFACEMODE_PING', 'INTERFACEMODE_GO_TO'):
+            if hasattr(C.InterfaceModeTypes, n): m = int(getattr(C.InterfaceModeTypes, n)); break
+    try: _U().mode(m)
+    except: pass
+
+def _strategy_option(i):
+    """What the layer's option becomes when the player clicks option i."""
+    FROM[0] = None
+    if i == 4:
+        import cv4_saves
+        me = _C().CyGame().getActivePlayer()
+        cv4_saves.keep([s for s in cv4_saves.signs() if not (s[0] == 1 and s[3] == me)])
+        if LOG[0]: LOG[0]("strategy layer: all lines deleted")
+        i = 0
+    _mode(i in (1, 2, 3))
+    return i
+
+def tool_off():
+    """The tool is put down: another layer, the near view, a right click, Esc."""
+    l = current()
+    had = l.getName() == 'STRATEGY' and (l.option != 0 or FROM[0] is not None)
+    FROM[0] = None
+    if l.getName() == 'STRATEGY' and l.option != 0:
+        l.option = 0
+        _mode(False)
+    if had: _changed()
+
+def click(x, y):
+    """A click on the map with a tool in hand."""
+    import cv4_saves
+    C = _C(); me = C.CyGame().getActivePlayer(); t = tool()
+    x = int(x); y = int(y)
+    if t == 1:
+        if FROM[0] is not None and FROM[0] != (x, y):
+            l = cv4_saves.signs(); l.append([1, FROM[0][0], FROM[0][1], me, u"%d %d" % (x, y)])
+            cv4_saves.keep(l)
+        FROM[0] = (x, y)
+    elif t == 2:
+        def done(r, p):
+            if p is None and r.getEditBoxString(0).strip(): cv4_saves.put(x, y, me, r.getEditBoxString(0).strip())
+            _changed()
+        w = cv4_saves.Window(_text("TXT_KEY_GLOBELAYER_STRATEGY_NEW_SIGN") or current().getOptionName(2) or u"Sign", done)
+        w.createEditBox(u"", 0); w.setEditBoxMaxCharCount(40, 40, 0)
+        w.cancel(_text("TXT_KEY_SCREEN_CANCEL") or u"Cancel"); w.open(True)
+    elif t == 3:
+        def ends(s):
+            if (s[1], s[2]) == (x, y): return True
+            try: return tuple([int(v) for v in s[4].split()]) == (x, y)
+            except: return False
+        cv4_saves.keep([s for s in cv4_saves.signs()
+                        if not (s[3] == me and ((s[0] == 0 and (s[1], s[2]) == (x, y)) or (s[0] == 1 and ends(s))))])
+    _mode(tool() != 0)              # a click leaves the tool in hand
+    _changed()
+
+def line_lines(signs, me):
+    """For the engine: the player's lines, and the corner the next one starts from."""
+    if not strategy(): return ""
+    out = []
+    for s in signs:
+        if s[0] != 1 or s[3] != me: continue
+        try: x2, y2 = [int(v) for v in s[4].split()]
+        except: continue
+        out.append("SLINE\t%d\t%d\t%d\t%d\t%d\n" % (s[1], s[2], x2, y2, me))
+    if FROM[0] is not None: out.append("SLINE\t%d\t%d\t%d\t%d\t%d\n" % (FROM[0][0], FROM[0][1], FROM[0][0], FROM[0][1], me))
+    return "STRATEGY\n" + "".join(out)           # the layer shows: the names on the map too, also in the far view
 
 class CyGlobeLayerManager(object):
     def __getattr__(self, n):

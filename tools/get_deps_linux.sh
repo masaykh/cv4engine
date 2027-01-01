@@ -24,7 +24,10 @@ sed -i 's/vector<byte>/vector<Niflib::byte>/' niflib-src/src/obj/bhkMoppBvTreeSh
 MAP=-ffile-prefix-map=$DEPS=.      # no folder names of this computer in the program
 GCC=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++)
 # The same switches as on Windows. bgfx finds X11, Wayland, OpenGL and Vulkan by itself.
-cmake -S bgfx-src -B bgfx-build "${GCC[@]}" -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP" -DBGFX_BUILD_EXAMPLES=OFF -DBGFX_BUILD_TESTS=OFF -DBGFX_INSTALL=OFF \
+# bgfx's own limits (4096 pictures, 4096 meshes) are too low for a long game on a huge map with a large mod:
+# past them new art is not drawn (units without skins, buttons without pictures).
+LIMITS="-DBGFX_CONFIG_MAX_TEXTURES=16384 -DBGFX_CONFIG_MAX_VERTEX_BUFFERS=16384 -DBGFX_CONFIG_MAX_INDEX_BUFFERS=16384 -DBGFX_CONFIG_MAX_FRAME_BUFFERS=512"
+cmake -S bgfx-src -B bgfx-build "${GCC[@]}" -DCMAKE_C_FLAGS="$MAP" -DCMAKE_CXX_FLAGS="$MAP $LIMITS" -DBGFX_BUILD_EXAMPLES=OFF -DBGFX_BUILD_TESTS=OFF -DBGFX_INSTALL=OFF \
     -DBGFX_BUILD_TOOLS=ON -DBGFX_BUILD_TOOLS_SHADER=ON -DBGFX_BUILD_TOOLS_GEOMETRY=OFF -DBGFX_BUILD_TOOLS_TEXTURE=OFF \
     -DBGFX_LIBRARY_TYPE=STATIC -DBGFX_OPENGL_VERSION=41 -DBGFX_CUSTOM_TARGETS=OFF
 cmake --build bgfx-build -j "$JOBS"

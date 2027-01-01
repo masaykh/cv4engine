@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.2.4
+
+Windows package only; the experimental Linux package stays at 0.2.3. Whoever builds
+from source has to run `tools/get_deps.sh` again (bgfx is built with higher limits).
+
+**New**
+
+- The globe of the far view has its ice caps, lit as the original lights them, and the
+  strategy layer works: *New line*, *New sign*, *Delete* and *Delete All Lines* draw on the
+  map, in the player's colour, and are saved with the game ([#20](https://github.com/masaykh/cv4engine/issues/20)).
+- On a round world the view goes no farther out than a tenth beyond where the globe fills
+  the window from side to side, and shows only a strip of an ice cap beyond the map's edge.
+- A rules DLL given to `cv4_modhost.exe` without `--root` brings its own mod's folder with
+  it (before, the definitions of Ashes of Erebus were read for any DLL, which ended in
+  damaged memory).
+
+**Fixed**
+
+- A second game in one session showed the flags and colours of the first game's players
+  ([#50](https://github.com/masaykh/cv4engine/issues/50)).
+- *Allow Debug Tools* in Game Details was not kept: the answer of a check box went to the
+  wrong group ([#49](https://github.com/masaykh/cv4engine/issues/49)).
+- A mod's scripts now hear what happens while the map is made, as in the original. In Ashes
+  of Erebus the unique improvements get their names on the map, and the Ring of Carcer and
+  the Bair of Lacuna their level limit ([#51](https://github.com/masaykh/cv4engine/issues/51), [#52](https://github.com/masaykh/cv4engine/issues/52)).
+- The Civilopedia opened from the main menu shows its models ([#55](https://github.com/masaykh/cv4engine/issues/55)).
+- The first screen with a picture whose folder is wrong in the mod's rules (the Civilopedia's
+  improvements) stood still for several seconds ([#53](https://github.com/masaykh/cv4engine/issues/53)).
+- In a long game with much art new pictures and models were no longer drawn (units in plain
+  colours, buttons without pictures): the renderer's room for 4096 pictures was used up. It
+  is 16384 now, and the log says how much is in use ([#48](https://github.com/masaykh/cv4engine/issues/48)).
+- When a game cannot be started, the message says where the fault was
+  ([#54](https://github.com/masaykh/cv4engine/issues/54)).
+- The test harness starts a save given with `--load` by itself.
+
 ## 0.2.3
 
 **New**

@@ -199,7 +199,7 @@ def signs():
 def keep(l):
     U.signs(u'\n'.join([u"%d\t%d\t%d\t%d\t%s" % tuple(s) for s in l]).encode('utf-8'))
 def put(x, y, player, t):
-    l = [s for s in signs() if (s[1], s[2], s[3]) != (x, y, player)]
+    l = [s for s in signs() if s[0] != 0 or (s[1], s[2], s[3]) != (x, y, player)]      # kind 1: a line of the strategy layer (cv4_globe.py)
     t = cv4_popup.text(t).replace(u'\n', u' ').replace(u'\t', u' ')
     if t: l.append([0, x, y, player, t])
     keep(l)
@@ -239,9 +239,9 @@ class CyEngine(object):
     def removeSign(self, plot, player): put(plot.getX(), plot.getY(), int(player), u"")
     def addLandmark(self, plot, t): put(plot.getX(), plot.getY(), -1, t)
     def removeLandmark(self, plot): put(plot.getX(), plot.getY(), -1, u"")
-    def getNumSigns(self): return len(signs())
+    def getNumSigns(self): return len([s for s in signs() if s[0] == 0])
     def getSignByIndex(self, i):
-        l = signs()
+        l = [s for s in signs() if s[0] == 0]
         if 0 <= i < len(l): return CySign(l[i])
         return None
     def clearSigns(self): keep([])

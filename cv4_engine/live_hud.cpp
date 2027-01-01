@@ -96,6 +96,8 @@ struct Hud {
     std::vector<MapMark> marks;
     int aimX = -1, aimY = -1;                    /* the plot such a screen wants marked */
     std::vector<int> path;                       /* route of the move being aimed: x, y, turns per plot */
+    std::vector<int> lines;                      /* the strategy layer's lines: x1, y1, x2, y2, player */
+    bool strategy = false;                       /* that layer shows */
     bool world = false;                          /* the map stays in sight around the screen */
     bool clear = false;                          /* ... and is not dimmed */
     int screen = 0;                              /* serial of the open screen, 0 = none */
@@ -1521,6 +1523,8 @@ void liveHudIngest(const char* text, size_t n)
         if (f[0] == "ICON" && f.size() >= 4) { (f[1] == "b" ? h->view.bonus : h->view.unit)[atoi(f[2].c_str())] = f[3]; continue; }
         if (f[0] == "YIELDS" && f.size() >= 2) { h->view.yields = f[1]; continue; }
         if (f[0].compare(0, 5, "LAYER") == 0 && f[0].size() <= 6) { h->view.layer.push_back(f); continue; }
+        if (f[0] == "STRATEGY") { h->strategy = true; continue; }
+        if (f[0] == "SLINE" && f.size() >= 6) { for (size_t i = 1; i <= 5; ++i) h->lines.push_back(atoi(f[i].c_str())); continue; }
         if (f[0] == "SIGN" && f.size() >= 5) {
             h->signs.push_back({atoi(f[1].c_str()), atoi(f[2].c_str()), atoi(f[3].c_str()), f[4]});
             continue;
@@ -1848,6 +1852,8 @@ bool liveHudAim(int& x, int& y)
     return true;
 }
 std::vector<int> liveHudPath() { return current()->path; }
+std::vector<int> liveHudStrategyLines() { return current()->lines; }
+bool liveHudStrategy() { return current()->strategy; }
 static bool onBeside(float mx, float my)
 {
     if (!shownBeside() || g_popShown) return false;

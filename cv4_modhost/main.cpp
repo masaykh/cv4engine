@@ -373,6 +373,8 @@ static DWORD WINAPI stack_watch(void* seconds)
  * (terminate/abort/non-continuable raises). Logs the exception code and
  * lets the default handler take over so the process still dies, but at
  * least we know WHY it died. */
+/* Where the last fault was, for the message the player sees: "CvGameCoreDLL.dll+0x1234". */
+static char g_fault_where[96] = "";
 static LONG WINAPI cv4_modhost_veh(EXCEPTION_POINTERS* info)
 {
     /* OutputDebugString: Caveman2Cosmos tells a debugger everything it does. */
@@ -381,9 +383,19 @@ static LONG WINAPI cv4_modhost_veh(EXCEPTION_POINTERS* info)
     fprintf(stderr, "[modhost] *** VEH: exception 0x%08lx at %p ***\n",
             info->ExceptionRecord->ExceptionCode,
             info->ExceptionRecord->ExceptionAddress);
+    {
+        HMODULE mod = NULL; char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)info->ExceptionRecord->ExceptionAddress, &mod)) GetModuleFileNameA(mod, name, MAX_PATH);
+        const char* s = strrchr(name, '\\');
+        _snprintf(g_fault_where, sizeof g_fault_where, "%s+0x%lx", s ? s + 1 : name,
+                  (unsigned long)((char*)info->ExceptionRecord->ExceptionAddress - (char*)mod));
+        g_fault_where[sizeof g_fault_where - 1] = 0;
+    }
     /* Where: the module and offset, and the callers' return addresses. */
     static LONG reports = 0;
-    if (info->ExceptionRecord->ExceptionCode == 0xC0000005 && InterlockedIncrement(&reports) <= 5) {
+    if ((info->ExceptionRecord->ExceptionCode == 0xC0000005 || info->ExceptionRecord->ExceptionCode == 0xC0000374)   /* the heap found itself damaged */
+        && InterlockedIncrement(&reports) <= 5) {
         void* at[17] = { info->ExceptionRecord->ExceptionAddress };
         const unsigned short n = CaptureStackBackTrace(0, 16, at + 1, NULL);
         for (unsigned i = 0; i <= n; ++i) {
@@ -2039,6 +2051,20 @@ int main(int argc, char** argv)
     if (baseDir.empty() && getenv("CIV4_DIR")) baseDir = getenv("CIV4_DIR");
     if (baseDir.empty()) baseDir = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Sid Meier's Civilization IV Beyond the Sword";
     if (btsDir.empty()) btsDir = baseDir + "\\Beyond the Sword";
+    /* A rules DLL named without --root: its mod is the folder its Assets folder is in. Rules
+     * of one mod with the definitions of another damage memory while the game is loaded. */
+    if (modDir.empty() && argc > 1 && argv[1][0] != '-') {
+        std::string d = argv[1];
+        for (size_t i = 0; i < d.size(); ++i) if (d[i] == '/') d[i] = '\\';
+        const char tail[] = "\\Assets\\CvGameCoreDLL.dll";
+        const size_t n = sizeof tail - 1;
+        if (d.size() > n && lstrcmpiA(d.c_str() + d.size() - n, tail) == 0) {
+            d.resize(d.size() - n);
+            /* The base game's own rules belong to no mod. */
+            modDir = lstrcmpiA(d.c_str(), baseDir.c_str()) == 0 ? btsDir : d;
+            fprintf(stderr, "[modhost] mod folder from the rules DLL: %s\n", modDir.c_str());
+        }
+    }
     if (modDir.empty()) {
         modDir = btsDir + "\\Mods\\Ashes of Erebus";
         if (GetFileAttributesA(modDir.c_str()) == INVALID_FILE_ATTRIBUTES) modDir = btsDir;
@@ -2835,11 +2861,12 @@ int main(int argc, char** argv)
                                  * then enters 4Hz update loop. */
                                 #define STEPCALL(label, expr)                                       \
                                     do {                                                            \
-                                        __try { (expr); fprintf(stderr, "[start] %s OK\n", label); }\
+                                        g_fault_where[0] = 0;                                       \
+                                __try { (expr); fprintf(stderr, "[start] %s OK\n", label); }\
                                         __except (EXCEPTION_EXECUTE_HANDLER) {                      \
                                             unsigned long _x = GetExceptionCode();                  \
                                             fprintf(stderr, "[start] %s RAISED 0x%08lx\n", label, _x);\
-                                            START_FAIL("%s crashed (0x%08lx)", label, _x);          \
+                                            START_FAIL("%s crashed (0x%08lx at %s). Please send cv4_modhost.log", label, _x, g_fault_where); \
                                         }                                                           \
                                     } while (0)
 
@@ -3458,6 +3485,13 @@ int main(int argc, char** argv)
                                                          "barbarians will be at peace\n");
                                 }
                                 post_host_status(c, CV4_HOST_PHASE_GENMAP, "Generating map...");
+                                /* As in the original, the mod's scripts hear what happens while the
+                                 * map is made and the first units are placed: Ashes of Erebus names its
+                                 * unique improvements and sets who may enter them in "improvement built". */
+                                __try { menu_scripts(h, globals, iface, menuUi); python.enableRules(); }
+                                __except (EXCEPTION_EXECUTE_HANDLER) {
+                                    fprintf(stderr, "[start] the mod's scripts RAISED 0x%08lx before the map\n", GetExceptionCode());
+                                }
                                 /* Before the map: MapScriptTools asks for replay info while
                                  * generating, which looks up every player's colour. */
                                 assign_player_colors(h, globals, ic, activeSlots);
@@ -3476,6 +3510,7 @@ int main(int argc, char** argv)
                                     else fprintf(stderr, "[start] WARNING: setFinalInitialized missing\n");
                                 } else
                                 STEPCALL("regenerateMap", gameRegen(game));
+                                python.enableRules(false);              /* on again with the interface */
                                 pMap = getMapFn(globals);               /* may be another object now (viewports) */
                                 /* (don't call cvgSetItems separately — regenerateMap did it) */
                                 (void)cvgSetItems;

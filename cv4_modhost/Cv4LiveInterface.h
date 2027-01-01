@@ -973,14 +973,17 @@ inline void Cv4LiveInterface::answerPopup(int serial, int item)
     }
 
     PopupReturn r;
-    int bits = 0;
+    /* Check boxes answer by group (Game Details asks for group 2): one bit field for each,
+     * also for a group with nothing ticked, which the DLL reads all the same. */
+    std::map<int, int> bits;
+    bits[0] = 0;
     for (size_t i = 0; i < p->items.size(); ++i) {
         const Cv4Popup::Item& it = p->items[i];
         if (it.kind == 'e') r.setEditBoxString(CvWString(it.text.c_str()), it.id < 0 ? 0 : it.id);
-        if (it.kind == 'c' && it.on) bits |= 1 << it.id;
+        if (it.kind == 'c' && it.d1 >= 0 && it.d1 < 64) { int& b = bits[it.d1]; if (it.on && it.id >= 0 && it.id < 31) b |= 1 << it.id; }
         if (it.kind == 'r' && it.on) r.setSelectedRadioButton(it.id, it.d1);
     }
-    r.setCheckboxBitfield(bits);
+    for (std::map<int, int>::const_iterator b = bits.begin(); b != bits.end(); ++b) r.setCheckboxBitfield(b->second, b->first);
     r.setButtonClicked(item < 0 ? 0 : p->items[item].id);
     /* It is closed before the DLL acts, which may ask the next question. */
     m_popup = 0;

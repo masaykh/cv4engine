@@ -157,4 +157,52 @@ struct Globe
     }
 };
 
+/* The ice caps that close the globe's two open ends (issue #20). The original makes its caps
+ * itself; their exact curve has not been read, so this one is ours: a piece of a ball that
+ * takes over the land's slope at the map's edge and ends level at the pole, which keeps the
+ * world from becoming an egg. `end`: 0 the low edge (south, or west on a world that goes round
+ * the other way), 1 the other. `angle`: round the axis, as Globe::surface counts it from the
+ * map's edge. `beyond`: along the surface from the map's edge towards the pole, in plots;
+ * less than 0 is on the map itself. Place and way out come in the flat world's terms, like
+ * Globe::bend's. */
+inline float globeCapReach(const Globe& g)
+{
+    return g.u[0][2] / cosf(g.u[1][3]) * (0.5f * kPi - g.u[1][3]);
+}
+inline void globeCap(const Globe& g, int end, float angle, float beyond, float lift, float pos[3], float normal[3])
+{
+    const float R = g.u[0][2], half = g.u[1][3], ball = R / cosf(half);
+    float p[3], n[3];
+    if (beyond < 0.0f) {
+        const float along = end ? 2.0f * g.u[2][1] + beyond : -beyond;
+        float q[3];
+        g.surface(angle * R, lift, along, p);
+        g.surface(angle * R, lift + 0.05f, along, q);
+        for (int i = 0; i < 3; ++i) n[i] = (q[i] - p[i]) / 0.05f;
+    } else {
+        const float f = std::min(0.5f * kPi, half + beyond / ball), cf = cosf(f), sf = sinf(f);
+        const float rho = (ball + lift) * cf, up = ball * (sf - g.u[1][2]) + lift * sf;
+        p[0] = rho * sinf(angle); p[1] = rho * cosf(angle) - R;
+        p[2] = end ? 2.0f * g.u[0][3] * g.u[1][2] + up : -up;
+        n[0] = cf * sinf(angle); n[1] = cf * cosf(angle); n[2] = end ? sf : -sf;
+    }
+    const bool turned = g.u[0][0] > 1.5f;
+    float e = g.u[4][3], y = 0.0f, north = g.u[6][3], ne = 0.0f, ny = 0.0f, nn = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float d = p[i] - g.u[3][i];
+        e += d * g.u[4][i]; y += d * g.u[5][i]; north += d * g.u[6][i];
+        ne += n[i] * g.u[4][i]; ny += n[i] * g.u[5][i]; nn += n[i] * g.u[6][i];
+    }
+    pos[0] = turned ? north : e; pos[1] = y; pos[2] = turned ? e : north;
+    normal[0] = turned ? nn : ne; normal[1] = ny; normal[2] = turned ? ne : nn;
+}
+/* How far a pole lies from the point looked at, seen from above, along the globe's axis. */
+inline float globePoleAhead(const Globe& g, int end)
+{
+    float p[3], n[3];
+    globeCap(g, end, (g.u[4][3] + g.u[2][0]) * g.u[0][1], globeCapReach(g), 0.0f, p, n);
+    const float along = (g.u[0][0] > 1.5f ? p[0] : p[2]) - g.u[6][3];
+    return end ? along : -along;
+}
+
 } // namespace cv4engine

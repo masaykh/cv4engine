@@ -95,6 +95,9 @@ bool liveHudAim(int& x, int& y);
 /* The route of the move the player aims ("ui aim x y"): x, y, turns for each plot
  * from the first step to the goal; empty when there is none. */
 std::vector<int> liveHudPath();
+/* The strategy layer's lines (issue #20), five numbers each: x1, y1, x2, y2, player. */
+std::vector<int> liveHudStrategyLines();
+bool liveHudStrategy();        /* the strategy layer shows: names on the map also in the far view */
 /* Plots the WorldBuilder outlines: runs of plot numbers (y * width + x). */
 struct MapMark { unsigned color; std::vector<std::pair<int, int>> runs; };     /* ABGR; first, how many */
 std::vector<MapMark> liveHudMarks();

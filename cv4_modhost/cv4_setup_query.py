@@ -375,7 +375,10 @@ def dump_mapscript(stem, path):
         # The trailing `hidden` options are ones the script wants driven
         # programmatically (usually randomised), not shown to the player.
         hidden = (i >= nopt - nhidden) and 1 or 0
-        out.append(_row(['O', i, name, nvals, dflt, hidden]))
+        # The original adds a "Random" entry to an option unless the script says no.
+        rnd = call('isRandomCustomMapOption', [i], 1)
+        if rnd is None: rnd = 1
+        out.append(_row(['O', i, name, nvals, dflt, hidden, rnd and 1 or 0]))
         for v in range(nvals):
             vdesc = call('getCustomMapOptionDescAt', [i, v], '') or str(v)
             if vdesc.startswith('TXT_KEY'):

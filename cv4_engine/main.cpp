@@ -432,6 +432,8 @@ static uint64_t                    g_map_seq = 0;
 static std::vector<cv4_player_color> g_player_colors;
 /* Counts the colour snapshots: what was made from an older one (flag paint) is made anew. */
 static std::atomic<unsigned> g_player_colors_seq{0};
+/* LogDetail = 1 in the settings: a line for every snapshot that arrives. Read by the other thread. */
+static std::atomic<bool> g_log_detail{false};
 /* Render thread only. */
 static cv4engine::FogOfWar g_fog;
 /* Art tags and type names that g_units refers to by index. */
@@ -729,7 +731,7 @@ extern "C" int cv4_dispatch_control(uint16_t method_id,
         g_snapshot_seq++;
         g_map_seq++;
         /* Sanity-summarize the first few plots so we can prove the wire format works. */
-        fprintf(stderr,
+        if (g_log_detail.load()) fprintf(stderr,
                 "[ctrl] SNAPSHOT_MAP: %ux%u (%u plots), wrap=%u/%u, seq=%llu; "
                 "plot[0] terrain=%u plotType=%u feature=%u owner=%d\n",
                 g_map_width, g_map_height, (unsigned)g_plots.size(),
@@ -768,10 +770,10 @@ extern "C" int cv4_dispatch_control(uint16_t method_id,
             sp += n + 1;
         }
         g_snapshot_seq++;
-        fprintf(stderr, "[ctrl] SNAPSHOT_UNITS: %u units, seq=%llu%s\n",
+        if (g_log_detail.load()) fprintf(stderr, "[ctrl] SNAPSHOT_UNITS: %u units, seq=%llu%s\n",
                 uh->numUnits, (unsigned long long)g_snapshot_seq,
                 uh->numUnits ? "" : " (none)");
-        if (uh->numUnits)
+        if (uh->numUnits && g_log_detail.load())
             fprintf(stderr, "[ctrl]   unit[0] (%d,%d) type=%d owner=%d\n",
                     g_units[0].x, g_units[0].y, g_units[0].unitType, g_units[0].owner);
         return 0;
@@ -1220,10 +1222,34 @@ int main(int argc, char** argv)
             snprintf(log_path, sizeof log_path,
                      "%scv4_engine.log", base ? base : "");
         }
-        FILE* lf = freopen(log_path, "w", stderr);
+        /* A file named by --log may be the host's own log: written at its end, never emptied. */
+        FILE* lf = freopen(log_path, log_target ? "a" : "w", stderr);
         (void)lf;  /* freopen fail → fall back to original stderr */
     }
 
+#if defined(_WIN32)
+    /* A fault ended the program without a word (issue #57): say what and where before Windows takes it away.
+     * The address is given against the program's own start, so it can be looked up in any copy of this build. */
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* e) -> LONG {
+        HMODULE mod = nullptr; char name[MAX_PATH] = "?";
+        const void* at = e->ExceptionRecord->ExceptionAddress;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)at, &mod) && mod)
+            GetModuleFileNameA(mod, name, sizeof name);
+        const char* base = strrchr(name, '\\');
+        fprintf(stderr, "[engine] CRASH: exception 0x%08lx at %s+0x%llx\n", (unsigned long)e->ExceptionRecord->ExceptionCode,
+                base ? base + 1 : name, (unsigned long long)((const char*)at - (const char*)mod));
+        void* frames[24]; const USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
+        for (USHORT i = 0; i < n; ++i) {
+            HMODULE m = nullptr; char mn[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m) && m)
+                GetModuleFileNameA(m, mn, sizeof mn);
+            const char* b = strrchr(mn, '\\');
+            fprintf(stderr, "[engine]   from %s+0x%llx\n", b ? b + 1 : mn, (unsigned long long)((const char*)frames[i] - (const char*)m));
+        }
+        fflush(stderr);
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
+#endif
     fprintf(stderr, "[engine] startup build=" __DATE__ " " __TIME__
             " (terrain-resample+nif-alphablend)\n");
     fprintf(stderr, "[engine] TeamColor geometry: %s\n",
@@ -1749,6 +1775,7 @@ int main(int argc, char** argv)
     float          frameDt    = 1.0f / 60.0f;
 
     bool running = true;
+    const char* leaving = "";                     /* why the loop ends, for the log */
     uint8_t mapHeld = 0;                /* buttons held since a press on the map, beside a screen */
     struct { bool on = false, ui = false; uint8_t button = 0; float x = 0, y = 0; } press;   /* a button that is down */
     /* More ways to move the view, as the original has them. Both buttons held on the
@@ -1790,7 +1817,7 @@ int main(int argc, char** argv)
         SDL_Event e;
         input_char = -1;
         testInput.pump(W, H);
-        if (testInput.wantQuit) running = false;
+        if (testInput.wantQuit) { running = false; leaving = "the test asked for it"; }
         if (!testInput.shotTo.empty()) { cv4engine::shotRequest(testInput.shotTo.c_str()); testInput.shotTo.clear(); }
         if (testInput.recordLeft > 0 && SDL_GetTicks() >= testInput.recordNext) {
             char name[1100];
@@ -1836,7 +1863,7 @@ int main(int argc, char** argv)
                 continue;
             switch (e.type) {
             case SDL_EVENT_QUIT:
-                running = false; break;
+                running = false; leaving = "the window was closed"; break;
             case SDL_EVENT_WINDOW_RESIZED:
                 W = e.window.data1; H = e.window.data2;
                 bgfx::reset((uint32_t)W, (uint32_t)H, resetFlags());
@@ -2110,7 +2137,7 @@ int main(int argc, char** argv)
             lastSnapshotSeq = mapSeq;
         }
         g_fog.update(frameDt);
-        if (quitAt && SDL_GetTicks() > quitAt) running = false;
+        if (quitAt && SDL_GetTicks() > quitAt) { running = false; leaving = "the time given on the command line is up"; }
         if (camLent) { cam = camOwn; camLent = false; }
 
         bgfx::setViewClear(0, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH,
@@ -2778,7 +2805,7 @@ int main(int argc, char** argv)
                 if (act.compare(0, 9, "loadgame ") == 0) act = "loadgame " + cv4engine::hostPath(act.substr(9));
                 else if (act.compare(0, 4, "mod ") == 0) act = "mod " + cv4engine::hostPath(act.substr(4));
                 engine_post_action(act.c_str());
-                if (act == "exit") running = false;
+                if (act == "exit") { running = false; leaving = "Exit in the main menu"; }
                 if (act.compare(0, 4, "mod ") == 0) quitAt = SDL_GetTicks() + 1500;      /* the new modhost opens its own window */
                 const bool load = act.compare(0, 9, "loadgame ") == 0;
                 if (load || act.compare(0, 9, "startgame") == 0 || quitAt) {
@@ -2839,6 +2866,9 @@ int main(int argc, char** argv)
                 static float since = 0;
                 since += frameDt;
                 if (since > 2.0f) { since = 0; cv4engine::settingsReload(); }
+                /* Standing figures: 30 poses a second by default (VIDEO_ANIMATION_RATE; 0 = each frame). */
+                cv4engine::NifModel::setPoseRate((float)cv4engine::setting("VIDEO_ANIMATION_RATE", 30));
+                g_log_detail = cv4engine::setting("LogDetail", 0) != 0;
                 /* Quick Moves: QUICK_MOVES_SPEED times as fast (0: there at once). */
                 unitActors.quickMoves(cv4engine::setting("PLAYEROPTION_QUICK_MOVES", 0) != 0
                                       ? std::max(0, cv4engine::setting("QUICK_MOVES_SPEED", 3)) : 1);
@@ -3297,7 +3327,10 @@ int main(int argc, char** argv)
                 cv4engine::mapLayerShown("CITIES"), cv4engine::mapLayerShown("UNITS"), cv4engine::mapLayerShown("SIGNS") };
             /* Rivers with their flood plains, then the sea over them. */
             {
-                waterRenderer.init(artDb.resolve("XML/Art/CIV4RiverModelInfos.xml"), [&](const char* rel, bool base) -> bgfx::TextureHandle {
+                /* Found once: looking for a file goes through the folders and archives each time,
+                 * and this line runs in every frame (a sixth of the frame's time, profile of 2027-01-01). */
+                static const std::string riverInfos = artDb.resolve("XML/Art/CIV4RiverModelInfos.xml");
+                waterRenderer.init(riverInfos, [&](const char* rel, bool base) -> bgfx::TextureHandle {
                     std::string file = base ? artDb.resolveArchived(rel) : std::string();
                     if (file.empty()) file = artDb.resolve(rel);
                     uint32_t tw = 0, th = 0;
@@ -4335,6 +4368,48 @@ int main(int argc, char** argv)
                 }
                 if (front) ImGui::GetBackgroundDrawList()->AddPolyline(line.data(), (int)line.size(), IM_COL32(64, 255, 64, 130), ImDrawFlags_Closed, 2.0f);
             }
+            /* Plots the rules mark for the selection (CvGame::updateColoredPlots): an area gets a faint fill and
+             * a line along its edge (the reach of a ranged unit, a city's work area), a single plot a ring. */
+            if (const std::vector<cv4engine::PlotMarks> marks = cv4engine::liveHudPlotMarks(); !marks.empty()) {
+                static const bgfx::TextureHandle plainTex = [] { const uint32_t w = 0xffffffffu;
+                    return bgfx::createTexture2D(1, 1, false, 1, bgfx::TextureFormat::RGBA8, 0, bgfx::copy(&w, 4)); }();
+                static const bgfx::TextureHandle markRing = [&] {
+                    const std::string f = artDb.resolve("Art/Units/Selection Effect/GroundSelectionWaypoint.dds");
+                    uint32_t tw = 0, th = 0;
+                    return f.empty() ? bgfx::TextureHandle(BGFX_INVALID_HANDLE) : load_texture_from_file(f.c_str(), &tw, &th);
+                }();
+                auto tint = [](uint32_t rgba, float alpha) {      /* rrggbbaa -> the vertex colour's order */
+                    const uint32_t a = (uint32_t)(std::min(1.0f, alpha) * 255.0f);
+                    return a << 24 | (rgba >> 8 & 255) << 16 | (rgba >> 16 & 255) << 8 | (rgba >> 24 & 255);
+                };
+                for (const cv4engine::PlotMarks& m : marks) {
+                    if (m.style >= 0) {
+                        for (size_t i = 0; i + 1 < m.plots.size(); i += 2) {
+                            const int px = m.plots[i], py = m.plots[i + 1];
+                            if (px < 0 || py < 0 || px >= gridW || py >= gridH) continue;
+                            const float cx = worldOffX + (px + 0.5f) * cellSize, cz = worldOffZ + (py + 0.5f) * cellSize, r = 0.46f * cellSize;
+                            for (int twice = 0; twice < 2 && bgfx::isValid(markRing); ++twice)
+                                addDraped({cx-r, cx+r, cx+r, cx-r}, {cz-r, cz-r, cz+r, cz+r}, {0, 1, 1, 0}, {0, 0, 1, 1}, tint(m.rgba, 1.0f), 4);
+                        }
+                        if (bgfx::isValid(markRing)) flushDraped(markRing, 0.05f, cv4engine::kDrawSky - 2);
+                        continue;
+                    }
+                    std::set<std::pair<int, int>> in;
+                    for (size_t i = 0; i + 1 < m.plots.size(); i += 2) in.insert({m.plots[i], m.plots[i + 1]});
+                    const float t = 0.07f * cellSize;             /* the line's width */
+                    for (const auto& p : in) {
+                        if (p.first < 0 || p.second < 0 || p.first >= gridW || p.second >= gridH) continue;
+                        const float x0 = worldOffX + p.first * cellSize, z0 = worldOffZ + p.second * cellSize, x1 = x0 + cellSize, z1 = z0 + cellSize;
+                        addDraped({x0, x1, x1, x0}, {z0, z0, z1, z1}, {0, 1, 1, 0}, {0, 0, 1, 1}, tint(m.rgba, 0.13f), 4);
+                        const uint32_t edge = tint(m.rgba, 0.9f);
+                        if (!in.count({p.first - 1, p.second})) addDraped({x0, x0 + t, x0 + t, x0}, {z0, z0, z1, z1}, {0, 1, 1, 0}, {0, 0, 1, 1}, edge, 4);
+                        if (!in.count({p.first + 1, p.second})) addDraped({x1 - t, x1, x1, x1 - t}, {z0, z0, z1, z1}, {0, 1, 1, 0}, {0, 0, 1, 1}, edge, 4);
+                        if (!in.count({p.first, p.second - 1})) addDraped({x0, x1, x1, x0}, {z0, z0, z0 + t, z0 + t}, {0, 1, 1, 0}, {0, 0, 1, 1}, edge, 4);
+                        if (!in.count({p.first, p.second + 1})) addDraped({x0, x1, x1, x0}, {z1 - t, z1 - t, z1, z1}, {0, 1, 1, 0}, {0, 0, 1, 1}, edge, 4);
+                    }
+                    flushDraped(plainTex, 0.05f, cv4engine::kDrawSky - 2);
+                }
+            }
             /* The route of the move being aimed (issue #1): the original's waypoint ring
              * (ART_UNITGROUP_WAYPOINTSELECTION: Selection_Waypoint.nif is this texture on a
              * flat square) on each plot of it, larger where a turn ends, and there the
@@ -5162,7 +5237,7 @@ int main(int argc, char** argv)
             }
             static int lastDrawn = -1;
             if (drawn != lastDrawn) {
-                fprintf(stderr, "[engine] frame: %d model draws submitted\n", drawn);
+                if (g_log_detail) fprintf(stderr, "[engine] frame: %d model draws submitted\n", drawn);
                 lastDrawn = drawn;
             }
 
@@ -5467,7 +5542,7 @@ int main(int argc, char** argv)
                 }
             }
             cv4engine::liveHudRender(W, H, (float)mouse_x, (float)mouse_y);
-            if (cv4engine::liveHudQuit()) running = false;
+            if (cv4engine::liveHudQuit()) { running = false; leaving = "the game asked to quit"; }
 for (std::string act; !scenePath && cv4engine::liveHudScreenHover(act); ) engine_post_action(act.c_str());
         }
 
@@ -5478,10 +5553,10 @@ for (std::string act; !scenePath && cv4engine::liveHudScreenHover(act); ) engine
         if (shotPath) {
             ++shotFrame;
             if (shotFrame == 5) cv4engine::shotRequest(shotPath);
-            if (cv4engine::shotsWritten() > 0) running = false;
+            if (cv4engine::shotsWritten() > 0) { running = false; leaving = "the picture asked for is written"; }
             else if (cv4engine::shotsFailed() > 0 || shotFrame > 120) {
                 fprintf(stderr, "[shot] no image after %d frames\n", shotFrame);
-                running = false; exitCode = 3;
+                running = false; exitCode = 3; leaving = "the host is gone";
             }
         }
 
@@ -5490,6 +5565,8 @@ for (std::string act; !scenePath && cv4engine::liveHudScreenHover(act); ) engine
     }
 
     audio.stop();
+    /* Said always: without it the log of a crash and of a closed window end the same way. */
+    fprintf(stderr, "[engine] leaving the main loop: %s\n", *leaving ? leaving : "no reason noted"); fflush(stderr);
     /* GPU objects must go before bgfx::shutdown(); these otherwise outlive it. */
     if (scenePath) {
         /* Oversized models hide the map; name them. Extents here are for the

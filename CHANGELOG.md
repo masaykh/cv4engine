@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.5
+
+Windows package and the experimental Linux package. Whoever builds from source has to run
+`tools/get_deps.sh` (or `tools/get_deps_linux.sh`) again: niflib gets a one-line patch.
+
+- Faster drawing with many units on screen: a model's unchanging mesh data is no longer copied every frame, standing models are re-posed 30 times a second (`VIDEO_ANIMATION_RATE`, 0 = every frame), and each animation clip's file is looked up once.
+- The mod's own logs are no longer written into `cv4_modhost.log`. `LoggingEnabled = 1` in the settings writes each to its own file in a `Logs` folder; `LogDetail = 1` brings back the per-snapshot lines of both programs.
+- The action buttons are tested in one call to the rules instead of one per action.
+- During auto-play the host does not wait as for a human's turn and sends its snapshots a quarter as often.
+- The engine no longer dies without a word when a model names a bone that is not there: freeing such a model read through the missing bone (the Mazatl commander of Ashes of Erebus; [#57](https://github.com/masaykh/cv4engine/issues/57)). Whoever builds from source has to run `tools/get_deps.sh` again (niflib gets a one-line patch).
+- The engine writes into the log why it leaves its main loop, and on a fault the exception and the addresses of the call stack.
+- Map scripts built on MapScriptTools work again: their library's own first initialisation was left out, so every step of the generation failed and maps came out without peaks, forests, deep ocean or the script's options ([#60](https://github.com/masaykh/cv4engine/issues/60), [#67](https://github.com/masaykh/cv4engine/issues/67)).
+- A map script's options offer *Random*, as the original does unless the script says no ([#58](https://github.com/masaykh/cv4engine/issues/58)).
+- A unit whose skin sits in the decal slot without a team colour picture under it is drawn with it (the Molemen module's units were white; [#59](https://github.com/masaykh/cv4engine/issues/59)).
+- Plots the rules mark for the selection are drawn: the reach of a ranged unit, a city's work area, places recommended for a city ([#65](https://github.com/masaykh/cv4engine/issues/65)).
+- Small pictures inside help texts are drawn: the unit type before a unit's name and its promotions under it ([#63](https://github.com/masaykh/cv4engine/issues/63)).
+- `[ICON_...]` tags of a mod's own symbols are shown (the crime symbol of Ashes of Erebus; [#64](https://github.com/masaykh/cv4engine/issues/64)).
+- A mod screen without any widget that stays with the interface no longer blocks the map, and gets the mouse's plot and clicks: the planning overlay of Ashes of Erebus on Alt+X ([#61](https://github.com/masaykh/cv4engine/issues/61)).
+- Script functions that return nothing are no longer reported in the log as "not coercible".
+
 ## 0.2.4
 
 Windows package only; the experimental Linux package stays at 0.2.3. Whoever builds

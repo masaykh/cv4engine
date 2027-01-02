@@ -159,7 +159,7 @@ class Screen(L.MainScreen):
         self.m = m; self.W = m.W; self.ORDER = m.ORDER
 
     # the screen itself
-    def isActive(self): return self.m in OPEN
+    def isActive(self): return self.m in OPEN or self.m in OVERLAYS
     def isPersistent(self): return self.m.persistent
     def setRenderInterfaceOnly(self, b): self.m.alone = int(bool(b)); self.m.rev += 1
     def setPersistent(self, b): self.m.persistent = bool(b)
@@ -179,6 +179,10 @@ class Screen(L.MainScreen):
             # PlatyBuilder's pages name no size; neither do some of Caveman2Cosmos,
             # whose scripts measure the window themselves.
             if cv4_worldbuilder.ON[0] or 'ScreenResolution' in sys.modules: m.dim = [0, 0, L.RES[0], L.RES[1]]
+        if getattr(m, 'always', 0) and not m.ORDER and m not in OVERLAYS:
+            # Shown with the interface and nothing in it: a script that only watches the mouse over the
+            # map (a mod's planning overlay). The map stays in use; see overlay_hover().
+            OVERLAYS.append(m); U.dirty(); return
         import cv4_popup
         if cv4_popup.quiet() and not cv4_worldbuilder.ON[0]:
             # Announcements of what a map script placed: not shown (cv4_popup.QUIET).
@@ -189,6 +193,7 @@ class Screen(L.MainScreen):
         self._sound(); _camera()
     def hideScreen(self, *a):
         m = self.m
+        if m in OVERLAYS: OVERLAYS.remove(m); U.dirty()
         if m not in OPEN: return
         OPEN.remove(m)
         if not m.persistent: m.clear()
@@ -484,7 +489,7 @@ class Screen(L.MainScreen):
     # Ties a sound already playing to the screen so that it ends with it; sounds are not stopped yet.
     def setSoundId(self, *a): pass
     # Keeps a screen when the interface is hidden (Alt+I); screens are never hidden with it here.
-    def setAlwaysShown(self, *a): pass
+    def setAlwaysShown(self, b=True, *a): self.m.always = int(bool(b))
     # Closes the screen after so many milliseconds; the mod only ever passes 0 = never.
     def setShowFor(self, *a): pass
     # Screens of a group replace each other; the last one shown is the one drawn here anyway.
@@ -984,6 +989,38 @@ def part():
     PART[1] = ""
     if w.out: PART[1] = "SCREEN\t%d\t0\t0\t%d\t%d\t5\n%s\n" % (m.serial, L.RES[0], L.RES[1], "\n".join(w.out))
     return names
+
+OVERLAYS = []           # screens without a widget that stay with the interface (setAlwaysShown)
+
+def overlay_hover(x, y, click=0):
+    """The mouse is over this plot (and was clicked there): the overlays' scripts hear of it the way the
+    original tells them, through mouseOverPlot and update."""
+    if not OVERLAYS: return 0
+    import cv4_advstart as A, cv4_worldbuilder as W
+    import CvScreensInterface as SI
+    for m in OVERLAYS[:]:
+        if m.ORDER:                     # it has widgets after all: an ordinary screen
+            OVERLAYS.remove(m); OPEN.append(m); U.dirty(); continue
+        try:
+            if x >= 0 and y >= 0: A.PLOT[0] = L.GC[1].CyMap().plot(x, y)
+            if hasattr(SI, 'mouseOverPlot'): SI.mouseOverPlot([m.enum])
+            h = _handler(m.enum)
+            if h is None: h = _overlay_handler(SI, m)
+            if h is not None and hasattr(h, 'update'):
+                held = W.HELD[0]
+                if click: W.HELD[0] = held | 1; h.update(0.0)
+                W.HELD[0] = held & ~1; h.update(0.0)
+                W.HELD[0] = held
+        except: L.oops('overlay ' + m.name)
+    return 1
+
+def _overlay_handler(SI, m):
+    """A screen that takes no input is not in the scripts' table of handlers: found by its own name."""
+    for k in dir(SI):
+        o = getattr(SI, k, None)
+        if hasattr(o, 'interfaceScreen') and hasattr(o, 'update') and getattr(o, '__class__', None) is not None \
+           and o.__class__.__name__.lower() == ('Cv' + m.name).lower(): return o
+    return None
 
 def lines():
     if not OPEN: return _turn() + PART[1]

@@ -182,6 +182,28 @@ public:
         for (size_t i = walls().size(); i-- > 0; ) if (walls()[i] == at) walls().erase(walls().begin() + i);
     }
 
+    /* Plots the rules mark for the player (CvGame::updateColoredPlots): the reach of a ranged unit, a city's
+     * work area, places for a city. style -1: one plot of an area that gets a border; else a ring on the plot. */
+    struct Mark { int x, y, layer, style; unsigned rgba; };
+    static std::vector<Mark>& marks() { static std::vector<Mark> v; return v; }
+    static unsigned rgbaOf(const NiColorA& c)
+    {
+        const float f[4] = { c.r, c.g, c.b, c.a }; unsigned v = 0;
+        for (int i = 0; i < 4; ++i) { const float x = f[i] < 0 ? 0 : f[i] > 1 ? 1 : f[i]; v = v << 8 | (unsigned)(x * 255.0f + 0.5f); }
+        return v;
+    }
+    static void dropMarks(int layer, bool area)
+    {
+        std::vector<Mark>& m = marks();
+        for (size_t i = m.size(); i-- > 0; ) if (m[i].layer == layer && (m[i].style < 0) == area) m.erase(m.begin() + i);
+    }
+    virtual void addColoredPlot(int x, int y, const NiColorA& c, PlotStyles s, PlotLandscapeLayers l)
+    { Mark m = { x, y, (int)l, (int)s < 0 ? 0 : (int)s, rgbaOf(c) }; marks().push_back(m); }
+    virtual void clearColoredPlots(PlotLandscapeLayers l) { dropMarks((int)l, false); }
+    virtual void fillAreaBorderPlot(int x, int y, const NiColorA& c, AreaBorderLayers l)
+    { Mark m = { x, y, (int)l, -1, rgbaOf(c) }; marks().push_back(m); }
+    virtual void clearAreaBorderPlots(AreaBorderLayers l) { dropMarks((int)l, true); }
+
     /* The DLL turns plots into points and back with these. */
     virtual void GetLandscapeGameDimensions(float& w, float& h)
     {

@@ -84,6 +84,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 using namespace Niflib;
 
@@ -139,6 +140,20 @@ struct Submesh {
      * right, up and front, and as normal the node's place. vs_nif.sc does the turning. */
     uint8_t             turn        = 0;
     float               axis[3]     = { 0, 1, 0 };
+};
+
+/* What a shape's file data says, copied out of the library once: emitLeaf(). */
+struct LeafInputs {
+    bool made = false, ok = false, skinned = false;
+    std::vector<Vector3> v, n;
+    std::vector<Triangle> t;
+    std::vector<TexCoord> uvs;
+    std::vector<Color4> colours;
+    std::vector<NiNode*> bones;                      /* the skin's, with their bind matrices and weights */
+    std::vector<Matrix44> boneX;
+    std::vector<std::vector<SkinWeight>> weights;
+    Matrix44 overall;
+    NiNode* root = nullptr;
 };
 
 struct GeomLeaf {
@@ -470,10 +485,12 @@ struct NifModel::Impl
     std::map<std::string, NiNode*>   nodeByName;   /* first in tree order, like Gamebryo */
     std::map<NiNode*, Matrix44>      boneLocalOver;
     std::vector<GeomLeaf>            leaves;
+    std::unordered_map<const void*, LeafInputs> leafInputs;     /* by shape */
     std::vector<bgfx::TextureHandle> leafTexture;
     bool poseApplied = false;
     bool drawn = false;          /* since the last update() */
     bool posed = false;          /* at least one update() reached the GPU */
+    float sincePose = 0.0f;      /* seconds since the shapes were last built for the pose */
 
     /* Animation. */
     std::vector<AnimTrack> animTracks;
@@ -768,7 +785,14 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
         /* Walk every NiProperty attached to this geom and extract anything
          * useful. Storage is exhaustive; rendering currently uses material
          * color/alpha + alpha-blend flag, and ignores the rest. */
-        for (Ref<NiProperty> p : geom->GetProperties()) {
+        /* A shape without a texturing property of its own wears the nearest one above it in the tree, as
+         * the original's scene graph hands properties down (a mod's unit whose body had none came out white). */
+        std::vector<Ref<NiProperty>> worn;
+        for (Ref<NiProperty> p : geom->GetProperties()) worn.push_back(p);
+        if (!geom->GetPropertyByType(NiTexturingProperty::TYPE))
+            for (NiNodeRef up = geom->GetParent(); up; up = up->GetParent())
+                if (Ref<NiProperty> tp = up->GetPropertyByType(NiTexturingProperty::TYPE)) { worn.push_back(tp); break; }
+        for (Ref<NiProperty> p : worn) {
             if (!p) continue;
             if (NiTexturingPropertyRef tp = DynamicCast<NiTexturingProperty>(p)) {
                 if (tp->HasTexture(DECAL_0_MAP) && tp->GetTexture(DECAL_0_MAP).source) {
@@ -784,6 +808,13 @@ void NifModel::Impl::buildSkeleton(NiAVObjectRef obj, const Matrix44& parentXfor
                         /* Ships and siege engines (Civ4Mech.fx) keep the skin
                          * in the detail slot, with the same team mask. */
                         gl.textureFile = tp->GetTexture(DETAIL_MAP).source->GetTextureFileName();
+                        gl.teamMask = gl.solid = true;
+                    }
+                    if (!base.source && gl.textureFile.empty() && !gl.heraldry && tp->HasTexture(DECAL_0_MAP)
+                        && tp->GetTexture(DECAL_0_MAP).source) {
+                        /* The skin where the original's units have it, over a team colour picture that this
+                         * model was saved without (a mod's Molemen: their bodies came out white). */
+                        gl.textureFile = tp->GetTexture(DECAL_0_MAP).source->GetTextureFileName();
                         gl.teamMask = gl.solid = true;
                     }
                     if (base.source) {
@@ -1056,15 +1087,41 @@ void NifModel::Impl::findTrees()
 void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
 {
     NiTriBasedGeom* geom = gl.geom;
-    Ref<NiGeometryData> gdata = geom->GetData();
-    NiTriBasedGeomDataRef data = DynamicCast<NiTriBasedGeomData>(gdata);
-    if (!data) return;
-
-    std::vector<Vector3>   v = data->GetVertices();
-    std::vector<Vector3>   n = data->GetNormals();
-    std::vector<Triangle>  t = data->GetTriangles();
-    std::vector<TexCoord>  uvs;
-    if (data->GetUVSetCount() > 0) uvs = data->GetUVSet(0);
+    /* What the file says about this shape does not change while the model lives, and the
+     * library hands out a copy at each asking: taken once (see LeafInputs). This function
+     * runs for every shape of every moving model in every frame. */
+    LeafInputs& in = leafInputs[geom];
+    if (!in.made) {
+        in.made = true;
+        Ref<NiGeometryData> gdata = geom->GetData();
+        NiTriBasedGeomDataRef data = DynamicCast<NiTriBasedGeomData>(gdata);
+        if (data) {
+            in.ok = true;
+            in.v = data->GetVertices(); in.n = data->GetNormals(); in.t = data->GetTriangles();
+            if (data->GetUVSetCount() > 0) in.uvs = data->GetUVSet(0);
+            in.colours = data->GetColors();
+            NiSkinInstanceRef skin = geom->GetSkinInstance();
+            if (skin && skin->GetSkinData()) {
+                NiSkinDataRef sdata = skin->GetSkinData();
+                in.skinned = true;
+                in.overall = sdata->GetOverallTransform();
+                NiNodeRef rootRef = skin->GetSkeletonRoot();
+                in.root = (NiNode*)rootRef;
+                const std::vector<NiNodeRef> bones = skin->GetBones();
+                const unsigned bcnt = sdata->GetBoneCount();
+                for (unsigned b = 0; b < bcnt && b < bones.size(); ++b) {
+                    in.bones.push_back((NiNode*)bones[b]);
+                    in.boneX.push_back(sdata->GetBoneTransform(b));
+                    in.weights.push_back(sdata->GetBoneWeights(b));
+                }
+            }
+        }
+    }
+    if (!in.ok) return;
+    const std::vector<Vector3>&  v = in.v;
+    const std::vector<Vector3>&  n = in.n;
+    const std::vector<Triangle>& t = in.t;
+    const std::vector<TexCoord>& uvs = in.uvs;
     /* Per-vertex colors, if present. Only honor them when the geom has a
      * NiVertexColorProperty pointing them at the diffuse channel (or no
      * vertex-color property at all but colors are present — common in
@@ -1072,7 +1129,7 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
     std::vector<Color4> vcols;
     if (!gl.hasVertexColorProp ||
         gl.vertexMode == 2 /* VERT_MODE_SRC_AMB_DIF */) {
-        vcols = data->GetColors();
+        vcols = in.colours;
     }
     /* Vertex color encoding (ABGR uint8) — matches nif_validate exactly:
      * white when a diffuse texture is bound (texture provides the hue),
@@ -1111,8 +1168,7 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
     }
     (void)packAbgr;
 
-    NiSkinInstanceRef skin = geom->GetSkinInstance();
-    bool skinned = doSkinning && skin && skin->GetSkinData();
+    bool skinned = doSkinning && in.skinned;
 
     Matrix44 effectiveParent = gl.nonSkinParent;
     if (!gl.prnBone.empty()) {
@@ -1126,9 +1182,8 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
     std::vector<float>   totalW (v.size(), 0.0f);
 
     if (skinned) {
-        NiSkinDataRef sdata = skin->GetSkinData();
-        std::vector<NiNodeRef> bones = skin->GetBones();
-        unsigned bcnt = sdata->GetBoneCount();
+        const std::vector<NiNode*>& bones = in.bones;
+        const unsigned bcnt = (unsigned)bones.size();
         /* Full chain: bone, then back out of the skeleton root into the
          * mesh's own space, then the mesh node's transform. For most models
          * the tail cancels to identity, but artists resize or hide a skinned
@@ -1138,11 +1193,10 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
         Matrix44 tail = Matrix44::IDENTITY;
         {
             Matrix44 rootW = Matrix44::IDENTITY;
-            NiNodeRef rootRef = skin->GetSkeletonRoot();
-            auto rit = boneWorld.find((NiNode*)rootRef);
+            auto rit = boneWorld.find(in.root);
             if (rit != boneWorld.end()) rootW = rit->second;
             if (std::fabs(rootW.Determinant()) > 1e-12f)
-                tail = rootW.Inverse() * sdata->GetOverallTransform()
+                tail = rootW.Inverse() * in.overall
                      * (gl.geomLocal * gl.nonSkinParent);
         }
         for (unsigned b = 0; b < bcnt && b < bones.size(); ++b) {
@@ -1150,9 +1204,9 @@ void NifModel::Impl::emitLeaf(const GeomLeaf& gl, bool doSkinning)
             auto it = boneWorld.find(boneRaw);
             if (it == boneWorld.end()) continue;
             Matrix44 boneW = it->second;
-            Matrix44 sX = sdata->GetBoneTransform(b);
+            const Matrix44& sX = in.boneX[b];
             Matrix44 total = sX * boneW * tail;
-            std::vector<SkinWeight> ws = sdata->GetBoneWeights(b);
+            const std::vector<SkinWeight>& ws = in.weights[b];
             for (const SkinWeight& w : ws) {
                 if (w.index >= v.size()) continue;
                 Vector3 vw = total * v[w.index];
@@ -1985,7 +2039,7 @@ bool NifModel::load(const char* nifPath)
     }
 
     m->boneWorld.clear(); m->boneByName.clear(); m->nodeByName.clear();
-    m->leaves.clear();    m->submeshes.clear();
+    m->leaves.clear();    m->submeshes.clear();    m->leafInputs.clear();
     m->apartAny = false;
     m->buildSkeleton(rootAV, Matrix44::IDENTITY, /*collectLeaves=*/true);
 
@@ -2497,6 +2551,9 @@ void NifModel::setPose(Pose& p, int clip, float t, int from, float fromT, float 
     bgfx::update(p.vbh, 0, bgfx::copy(m->verts.data(), (uint32_t)(m->verts.size() * sizeof(Vertex))));
 }
 
+static float s_poseStep = 1.0f / 30.0f;
+void NifModel::setPoseRate(float timesASecond) { s_poseStep = timesASecond > 0.0f ? 1.0f / timesASecond : 0.0f; }
+
 void NifModel::update(float dt)
 {
     if (!m->root) return;
@@ -2512,6 +2569,11 @@ void NifModel::update(float dt)
     if (m->animDuration > 0.0f && m->animTime >= m->animDuration)
         m->animTime = fmodf(m->animTime, m->animDuration);
     if (m->posed && !m->drawn) return;
+    /* A standing figure need not be built anew more often than its animation is worth:
+     * at most s_poseStep apart (NifModel::setPoseRate). The clock above runs on all the same. */
+    m->sincePose += dt;
+    if (m->posed && dt > 0.0f && m->sincePose < s_poseStep) return;
+    m->sincePose = 0.0f;
     m->drawn = false;
     m->posed = true;
     m->sampleAnimation(m->animTime);

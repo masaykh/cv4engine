@@ -96,6 +96,7 @@ struct Hud {
     std::vector<MapMark> marks;
     int aimX = -1, aimY = -1;                    /* the plot such a screen wants marked */
     std::vector<int> path;                       /* route of the move being aimed: x, y, turns per plot */
+    std::vector<PlotMarks> plotMarks;                /* plots the rules mark for the selection */
     std::vector<int> lines;                      /* the strategy layer's lines: x1, y1, x2, y2, player */
     bool strategy = false;                       /* that layer shows */
     bool world = false;                          /* the map stays in sight around the screen */
@@ -274,7 +275,8 @@ bool iconCell(const IconSheet& sh, unsigned c, int& row, int& col)
 
 // ── Text ───────────────────────────────────────────────────────────────────
 
-struct Run { std::string s; int row = -1, col = 0; float px = 16; ImU32 color = 0; bool bold = false; std::string link; float w = 0; };
+struct Run { std::string s; int row = -1, col = 0; float px = 16; ImU32 color = 0; bool bold = false; std::string link; float w = 0;
+             std::string img; };        /* img: a picture in the line (<img=... size=16>), w is its side */
 /* Links to the Civilopedia as drawn in the open screen, in window pixels. */
 struct LinkHit { std::string to; float x0, y0, x1, y1; };
 std::vector<LinkHit> g_linkHits;
@@ -306,7 +308,7 @@ std::vector<Line> layoutText(const std::string& s, float px, float wrap)
     auto put = [&](Run r) {
         Line& l = lines.back();
         l.w += r.w; l.h = std::max(l.h, r.row >= 0 ? std::max(r.px * 1.25f, 0.f) : r.px * 1.25f);
-        if (r.row < 0 && !l.runs.empty() && l.runs.back().row < 0 && l.runs.back().px == r.px &&
+        if (r.row < 0 && r.img.empty() && !l.runs.empty() && l.runs.back().row < 0 && l.runs.back().img.empty() && l.runs.back().px == r.px &&
             l.runs.back().color == r.color && l.runs.back().bold == r.bold && l.runs.back().link == r.link) {
             l.runs.back().s += r.s; l.runs.back().w += r.w;
         } else l.runs.push_back(std::move(r));
@@ -334,6 +336,19 @@ std::vector<Line> layoutText(const std::string& s, float px, float wrap)
                     sscanf(t.c_str() + 6, "%d,%d,%d,%d", c, c + 1, c + 2, c + 3);
                     colors.push_back(IM_COL32(c[0], c[1], c[2], c[3]));
                 } else if (t == "/color") { if (colors.size() > 1) colors.pop_back(); }
+                else if (t.compare(0, 4, "img=") == 0) {
+                    /* A small picture in the line: the promotions under a unit's name. The reference is a file,
+                     * or ",file,atlas,column,row", whose first file is the same picture on its own. */
+                    std::string ref = t.substr(4); float side = 16;
+                    const size_t sz = ref.find(" size=");
+                    if (sz != std::string::npos) { side = (float)atof(ref.c_str() + sz + 6); ref.erase(sz); }
+                    if (!ref.empty() && ref[0] == ',') { ref.erase(0, 1); const size_t c = ref.find(','); if (c != std::string::npos) ref.erase(c); }
+                    if (!ref.empty() && side > 0) {
+                        Run r; r.img = ref; r.px = fonts.back().px; r.color = IM_COL32_WHITE; r.w = side + 1;
+                        if (wrap > 0 && lines.back().w > 0 && lines.back().w + r.w > wrap) newLine();
+                        put(r);
+                    }
+                }
                 else if (t == "/link") link.clear();
                 else if (t.compare(0, 5, "link=") == 0) {
                     link = t.substr(5);
@@ -533,7 +548,9 @@ struct Painter {
             if (k == 1) x = floorf(x + 0.5f);
             x0 = std::min(x0, x); x1 = std::max(x1, x + l.w);
             for (const Run& r : l.runs) {
-                if (r.row >= 0) {
+                if (!r.img.empty()) {
+                    image(r.img, x, floorf(y + (l.h - (r.w - 1)) / 2 + 0.5f), r.w - 1, r.w - 1, IM_COL32_WHITE);
+                } else if (r.row >= 0) {
                     icon(r, x, y, l.h);
                 } else {
                     const float ty = floorf(y + (l.h - r.px * 1.25f) / 2 + 0.5f);
@@ -1563,6 +1580,11 @@ void liveHudIngest(const char* text, size_t n)
             continue;
         }
         if (f[0] == "AIM" && f.size() >= 3) { h->aimX = atoi(f[1].c_str()); h->aimY = atoi(f[2].c_str()); continue; }
+        if (f[0] == "PLOTS" && f.size() >= 6) {
+            PlotMarks m; m.style = atoi(f[1].c_str()); m.layer = atoi(f[2].c_str()); m.rgba = (uint32_t)strtoul(f[3].c_str(), nullptr, 16);
+            for (size_t i = 4; i + 1 < f.size(); i += 2) { m.plots.push_back(atoi(f[i].c_str())); m.plots.push_back(atoi(f[i + 1].c_str())); }
+            h->plotMarks.push_back(std::move(m)); continue;
+        }
         if (f[0] == "PATH") { for (size_t i = 1; i + 2 < f.size(); i += 3) for (int k = 0; k < 3; ++k) h->path.push_back(atoi(f[i + k].c_str())); continue; }
         if (f[0] == "MSG" && f.size() >= 5) {
             int r = 255, g = 255, b = 255;
@@ -1852,6 +1874,7 @@ bool liveHudAim(int& x, int& y)
     return true;
 }
 std::vector<int> liveHudPath() { return current()->path; }
+std::vector<PlotMarks> liveHudPlotMarks() { return current()->plotMarks; }
 std::vector<int> liveHudStrategyLines() { return current()->lines; }
 bool liveHudStrategy() { return current()->strategy; }
 static bool onBeside(float mx, float my)
@@ -2097,7 +2120,8 @@ bool liveHudBoxTold(std::string& action)
     action = boxAction(false);
     return true;
 }
-std::vector<MapMark> liveHudMarks() { return liveHudBeside() ? g_drawn->marks : std::vector<MapMark>(); }
+/* Also in the game itself: a mod's planning overlay marks plots the same way the WorldBuilder does. */
+std::vector<MapMark> liveHudMarks() { return g_drawn ? g_drawn->marks : std::vector<MapMark>(); }
 void liveHudType(const char* utf8)
 {
     if (!liveHudTyping()) return;

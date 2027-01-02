@@ -477,10 +477,14 @@ class Iface(object):
 
     def canHandleAction(self, i, vis): return _real(int(i)) and bool(U.can(int(i), int(bool(vis))))
     def getActionsToShow(self):
-        out = []
-        for i in xrange(GC[0].getNumActionInfos()):
-            if _real(i) and GC[0].getActionInfo(i).isVisible() and U.can(i, 1): out.append(i)
-        return tuple(out)
+        # The host tests the candidates in one call; a mod has thousands of actions. Only
+        # real, visible ones are asked about: the rules fault on the others.
+        g = GC[0]
+        if -2 not in _stale:
+            _real(0)
+            _stale[-2] = ' '.join([str(i) for i in xrange(g.getNumActionInfos())
+                                   if _real(i) and g.getActionInfo(i).isVisible()])
+        return tuple([int(x) for x in U.can_list(_stale[-2], 1).split()])
     def getInterfaceMode(self): return GC[1].InterfaceModeTypes(U.mode())
     def setInterfaceMode(self, m): U.mode(int(m))
     def selectUnit(self, u, *a): U.select(u.getOwner(), u.getID())
@@ -635,6 +639,9 @@ def _translate(m):
         if i >= 0: r = u'<color=%s>' % colour(i)
     elif k.startswith('ICON_'):
         s = SYMBOLS.get(k[5:])
+        if s is None:                   # a mod's own symbol: [ICON_CRIME] is FontSymbols.CRIME_CHAR
+            try: s = int(getattr(GC[1].FontSymbols, str(k[5:]) + '_CHAR'))
+            except: s = None
         if s is not None: r = unichr(max(32, GC[2].getSymbolID(s)))
         else:
             for typ, get in (('YIELD_', 'getYieldInfo'), ('COMMERCE_', 'getCommerceInfo'),
@@ -1083,6 +1090,8 @@ def publish():
     except: oops('signs'); g = ""
     try: g += view_lines()
     except: oops('map view')
+    try: g += U.marks()
+    except: oops('marks')
     s = _state['base'] + _state.get('path', "") + _state.get('far', "") + g + w + p + m + _state['help']
     if U.done(): s += "QUIT\n"
     if _asked[0]: s += "MOUSE\n"
@@ -1415,7 +1424,10 @@ def command(verb, a, b, c, d):
         elif verb == 'mouse':
             MOUSE[0] = a; MOUSE[1] = b; MOUSE[2] = c; MOUSE[3] += d / 120.0
             if _asked[1]: U.dirty()
-        elif verb == 'select': U.select(a, b)
+        elif verb == 'select':
+            U.select(a, b)
+            import cv4_screens
+            if cv4_screens.overlay_hover(-1, -1, 1): publish()
         elif verb == 'mode':
             U.mode(a)
             if a == 0:
@@ -1470,7 +1482,10 @@ def command(verb, a, b, c, d):
         elif verb == 'options':
             import CvScreensInterface
             CvScreensInterface.showOptionsScreen()
-        elif verb == 'plothelp': help_text(c, U.plot_help(a, b))
+        elif verb == 'plothelp':
+            import cv4_screens
+            cv4_screens.overlay_hover(a, b)
+            help_text(c, U.plot_help(a, b))
         elif verb == 'farview':
             # The engine's far view came on (1) or went (0): the scripts' globe view.
             import cv4_saves

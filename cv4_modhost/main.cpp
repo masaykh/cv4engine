@@ -313,6 +313,10 @@ static bool restart_host(int argc, char** argv, DWORD engine_pid, const char* ip
     return ok;
 }
 
+#include "cv4_prof.h"
+extern "C" { volatile int g_cv4_prof_tag = 0; }
+bool g_log_detail = false;       /* LogDetail = 1 in the settings */
+static char g_log_path[MAX_PATH] = "";
 static int run_python(const char* code);
 
 /* Write the save that was asked for. Only between ticks. */
@@ -419,7 +423,16 @@ static LONG WINAPI cv4_modhost_veh(EXCEPTION_POINTERS* info)
  * interpreter rc (0 = OK) or -1 if the entry point isn't available. The GIL is
  * held on this (the embedding) thread between DLL update ticks, so this is safe
  * to call from the game loop. */
+static int run_python_now(const char* script);
 static int run_python(const char* script)
+{
+    const int was = g_cv4_prof_tag;
+    if (was == 0) g_cv4_prof_tag = 9;
+    const int rc = run_python_now(script);
+    g_cv4_prof_tag = was;
+    return rc;
+}
+static int run_python_now(const char* script)
 {
     HMODULE hPy = GetModuleHandleA("python24.dll");
     if (!hPy) return -1;
@@ -903,7 +916,13 @@ static void post_unit_snapshot(cv4_ipc_conn* c)
     if (!strings.empty()) memcpy(&ubuf[0] + sizeof(*uh) + unitBytes, strings.data(), strings.size());
     int urc = cv4_ipc_post(c, CV4_IFACE_CONTROL, CV4_CTRL_METHOD_SNAPSHOT_UNITS,
                            &ubuf[0], (uint32_t)usz);
-    fprintf(stderr, "[unitsnap] posted %u units, rc=%d\n", (unsigned)units.size(), urc);
+    {   /* The first ones and each change of the number; all of them with LogDetail. */
+        static unsigned told = 0, last = ~0u;
+        if (g_log_detail || told < 3 || last != (unsigned)units.size() || urc != 0) {
+            ++told; last = (unsigned)units.size();
+            fprintf(stderr, "[unitsnap] posted %u units, rc=%d\n", (unsigned)units.size(), urc);
+        }
+    }
 }
 
 /* The EXE says so once it can draw. Until then the DLL tells it nothing of what
@@ -1967,9 +1986,13 @@ int main(int argc, char** argv)
         /* Taking over from an earlier host: its log goes on. */
         bool goes_on = false;
         for (int i = 1; i < argc; ++i) if (strcmp(argv[i], "--attach") == 0) goes_on = true;
-        FILE* lf = freopen(log_path, goes_on ? "a" : "w", stderr);
+        /* Emptied for a new run, then always written at its end: the engine may write to the
+         * same file (--log), and each program writing at its own place wiped out the other's lines. */
+        if (!goes_on) { FILE* fresh = fopen(log_path, "w"); if (fresh) fclose(fresh); }
+        FILE* lf = freopen(log_path, "a", stderr);
         if (lf) {
             fprintf(stderr, "[modhost] log → %s\n", log_path);
+            lstrcpynA(g_log_path, log_path, sizeof g_log_path);
         }
         if (lf) CloseHandle(CreateThread(0, 0, log_flush, 0, 0, 0));
         if (lf && console) {
@@ -2078,6 +2101,17 @@ int main(int argc, char** argv)
     cv4bridge::optionsPath() = options;
     cv4saves::settingsStart(options, cv4cfg::modOf(modDir));
     cv4mods::open(home_file(""), cv4cfg::modOf(modDir), modDir);
+    /* The mod's own logs, and how much this program writes about its own work (LogDetail = 1:
+     * every snapshot it sends). */
+    Cv4UtilityFacade::dllLogs() = cv4saves::setting("LoggingEnabled", 0);
+    g_log_detail = cv4saves::setting("LogDetail", 0) != 0;
+    {
+        std::string dir(g_log_path);
+        const size_t slash = dir.find_last_of("\\/");
+        Cv4UtilityFacade::dllLogDir() = (slash == std::string::npos ? std::string(".") : dir.substr(0, slash)) + "\\Logs\\";
+    }
+    fprintf(stderr, "[modhost] the mod's own logs: %s; detail of this log: %d\n",
+            Cv4UtilityFacade::dllLogs() ? Cv4UtilityFacade::dllLogDir().c_str() : "off (LoggingEnabled = 1 keeps them)", (int)g_log_detail);
     if (cv4saves::cheatCode()) { Cv4UtilityFacade::cheats() = 1; fprintf(stderr, "[modhost] cheat code set: testing keys on\n"); }
     {
         std::string d = cv4saves::folder();
@@ -3584,13 +3618,19 @@ int main(int argc, char** argv)
                                 struct Tell { static void line(void* to, const char* s) { ((Cv4UnitEvents*)to)->note(s); } };
                                 engine.tellEffects(&Tell::line, &entity, globals);
                                 entity.take();       /* setting up is not news */
-                                DWORD lastUpdate = 0, lastUnits = 0;
+                                DWORD lastUpdate = 0, lastUnits = 0, updateTook = 0;      /* updateTook: the rules' share of the last step, ms */
                                 __int64 uiStamp = 0;
                                 bool told = false;   /* the event script knows the game has begun */
                                 int uiSize[2] = { 0, 0 };   /* the window, as last told */
                                 fprintf(stderr, "[start] entering live update loop\n");
                                 for (int tick = 0; ; ++tick) {
-                                    Sleep(iface.othersMoving() ? 10 : 150);
+                                    /* While the computer has moves to make the pause is only a nod to the other programs:
+                                     * ten milliseconds here (fifteen, as Windows counts them) were a sixth of every turn
+                                     * (profile of 2027-01-01); 0 only lets others run if they are waiting.
+                                     * Only when the last step was full of such moves: else the steps would follow each
+                                     * other a hundred times as fast, and each brings its snapshots. */
+                                    g_cv4_prof_tag = 7; Sleep(!(iface.othersMoving() || iface.autoPlaying()) ? 150 : updateTook >= 50 ? 0 : 10); g_cv4_prof_tag = 0;
+                                    updateTook = 0;
 
                                     /* ── Live Python probe ──
                                      * If pyexec.txt exists next to the exe, run it as
@@ -3638,9 +3678,10 @@ int main(int argc, char** argv)
                                              * others move, as many as fit in a tenth of a
                                              * second: each one advances only one of them. */
                                             const DWORD from = GetTickCount();
-                                            do { cvgUpdate(game); }
-                                            while (!entity.showingBattle() && iface.othersMoving()
+                                            g_cv4_prof_tag = 1; do { cvgUpdate(game); }
+                                            while (!entity.showingBattle() && (iface.othersMoving() || iface.autoPlaying())
                                                    && GetTickCount() - from < 100);
+                                            updateTook = GetTickCount() - from;
                                             if (uiStamp && !entity.showingBattle() && !cv4diplo::active()) iface.testEndTurn();
                                         }
                                         __except (write_crash_dump(GetExceptionInformation(), "cvgUpdate")) {
@@ -3654,7 +3695,7 @@ int main(int argc, char** argv)
                                     iface.sweep();
                                     if (!g_crash_dump_written) iface.showNextPopup();
                                     if (!g_crash_dump_written && uiStamp && !entity.showingBattle() && !cv4diplo::active()) {
-                                        __try { iface.cycleUnits(); }
+                                        g_cv4_prof_tag = 0; __try { iface.cycleUnits(); }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[start] choosing a unit RAISED 0x%08lx\n", GetExceptionCode());
                                         }
@@ -3702,6 +3743,9 @@ int main(int argc, char** argv)
                                      * from inside the DLL call itself. Uses the
                                      * CURRENT connection (reconnects replace `c`). */
                                     python.drainEvents(c);
+                                    /* While the computer plays every side nobody acts on what is shown: the
+                                     * pictures of the game go to the engine a quarter as often. */
+                                    const int every = iface.autoPlaying() ? 28 : 7;
                                     if (tick % 7 == 2) {
                                         __try { iface.listen(tick % 28 == 2); }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3733,9 +3777,9 @@ int main(int argc, char** argv)
                                     const bool hot = editing != wasEditing
                                         || (editing && cv4live::edited() && GetTickCount() - lastEdit >= 400);
                                     if (hot) { cv4live::edited() = false; wasEditing = editing; }
-                                    if (tell || hot || (tick % 7 == 6 && news.empty())) {
+                                    if (tell || hot || (tick % every == 6 && news.empty())) {
                                         lastUnits = GetTickCount();
-                                        __try { post_unit_snapshot(c); }
+                                        __try { g_cv4_prof_tag = 2; post_unit_snapshot(c); g_cv4_prof_tag = 0; }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[start] unit snapshot RAISED 0x%08lx\n",
                                                     GetExceptionCode());
@@ -3746,15 +3790,15 @@ int main(int argc, char** argv)
                                      * that returns): the engine needs the colours again, or that
                                      * player's borders are not drawn at all (issue #42). */
                                     if (tick % 70 == 35 && player_colors_changed(h)) post_player_colors(c, h, globals);
-                                    if (hot || tick % 7 == 5) {
-                                        __try { post_city_snapshot(c, tick % 70 == 5); }
+                                    if (hot || tick % every == 5) {
+                                        __try { g_cv4_prof_tag = 4; post_city_snapshot(c, g_log_detail && tick % 70 == 5); g_cv4_prof_tag = 0; }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[cities] snapshot RAISED 0x%08lx\n",
                                                     GetExceptionCode());
                                         }
                                     }
-                                    if (hot || tick % 7 == 1) {
-                                        __try { post_plot_snapshot(c, tick % 70 == 1); }
+                                    if (hot || tick % every == 1) {
+                                        __try { g_cv4_prof_tag = 3; post_plot_snapshot(c, g_log_detail && tick % 70 == 1); g_cv4_prof_tag = 0; }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[plots] snapshot RAISED 0x%08lx\n",
                                                     GetExceptionCode());
@@ -3766,9 +3810,9 @@ int main(int argc, char** argv)
                                      * fog); without this the engine renders the
                                      * turn-0 state forever. Offset from the units'
                                      * tick so the Python round-trips don't pile up. */
-                                    if (hot || tick % 7 == 3) {
+                                    if (hot || tick % every == 3) {
                                         const DWORD t0 = GetTickCount();
-                                        __try { post_map_snapshot(c, pMap = getMapFn(globals), /*verbose=*/false); }
+                                        __try { g_cv4_prof_tag = 5; post_map_snapshot(c, pMap = getMapFn(globals), /*verbose=*/false); g_cv4_prof_tag = 0; }
                                         __except (EXCEPTION_EXECUTE_HANDLER) {
                                             fprintf(stderr, "[snap] map re-snapshot RAISED 0x%08lx\n",
                                                     GetExceptionCode());
@@ -3804,9 +3848,9 @@ int main(int argc, char** argv)
                                                     ? "try: _hud_started(1)\nexcept NameError: pass\n"
                                                     : "try: _hud_started(0)\nexcept NameError: pass\n");
                                             }
-                                            if (uiStamp && (boot || iface.takeDirty() || tick % 7 == 0))
-                                                run_python("try: cv4_hud_live.refresh()\nexcept NameError: pass\n");
-                                            post_hud_snapshot(c);
+                                            if (uiStamp && (boot || iface.takeDirty() || tick % every == 0))
+                                                { g_cv4_prof_tag = 6; run_python("try: cv4_hud_live.refresh()\nexcept NameError: pass\n"); }
+                                            g_cv4_prof_tag = 6; post_hud_snapshot(c); g_cv4_prof_tag = 0;
                                         } __except (write_crash_dump(GetExceptionInformation(), "interface")) {
                                             fprintf(stderr, "[start] interface RAISED 0x%08lx\n",
                                                     GetExceptionCode());
@@ -3836,6 +3880,7 @@ int main(int argc, char** argv)
                                     /* The engine queues actions; empty the queue. */
                                     for (int act = 0; act < 16 && presp[0]; ++act) {
                                     presp[0] = 0;
+                                    g_cv4_prof_tag = 8;
                                     int pn = cv4_ipc_call(c, CV4_IFACE_CONTROL,
                                                           CV4_CTRL_METHOD_POLL_MENU_ACTION,
                                                           NULL, 0, presp, sizeof presp, NULL);
@@ -3893,6 +3938,7 @@ int main(int argc, char** argv)
                                         }
                                     }
                                     exec_ui_action((const char*)presp, c, iface, utility, uiSize);
+                                    g_cv4_prof_tag = 0;
                                     }
                                     if (live_exit) break;
                                 }

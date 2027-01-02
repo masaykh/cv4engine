@@ -7,6 +7,7 @@
 #include "settings.h"
 #include "setup_data.h"
 #include "theme.h"
+#include <random>
 #include <SDL3/SDL.h>
 #include <imgui/imgui.h>
 #include <pugixml.hpp>
@@ -386,7 +387,10 @@ std::string startAction(bool hotseat)
     for (const auto& o : game.vic) put("vic" + std::to_string(o.first), o.second);
     if (m) for (const MapOption& o : m->options) if (!o.name.empty()) {
         const auto& chosen = game.mapopt[game.script]; const auto i = chosen.find(o.index);
-        if (i != chosen.end() && i->second != o.chosen) put("mapopt" + std::to_string(o.index), i->second);
+        /* "Random" is the entry after the script's own: the draw is made here, at the start. */
+        int v = i != chosen.end() ? i->second : o.chosen;
+        if (o.random && !o.values.empty() && v >= (int)o.values.size()) v = (int)(std::random_device{}() % o.values.size());
+        if (v != o.chosen) put("mapopt" + std::to_string(o.index), v);
     }
     return a;
 }
@@ -563,7 +567,9 @@ void drawCustom(bool hotseat)
             if (r.kind == 0) sectionCombo(r.bind, r.key, cx + 4 + lab, ry, inner - lab - 6);
             if (r.kind == 1) for (const MapOption& o : m->options) if (o.index == r.index) {
                 auto& chosen = game.mapopt[game.script]; const auto i1 = chosen.find(o.index);
-                const int g = ui.combo("map/" + game.script + std::to_string(o.index), cx + 4 + lab, ry, inner - lab - 6, o.values, i1 == chosen.end() ? o.chosen : i1->second);
+                std::vector<std::string> names = o.values;
+                if (o.random) names.push_back("Random");
+                const int g = ui.combo("map/" + game.script + std::to_string(o.index), cx + 4 + lab, ry, inner - lab - 6, names, i1 == chosen.end() ? o.chosen : i1->second);
                 if (g >= 0) chosen[o.index] = g;
             }
             if (r.kind == 3) {                           /* values="number=text|..." */

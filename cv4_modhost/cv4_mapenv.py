@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # cv4_mapenv.py — Python environment for running real Civ4 map scripts.
 #
 # ModHost execfile()s this once, before CvMap::init, after setting the asset
@@ -505,7 +506,12 @@ def _preload_mapscripttools():
 
     _m = imp.new_module('MapScriptTools')
     _m.__file__ = _path
-    _m.bInitialized = True          # fix 1 - skip the import-time tech walk
+    # bInitialized is NOT pre-set (it was, until 2027-01-02): the module's own first call of getModInfo()
+    # at the end of the file must run as a first call. It is what defines bMars, bPfall, iNumPlotsX and the
+    # other flags that the scripts read in getNumCustomMapOptions() and in every generation step; without
+    # them each step raised and the map came out without peaks, forests or the script's options. A first
+    # call touches no game state (no getModPaths, no climate); its one unsafe part, the statistics pass
+    # with the tech walk, is taken out below.
     sys.modules['MapScriptTools'] = _m
     # Neutralise the module-scope getModInfo() call before executing the
     # module. That call is what reaches into live game state at menu time:
@@ -536,13 +542,13 @@ def _preload_mapscripttools():
         _srclines = _src.split(chr(10))
         _nstripped = 0
         for _li in range(len(_srclines)):
-            if _srclines[_li].rstrip() == 'getModInfo()':
-                _srclines[_li] = ('# [cv4] module-scope getModInfo() removed; '
-                                  'deferred to beforeGeneration()')
+            if _srclines[_li].strip() == 'mapStats.mapStatistics( False )':
+                _ind = _srclines[_li][:len(_srclines[_li]) - len(_srclines[_li].lstrip())]
+                _srclines[_li] = _ind + 'pass  # [cv4] statistics pass (tech walk) left out'
                 _nstripped += 1
         _src = chr(10).join(_srclines)
         if not _nstripped:
-            _note('MapScriptTools: no module-scope getModInfo() found to defer')
+            _note('MapScriptTools: no statistics pass found to leave out')
     try:
         if _src:
             exec(compile(_src, _path, 'exec'), _m.__dict__)
@@ -587,9 +593,9 @@ def _preload_mapscripttools():
         _cls.getTechPrereqLists = _bounded_tech_prereqs   # fix 2
 
     if _why:
-        return ('usable; module-scope getModInfo() deferred to generation (%s)'
+        return ('usable; its first getModInfo() raised (%s)'
                 % (_why,))
-    return 'ok (statistics pass skipped, getTechPrereqLists bounded)'
+    return 'ok (statistics pass skipped, getTechPrereqLists bounded); bMars %r' % (getattr(_m, 'bMars', 'UNSET'),)
 
 
 

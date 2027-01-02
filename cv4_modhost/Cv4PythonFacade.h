@@ -53,6 +53,7 @@
 #define CV4_MODHOST_PYTHON_FACADE_H
 
 #include "Cv4DllProc.h"
+#include "cv4_prof.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string>
@@ -228,7 +229,7 @@ public:
         if (result) {
             long v = 0;
             if (cv4py::toLong(r, &v)) *result = v;
-            else ok = coerceWarn(m, f, "long");
+            else ok = cv4py::isNone(r) ? false : coerceWarn(m, f, "long");   /* None: the function gave no answer, which is usual */
         }
         cv4py::decref(r);
         return ok;
@@ -365,7 +366,7 @@ public:
         if (result) {
             long out = 0;
             if (cv4py::toLong(r, &out)) *result = out;
-            else ok = coerceWarn(m, f, "long");
+            else ok = cv4py::isNone(r) ? false : coerceWarn(m, f, "long");   /* None: the function gave no answer, which is usual */
         }
         cv4py::decref(r);
         return ok;
@@ -534,8 +535,11 @@ private:
 
     bool coerceWarn(const char* m, const char* f, const char* want)
     {
-        if (!m || strcmp(m, "CvEventInterface") != 0) fprintf(stderr, "[py] %s.%s result not coercible to %s — treating as unhandled\n",
-                m ? m : "?", f ? f : "?", want);
+        /* Once for each function: the spell checks ask tens of thousands of times a game. */
+        static std::set<std::string> told;
+        if ((!m || strcmp(m, "CvEventInterface") != 0) && told.insert(std::string(m ? m : "?") + "." + (f ? f : "?")).second)
+            fprintf(stderr, "[py] %s.%s result not coercible to %s — treating as unhandled (said once)\n",
+                    m ? m : "?", f ? f : "?", want);
         return false;
     }
 
@@ -555,6 +559,7 @@ private:
      * "not handled by Python". */
     PyObject* dispatch(const char* module, const char* fxn, void* arg)
     {
+        Cv4ProfTag prof(10);            /* the mod's scripts, called by the rules */
         ++m_calls;
         PyObject* args = claimArgs(arg);
 

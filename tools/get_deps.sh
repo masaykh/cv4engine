@@ -14,6 +14,9 @@ fetch niflib-src https://github.com/niftools/niflib.git e29166183e23c3477fb7e08d
 # Without qhull (a submodule we do not need), and "byte" made clear for today's compilers.
 sed -i '/src\/nifqhull.cpp/d' niflib-src/CMakeLists.txt
 sed -i 's/vector<byte>/vector<Niflib::byte>/' niflib-src/src/obj/bhkMoppBvTreeShape.cpp
+# A skin may name a bone that is not there; freeing another skin of the same skeleton then read through it
+# (the engine died without a word when such a model was loaded: the Mazatl commander of Ashes of Erebus).
+sed -i 's/^\(\s*\)bones\[i\]->SetSkinFlag(true);/\1if ( bones[i] != NULL ) bones[i]->SetSkinFlag(true);/' niflib-src/src/obj/NiNode.cpp
 
 MAP=-ffile-prefix-map=$(cygpath -m "$DEPS")=.      # no folder names of this computer in the program
 GCC=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++)

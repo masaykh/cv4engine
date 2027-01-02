@@ -95,6 +95,10 @@ bool liveHudAim(int& x, int& y);
 /* The route of the move the player aims ("ui aim x y"): x, y, turns for each plot
  * from the first step to the goal; empty when there is none. */
 std::vector<int> liveHudPath();
+/* Plots the rules mark for the selection. style -1: an area to outline (a ranged unit's reach, a city's
+ * work area); else a ring on each plot. plots: x, y pairs. */
+struct PlotMarks { int style = -1, layer = 0; uint32_t rgba = 0xffffffffu; std::vector<int> plots; };
+std::vector<PlotMarks> liveHudPlotMarks();
 /* The strategy layer's lines (issue #20), five numbers each: x1, y1, x2, y2, player. */
 std::vector<int> liveHudStrategyLines();
 bool liveHudStrategy();        /* the strategy layer shows: names on the map also in the far view */

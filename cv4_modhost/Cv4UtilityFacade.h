@@ -117,6 +117,12 @@ public:
     static bool& cityDetail() { static bool b = true; return b; }
     virtual bool getGraphicOption(GraphicOptionTypes eGraphicOption) { return eGraphicOption == GRAPHICOPTION_CITY_DETAIL && cityDetail(); }
 
+    /* The mod's own logs (CvDLLUtilityIFaceBase::logMsg). As in the original they are only
+     * kept when the player asks for them, LoggingEnabled = 1, and then each in its own file
+     * in a Logs folder beside the host's log. Without that only what tells of a fault in the
+     * mod's files goes on, into the host's log. dllLogDir(): that folder, with a slash. */
+    static int& dllLogs() { static int n = 0; return n; }
+    static std::string& dllLogDir() { static std::string s; return s; }
     /* "Allow cheats" in Game Details; asked for every random number. */
     static int& cheats() { static int n = 0; return n; }
     virtual int  getChtLvl()        { return cheats(); }

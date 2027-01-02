@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <unordered_map>
 #include "nif_release.h"
 #include <niflib.h>
 #include <obj/NiBillboardNode.h>
@@ -1202,6 +1203,17 @@ static std::map<int, std::string> readKfm(const std::string& path)
     return out;
 }
 
+/* Where a clip's file is. Looking for a file goes through the folders and archives, and the
+ * clip of every figure on the screen is asked for in every frame (a sixth of the frame's
+ * time, profile of 2027-01-01): each is looked for once. */
+static const std::string& clipFile(const ArtDb& db, const std::string& rel)
+{
+    static std::unordered_map<std::string, std::string> found;
+    auto it = found.find(rel);
+    if (it == found.end()) it = found.emplace(rel, db.resolve(rel)).first;
+    return it->second;
+}
+
 std::string ArtDb::unitClip(const std::string& kfm, int category, int variant)
 {
     if (kfm.empty()) return std::string();
@@ -1235,7 +1247,7 @@ std::string ArtDb::unitClip(const std::string& kfm, int category, int variant)
         std::vector<std::string*> have;
         for (auto& kv : it->second) if (kv.first >= 1000 && kv.first % 1000 == category) have.push_back(&kv.second);
         for (size_t k = 0; k < have.size(); ++k) {
-            const std::string p = resolve(*have[(k + (size_t)std::max(0, variant)) % have.size()]);
+            const std::string& p = clipFile(*this, *have[(k + (size_t)std::max(0, variant)) % have.size()]);
             if (!p.empty()) return p;
         }
         auto n = next.find(category);
@@ -1254,7 +1266,7 @@ std::string ArtDb::landClip(const std::string& kfm, int state)
     for (int s : { state, 1, 0 }) {              /* oil has only the first two */
         auto c = it->second.find(s);
         if (c == it->second.end()) continue;
-        const std::string p = resolve(c->second);
+        const std::string& p = clipFile(*this, c->second);
         if (!p.empty()) return p;
     }
     return std::string();

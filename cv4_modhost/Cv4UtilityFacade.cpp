@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <malloc.h>   /* _msize */
 #include <string>
+#include <map>
+#include <windows.h>
 #include "pugixml.hpp"
 #include "cv4_tlog.h"   /* MUST be last: timestamps all fprintf(stderr,...) incl. DLL logMsg */
 
@@ -48,12 +50,28 @@ void Cv4UtilityFacade::logMsg(const char* pLogFileName, const char* pBuf,
             strstr(pLogFileName, "MPLog"))
             return;
     }
-    /* Bounce the DLL's logMsg to stderr. The real engine has per-file
-     * logging; we'll keep that for slice E. */
-    fprintf(stderr, "[dll/%s] %s%s",
-            pLogFileName ? pLogFileName : "?",
-            pBuf ? pBuf : "",
-            (pBuf && pBuf[0] && pBuf[strlen(pBuf)-1] != '\n') ? "\n" : "");
+    if (!pLogFileName || !pBuf) return;
+    if (dllLogs()) {
+        /* Each log in its own file, as the original keeps them. */
+        static std::map<std::string, FILE*> files;
+        std::map<std::string, FILE*>::iterator it = files.find(pLogFileName);
+        if (it == files.end()) {
+            std::string name(pLogFileName);
+            for (size_t i = 0; i < name.size(); ++i) if (strchr("\\/:*?\"<>|", name[i])) name[i] = '_';
+            CreateDirectoryA(dllLogDir().c_str(), NULL);
+            it = files.insert(std::make_pair(std::string(pLogFileName), fopen((dllLogDir() + name).c_str(), "a"))).first;
+        }
+        if (it->second) {
+            fputs(pBuf, it->second);
+            if (pBuf[0] && pBuf[strlen(pBuf) - 1] != '\n') fputc('\n', it->second);
+            fflush(it->second);
+        }
+        return;
+    }
+    /* Not asked for: only what tells of a fault in the mod's files. */
+    if (strcmp(pLogFileName, "xml.log") && strcmp(pLogFileName, "assert.log") && strcmp(pLogFileName, "save_corrupt.log")) return;
+    fprintf(stderr, "[dll/%s] %s%s", pLogFileName, pBuf,
+            (pBuf[0] && pBuf[strlen(pBuf)-1] != '\n') ? "\n" : "");
     (void)bWriteToConsole;
 }
 

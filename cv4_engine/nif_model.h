@@ -240,6 +240,8 @@ public:
     /* The far view's globe (view_math.h, Globe::u): 7 x 4 numbers, or null for the flat world.
      * bindFog() hands it to every draw of the world's view; other views are never bent. */
     static void setGlobe(const float* globe);
+    /* How often a second update() builds the shapes of a model anew for its pose; 0: each time. */
+    static void setPoseRate(float timesASecond);
     static void setGroundMap(bgfx::TextureHandle height, float originX, float originZ,
                              float texelsPerPlot, int texW, int texH);
     static void bindGround(const Ground& g);

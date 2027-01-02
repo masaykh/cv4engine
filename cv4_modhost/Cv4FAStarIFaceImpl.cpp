@@ -13,8 +13,10 @@
 #include <stdlib.h>
 
 #include "cv4_pathfinder.h"
+#include "cv4_prof.h"
 #include "Cv4FAStarIFaceImpl.h"
 
+extern bool g_log_detail;   /* main.cpp: LogDetail = 1 in the settings */
 namespace {
 
 class PathfinderIFace : public CvDLLFAStarIFaceBase
@@ -41,13 +43,14 @@ public:
         new (p) FAStar(iColumns, iRows, bWrapX, bWrapY, DestValidFunc, HeuristicFunc, CostFunc,
                        ValidFunc, NotifyChildFunc, NotifyListFunc, pData);
         m_ready.insert(p);
-        fprintf(stderr, "[fastar] Initialize %p: %dx%d wrap=%d/%d\n", (void*)p, iColumns, iRows, (int)bWrapX, (int)bWrapY);
+        if (g_log_detail) fprintf(stderr, "[fastar] Initialize %p: %dx%d wrap=%d/%d\n", (void*)p, iColumns, iRows, (int)bWrapX, (int)bWrapY);
     }
 
     virtual bool GeneratePath(FAStar* p, int iXstart, int iYstart, int iXdest, int iYdest,
                               bool bCardinalOnly, int iInfo, bool bReuse)
     {
         if (!ready(p)) return false;
+        Cv4ProfTag prof(11);            /* path finding for the rules */
         ++m_searches;
         return p->generate(iXstart, iYstart, iXdest, iYdest, bCardinalOnly, iInfo, bReuse);
     }

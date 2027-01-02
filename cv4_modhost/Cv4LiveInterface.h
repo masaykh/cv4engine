@@ -59,6 +59,7 @@ struct Dll
     void  (__thiscall *widgetHelp)(void*, void* /*CvWStringBuffer&*/, CvWidgetDataStruct&);
     bool  (__thiscall *readyUnit)(const void*, bool);
     bool  (__thiscall *turnActive)(const void*);
+    bool  (__thiscall *human)(void*);              /* CvPlayer::isHuman: false for the user's own side while the game plays itself */
     void* (__cdecl    *popups)();                                      /* CvDLLButtonPopup& */
     bool  (__thiscall *popupLaunch)(void*, CvPopup*, CvPopupInfo*);
     void  (__thiscall *popupFocus)(void*, CvPopup*, CvPopupInfo*);
@@ -115,6 +116,7 @@ inline bool bind(HMODULE h, void* game)
     CV4_BIND(widgetHelp,  "?parseHelp@CvDLLWidgetData@@QAEXAAVCvWStringBuffer@@AAUCvWidgetDataStruct@@@Z");
     CV4_BIND(readyUnit,   "?hasReadyUnit@CvPlayer@@QBE_N_N@Z");
     CV4_BIND(turnActive,  "?isTurnActive@CvPlayer@@QBE_NXZ");
+    *(void**)&d.human = (void*)cv4::proc(h, "?isHuman@CvPlayer@@QBE_NXZ");
     CV4_BIND(popups,      "?getInstance@CvDLLButtonPopup@@SAAAV1@XZ");
     CV4_BIND(popupLaunch, "?launchButtonPopup@CvDLLButtonPopup@@QAE_NPAVCvPopup@@AAVCvPopupInfo@@@Z");
     CV4_BIND(popupFocus,  "?OnFocus@CvDLLButtonPopup@@UAEXPAVCvPopup@@AAVCvPopupInfo@@@Z");
@@ -261,6 +263,13 @@ public:
         for (size_t i = 0; i < m_sel.size(); ++i)
             if (m_sel[i].owner == owner && m_sel[i].unit == id) return true;
         return false;
+    }
+    /* The computer plays the person's side too (automatic play): nobody waits for input. */
+    bool autoPlaying() const
+    {
+        cv4live::Dll& d = cv4live::dll();
+        void* p = d.ok && d.human && d.game ? d.player(d.activePlayer(d.game)) : 0;
+        return p && !d.human(p);   /* CvGame::getAIAutoPlay is not exported */
     }
     bool othersMoving() const
     {
@@ -530,9 +539,11 @@ public:
     /* Slot of the first unit in the list of the plot's units: cv4_hud_live.py lays the list out. */
     virtual int getPlotListOffset() { return m_plotOffset; }
     void setPlotListOffset(int n)   { m_plotOffset = n; }
-    virtual void makeSelectionListDirty()  { m_dirty = true; }
+    virtual void makeSelectionListDirty()  { m_dirty = true; m_marksDirty = true; }
     virtual void selectionListPreChange()  {}
-    virtual void selectionListPostChange() { m_dirty = true; }
+    virtual void selectionListPostChange() { m_dirty = true; m_marksDirty = true; }
+    /* The marked plots are to be asked for again (the original does so when this flag is up). */
+    bool takeMarksDirty() { bool d = m_marksDirty; m_marksDirty = false; return d; }
 
     /* True when exactly one whole group is selected. */
     virtual bool mirrorsSelectionGroup()
@@ -816,6 +827,7 @@ public:
         if (!b) return;
         m_dirty = true;
         if (e >= 0 && e < 64) m_bits |= 1ull << e;
+        if (e == ColoredPlots_DIRTY_BIT) m_marksDirty = true;
     }
     /* What the open advisor has to draw again. */
     unsigned __int64 takeBits() { unsigned __int64 b = m_bits; m_bits = 0; return b; }
@@ -885,6 +897,7 @@ private:
     std::vector<CLLNode<IDInfo>*> m_nodes, m_oldNodes;
     InterfaceModeTypes m_mode;
     unsigned __int64 m_bits = 0;
+    bool m_marksDirty = true;
     bool m_dirty, m_endTurnMsg, m_hasMoved, m_forcePopup;
     int  m_endTurnCounter, m_cycleCounter;
     std::list<CvPopupInfo*> m_queue;
@@ -1229,6 +1242,26 @@ inline PyObject* __cdecl py_can(PyObject*, PyObject* args)
     cv4shim::argLong(args, 1, &vis, 0);
     return cv4shim::retLong(iface() && a >= 0 && iface()->canHandleAction((int)a, 0, vis != 0));
 }
+/* can_list(ids, testVisible): of the actions named in ids ("3 17 42") those that can be done
+ * now, in the same form. One call instead of one for each of a mod's thousands of actions at
+ * every redraw of the interface (profile of 2027-01-01). The script names the actions: the
+ * rules fault when asked about one that is not meant to be shown. */
+inline std::string argStr(PyObject* args, int i);
+inline PyObject* __cdecl py_can_list(PyObject*, PyObject* args)
+{
+    const std::string ids = argStr(args, 0);
+    long vis; cv4shim::argLong(args, 1, &vis, 0);
+    std::string out;
+    char b[16];
+    if (iface())
+        for (const char* p = ids.c_str(); *p; ) {
+            char* e = 0; const long a = strtol(p, &e, 10);
+            if (e == p) break;
+            p = e;
+            if (a >= 0 && iface()->canHandleAction((int)a, 0, vis != 0)) { _snprintf(b, sizeof b, "%ld ", a); out += b; }
+        }
+    return retStr(out);
+}
 /* hotkey(key, x, y): a key of the keyboard. The mod's event script may take it; if not,
  * the order or control it stands for: of those possible now the most important one.
  * Returns that action to carry out, -1 for none. */
@@ -1325,6 +1358,28 @@ inline PyObject* __cdecl py_plot_help(PyObject*, PyObject* args)
  * does it for its own move texts (CvGame::getPlotUnits... in CvGameInterface.cpp: the
  * interface pathfinder, MOVE_DECLARE_WAR); the pathfinder itself is ours, so the nodes
  * are read through FAStarNode.h. The head unit's group stands for the selection. */
+/* marks() -> lines "MARK <style> <layer> <rrggbbaa> x y x y ...": the plots the rules want marked for the
+ * selection. Asked of the rules again only when they said the marks changed. */
+inline PyObject* __cdecl py_marks(PyObject*, PyObject*)
+{
+    typedef void (__thiscall *Update)(void*);
+    static Update update = (Update)cv4::proc(GetModuleHandleA("CvGameCoreDLL.dll"), "?updateColoredPlots@CvGame@@QAEXXZ");
+    if (dll().ok && dll().game && update && iface() && iface()->takeMarksDirty()) update(dll().game);
+    const std::vector<Cv4EngineLocal::Mark>& m = Cv4EngineLocal::marks();
+    std::string s; std::vector<char> done(m.size(), 0);
+    for (size_t i = 0; i < m.size(); ++i) {
+        if (done[i]) continue;
+        char b[64];
+        _snprintf(b, sizeof b, "PLOTS\t%d\t%d\t%08x", m[i].style, m[i].layer, m[i].rgba); s += b;
+        for (size_t j = i; j < m.size(); ++j)
+            if (!done[j] && m[j].style == m[i].style && m[j].layer == m[i].layer && m[j].rgba == m[i].rgba) {
+                done[j] = 1; _snprintf(b, sizeof b, "\t%d\t%d", m[j].x, m[j].y); s += b;
+            }
+        s += "\n";
+    }
+    return cv4py::api()->StringFromString(s.c_str());
+}
+
 inline PyObject* __cdecl py_path(PyObject*, PyObject* args)
 {
     long fx, fy, tx, ty, mode;
@@ -1826,6 +1881,7 @@ inline bool installPython(Cv4LiveInterface* live)
         { "select",     py_select,     cv4shim::kMethVarargs, "select(owner, unit); unknown unit clears" },
         { "ready",      py_ready,      cv4shim::kMethVarargs, "is a unit still waiting for orders" },
         { "can",        py_can,        cv4shim::kMethVarargs, "can(action, testVisible)" },
+        { "can_list",   py_can_list,   cv4shim::kMethVarargs, "can_list(ids, testVisible): the possible ones of the actions named" },
         { "execute",    py_execute,    cv4shim::kMethVarargs, "execute(widgetType, data1, data2)" },
         { "help",       py_help,       cv4shim::kMethVarargs, "help(widgetType, data1, data2[, option]) -> text" },
         { "cities",     py_cities,     cv4shim::kMethVarargs, "selected cities; '+' first: city screen" },
@@ -1842,6 +1898,7 @@ inline bool installPython(Cv4LiveInterface* live)
         { "film_open",  py_film_open,  cv4shim::kMethVarargs, "film_open(flag): hold back pop-ups" },
         { "look_city",  py_look_city,  cv4shim::kMethVarargs, "look_city(id): turn the camera there" },
         { "plot_help",  py_plot_help,  cv4shim::kMethVarargs, "plot_help(x, y) -> text" },
+        { "marks",      py_marks,      cv4shim::kMethVarargs, "marks() -> 'PLOTS style layer rrggbbaa x y ...' lines: plots the rules mark for the selection" },
         { "path",       py_path,       cv4shim::kMethVarargs, "path(fromX, fromY, toX, toY, mode) -> 'x y turns ...' of the selection's route" },
         { "popup",      py_popup,      cv4shim::kMethVarargs, "the open pop-up, '' if none" },
         { "popup_click",py_popup_click,cv4shim::kMethVarargs, "popup_click(serial, item); item -1 = OK" },

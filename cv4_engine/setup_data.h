@@ -16,7 +16,7 @@ struct SetupRow {
     int num(size_t i, int otherwise = 0) const;
 };
 typedef std::vector<SetupRow> SetupRows;
-struct MapOption { int index = 0, chosen = 0; std::string name; std::vector<std::string> values; };
+struct MapOption { int index = 0, chosen = 0; bool random = false; std::string name; std::vector<std::string> values; };
 struct MapScript {
     std::string stem, desc, error;
     bool climate = true, sealevel = true;        /* it asks for these */

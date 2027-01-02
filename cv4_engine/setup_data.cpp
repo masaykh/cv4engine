@@ -71,6 +71,7 @@ const Setup& setup()
                 MapOption o; o.index = atoi(f[1].c_str()); o.name = f[2]; o.chosen = atoi(f[4].c_str());
                 m.options.push_back(o);
                 if (f.size() > 5 && f[5] == "1") m.options.back().name.clear();      /* hidden */
+                m.options.back().random = f.size() > 6 && f[6] == "1";
             } else if (f[0] == "V" && f.size() > 3) {
                 const int i = atoi(f[1].c_str());
                 for (MapOption& o : m.options) if (o.index == i) o.values.push_back(f[3]);

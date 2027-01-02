@@ -110,15 +110,27 @@ extern "C" void cv4_util_set_roots(const char* mod, const char* bts, const char*
  * Which transport: the socket under Wine, the pipe on Windows. The environment
  * variable CV4_IPC=tcp or CV4_IPC=pipe forces one of them (for tests; a native
  * Linux engine cannot use the pipe, so there "pipe" is not obeyed). The host
- * decides and tells the engine (--ipc); the engine has no switch of its own. */
+ * decides and tells the engine (--ipc); the engine has no switch of its own.
+ *
+ * All of it is in the host of the Linux package only (built with
+ * -DCV4_HOST_SOCKETS, cv4_modhost_wine.exe). The host of the Windows package
+ * has the pipe alone and none of the Wine questions below: it needs neither,
+ * and a program that asks "am I under Wine?" and carries Winsock looks like
+ * something else to an antivirus. */
 
 /* Wine's version, or NULL on a real Windows: only Wine's ntdll has this name. */
+extern "C" { volatile long g_cv4_debugger_go = 0; }   /* see --wait-debugger */
+
 static const char* wine_version()
 {
+#ifdef CV4_HOST_SOCKETS
     typedef const char* (__cdecl *Fn)(void);
     const HMODULE nt = GetModuleHandleA("ntdll.dll");
     const Fn f = nt ? (Fn)GetProcAddress(nt, "wine_get_version") : NULL;
     return f ? f() : NULL;
+#else
+    return NULL;
+#endif
 }
 
 /* A Linux program (ELF), not a Windows one? */
@@ -142,6 +154,9 @@ static bool is_file(const std::string& f)
  * wine_get_unix_file_name). Unchanged when Wine has none. */
 static std::string unix_path(const std::string& dos)
 {
+#ifndef CV4_HOST_SOCKETS
+    return dos;
+#else
     typedef char* (__cdecl *Fn)(const WCHAR*);
     static const Fn f = (Fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name");
     if (!f || dos.empty()) return dos;
@@ -153,6 +168,7 @@ static std::string unix_path(const std::string& dos)
     HeapFree(GetProcessHeap(), 0, u);
     while (out.size() > 1 && out[out.size() - 1] == '/') out.resize(out.size() - 1);
     return out;
+#endif
 }
 
 /* "C=/home/x/.wine/drive_c;Z=/": where Linux has each drive of this Wine. The
@@ -2152,7 +2168,12 @@ int main(int argc, char** argv)
     }
     if (attached) lstrcpynA(endpoint, ipcGiven.c_str(), sizeof endpoint);
     else if (tcp) {
+#ifdef CV4_HOST_SOCKETS
         if (cv4_ipc_tcp_endpoint(endpoint, sizeof endpoint) < 0) { fprintf(stderr, "[modhost] no free port on 127.0.0.1\n"); return 3; }
+#else
+        fprintf(stderr, "[modhost] CV4_IPC=tcp: this host has the pipe only; the one with sockets is cv4_modhost_wine.exe\n");
+        return 3;
+#endif
         engineArgs += std::string(" --ipc ") + endpoint;
     }
 
@@ -2245,12 +2266,14 @@ int main(int argc, char** argv)
      * a first-chance fault is caught the first time rather than the fifth. */
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--wait-debugger") != 0) continue;
-        fprintf(stderr, "[modhost] --wait-debugger: attach now "
-                        "(pid %lu), arm your filters, then go\n",
+        /* Released by the debugger itself, by setting the variable: the
+         * program does not ask Windows whether it is being debugged. */
+        fprintf(stderr, "[modhost] --wait-debugger: attach now (pid %lu), arm your filters, "
+                        "then: ed cv4_modhost!g_cv4_debugger_go 1; g\n",
                 GetCurrentProcessId());
         fflush(stderr);
-        while (!IsDebuggerPresent()) Sleep(200);
-        fprintf(stderr, "[modhost] debugger attached - continuing into the DLL load\n");
+        while (!g_cv4_debugger_go) Sleep(200);
+        fprintf(stderr, "[modhost] released - continuing into the DLL load\n");
         fflush(stderr);
         break;
     }

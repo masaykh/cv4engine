@@ -19,3 +19,5 @@ __pycache__/
 /cv4_modhost/*.tsv
 /cv4_modhost/ui_*.txt
 /cv4_engine/mods/*/pyc/
+/cv4_modhost/cv4_modhost_res.rc
+/cv4_engine/cv4_engine_res.rc

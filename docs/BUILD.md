@@ -135,7 +135,11 @@ What to know:
 ## Linux: how the two programs talk
 
 `cv4_modhost.exe` stays a Windows program on every system, because it loads the mod's
-Windows DLL; on Linux it runs under Wine. `cv4_engine` can be a native Linux program
+Windows DLL; on Linux it runs under Wine. `cv4_modhost/build.sh` makes two of them:
+`cv4_modhost.exe` for the Windows package (the named pipe alone, no Winsock, none of the
+Wine questions) and `cv4_modhost_wine.exe` for the Linux package (pipe and socket), which
+`tools/make_release_linux.sh` puts into the package under the name `cv4_modhost.exe`.
+What follows is about the second one. `cv4_engine` can be a native Linux program
 (`cv4_engine/build_linux.sh`). A Windows named pipe does not reach a Linux program, so
 there the two talk over a socket on 127.0.0.1 (`cv4_ipc/cv4_ipc_sock.c`; same messages).
 

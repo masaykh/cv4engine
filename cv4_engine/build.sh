@@ -64,6 +64,41 @@ else
     finish
 fi
 
+# Version details, a manifest and the icon (see cv4_modhost/build.sh for why).
+VER=$(tr -d " \r\n" < ../VERSION); VC=$(echo "$VER" | tr . ,),0
+cat > cv4_engine_res.rc <<RC
+#include <winver.h>
+1 ICON "../tools/cv4engine.ico"
+1 24 "cv4_engine.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION $VC
+PRODUCTVERSION $VC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "cv4engine project"
+      VALUE "FileDescription", "cv4engine (window, drawing and sound)"
+      VALUE "FileVersion", "$VER"
+      VALUE "InternalName", "cv4_engine"
+      VALUE "LegalCopyright", "Apache License 2.0, https://github.com/masaykh/cv4engine"
+      VALUE "OriginalFilename", "cv4_engine.exe"
+      VALUE "ProductName", "cv4engine"
+      VALUE "ProductVersion", "$VER"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+RC
+windres -O coff -i cv4_engine_res.rc -o "$O/cv4_engine_res.o"
+OBJ+=("$O/cv4_engine_res.o")
+
 echo "=== cv4_engine.exe ==="
 rm -f cv4_engine.exe
 # The linker warns about a harmless duplicate in niflib for each of its files.

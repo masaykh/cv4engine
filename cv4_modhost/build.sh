@@ -37,23 +37,67 @@ CXX=("${CC[@]}" -fstack-protector-strong -fno-exceptions -fno-rtti -DPUGIXML_NO_
 echo "=== host ==="
 OBJ=()
 c() { compile "$O/$1.o" "${@:3}" -c "$2"; OBJ+=("$O/$1.o"); }
-for f in main cv4_pathfinder Cv4FAStarIFaceImpl Cv4UtilityFacade Cv4XmlIFaceImpl Cv4SaveLoad; do
+for f in cv4_pathfinder Cv4FAStarIFaceImpl Cv4UtilityFacade Cv4XmlIFaceImpl Cv4SaveLoad; do
     c $f $f.cpp "${CXX[@]}"
 done
 c pugixml ../third_party/pugixml/pugixml.cpp "${CXX[@]}" -Dsnprintf=_snprintf   # msvcr71 has no snprintf
-# the pipe and the socket: cv4_ipc_sock.c takes cv4_ipc_pipe_win.c in
-c cv4_ipc_sock ../cv4_ipc/cv4_ipc_sock.c "${CC[@]}" -fstack-protector-strong
+# Two hosts come out of this, different in these two files only:
+#   cv4_modhost.exe       the Windows package: the named pipe alone, no Winsock
+#   cv4_modhost_wine.exe  the Linux package (runs under Wine): pipe and socket
+compile "$O/main.o" "${CXX[@]}" -c main.cpp
+compile "$O/cv4_ipc_pipe_only.o" "${CC[@]}" -fstack-protector-strong -c ../cv4_ipc/cv4_ipc_pipe_only.c
+compile "$O/main_wine.o" "${CXX[@]}" -DCV4_HOST_SOCKETS -c main.cpp
+compile "$O/cv4_ipc_sock.o" "${CC[@]}" -fstack-protector-strong -c ../cv4_ipc/cv4_ipc_sock.c
 c cv4_modhost_crt cv4_modhost_crt.c "${CC[@]}"
 c cv4_chkstk cv4_chkstk.S clang --target=i686-pc-windows-msvc
 finish
 
-echo "=== cv4_modhost.exe ==="
-rm -f cv4_modhost.exe
+# Version details and a manifest: a program without them looks anonymous to
+# antivirus heuristics (and to the user, in the file properties).
+VER=$(tr -d " \r\n" < ../VERSION); VC=$(echo "$VER" | tr . ,),0
+cat > cv4_modhost_res.rc <<RC
+#include <winver.h>
+1 ICON "../tools/cv4engine.ico"
+1 24 "cv4_modhost.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION $VC
+PRODUCTVERSION $VC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "cv4engine project"
+      VALUE "FileDescription", "cv4engine mod host (runs the game rules DLL)"
+      VALUE "FileVersion", "$VER"
+      VALUE "InternalName", "cv4_modhost"
+      VALUE "LegalCopyright", "Apache License 2.0, https://github.com/masaykh/cv4engine"
+      VALUE "OriginalFilename", "cv4_modhost.exe"
+      VALUE "ProductName", "cv4engine"
+      VALUE "ProductVersion", "$VER"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+RC
+windres --target=pe-i386 -O coff -i cv4_modhost_res.rc -o "$BUILD/cv4_modhost_res.o"
+OBJ+=("$BUILD/cv4_modhost_res.o")
 # The headers use the C names, msvcr71.dll exports them with an underscore in front.
 ALIAS=()
 for n in stricmp strdup strnicmp; do ALIAS+=(-Wl,-alternatename:_$n=__$n -Wl,-alternatename:__imp__$n=__imp___$n); done
-clang --target=i686-pc-windows-msvc -fuse-ld=lld -nostdlib -o cv4_modhost.exe "${OBJ[@]}" \
-    -Wl,-entry:mainCRTStartup -Wl,-nodefaultlib -Wl,-subsystem:windows -Wl,-largeaddressaware -Wl,-safeseh:no \
-    -Wl,-dynamicbase -Wl,-nxcompat -Wl,-debug -Wl,-pdbaltpath:cv4_modhost.pdb -Wl,-opt:ref -Wl,-opt:icf "${ALIAS[@]}" \
-    "$BUILD/lib32/msvcr71.lib" "$BUILD/lib32/msvcp71.lib" -L "$MSYS_ROOT/mingw32/lib" -lkernel32 -luser32 -lws2_32
-ls -la cv4_modhost.exe
+link() {    # link <name> <objects and libraries of this variant...>
+    echo "=== $1.exe ==="
+    rm -f $1.exe
+    clang --target=i686-pc-windows-msvc -fuse-ld=lld -nostdlib -o $1.exe "${OBJ[@]}" "${@:2}" \
+        -Wl,-entry:mainCRTStartup -Wl,-nodefaultlib -Wl,-subsystem:windows -Wl,-largeaddressaware -Wl,-safeseh:no \
+        -Wl,-dynamicbase -Wl,-nxcompat -Wl,-release -Wl,-debug -Wl,-pdbaltpath:$1.pdb -Wl,-opt:ref -Wl,-opt:icf "${ALIAS[@]}" \
+        "$BUILD/lib32/msvcr71.lib" "$BUILD/lib32/msvcp71.lib" -L "$MSYS_ROOT/mingw32/lib" -lkernel32 -luser32
+    ls -la $1.exe
+}
+link cv4_modhost      "$O/main.o"      "$O/cv4_ipc_pipe_only.o"
+link cv4_modhost_wine "$O/main_wine.o" "$O/cv4_ipc_sock.o" -lws2_32

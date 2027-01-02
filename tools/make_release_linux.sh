@@ -2,7 +2,8 @@
 # make_release_linux.sh - the Linux package (EXPERIMENTAL): the native engine with the
 # Windows host that runs under Wine. Run it on Linux (also WSL2) from the source tree,
 # after cv4_engine/build_linux.sh there and cv4_modhost/build.sh on Windows (the host is
-# a Windows program on every system; its .exe is taken from cv4_modhost/).
+# a Windows program on every system; its .exe is taken from cv4_modhost/: the one with
+# sockets, cv4_modhost_wine.exe, which goes into the package as cv4_modhost.exe).
 # Nothing of the game goes in: play.sh finds it on the player's computer.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,14 +12,14 @@ W=${CV4_LINUX_BUILD:-$HOME/cv4build}
 VERSION=$(tr -d '\r\n' < "$ROOT/VERSION")
 need() { [ -e "$1" ] || { echo "missing $1: $2"; exit 1; }; }
 need "$L/cv4_engine" "run cv4_engine/build_linux.sh first"
-need "$ROOT/cv4_modhost/cv4_modhost.exe" "build the host on Windows first (cv4_modhost/build.sh)"
+need "$ROOT/cv4_modhost/cv4_modhost_wine.exe" "build the host on Windows first (cv4_modhost/build.sh)"
 OUT=$W/package/cv4engine
 rm -rf "$W/package"; mkdir -p "$OUT/licenses" "$OUT/menu_items"
 cd "$ROOT"
 strip -s "$L/cv4_engine" -o "$OUT/cv4_engine"
 cp -r "$L/data" "$L/maps" "$L/mods" "$OUT/"; find "$OUT/mods" -type d -name pyc -prune -exec rm -rf {} +
 cp "$L"/libav*.so.* "$OUT/"
-cp cv4_modhost/cv4_modhost.exe cv4_modhost/*.py "$OUT/"
+cp cv4_modhost/cv4_modhost_wine.exe "$OUT/cv4_modhost.exe"; cp cv4_modhost/*.py "$OUT/"
 cp cv4_modhost/menu_items/*.txt "$OUT/menu_items/"
 [ -f docs/LINUX.md ] && D=docs || D=tools/public/docs
 [ -f LICENSE ] && P=. || P=tools/public

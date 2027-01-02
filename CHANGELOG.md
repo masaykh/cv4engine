@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.6
+
+- **Antivirus false alarms on `cv4_modhost.exe`.** A few scanners flagged the host of
+  0.2.5 by guesswork (for example "Wacatac.B!ml"). The programs now say what they are:
+  both have version details, a manifest and an icon. The host of the Windows package no
+  longer carries network code (it only ever used a named pipe there), no longer asks
+  whether it runs under Wine and no longer asks Windows whether a debugger is attached;
+  the Linux package has its own host with the socket. For developers: `--wait-debugger`
+  is now released from the debugger (`ed cv4_modhost!g_cv4_debugger_go 1`).
+
 ## 0.2.5
 
 Windows package and the experimental Linux package. Whoever builds from source has to run
